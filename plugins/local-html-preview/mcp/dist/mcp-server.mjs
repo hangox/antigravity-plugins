@@ -38435,7 +38435,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.1";
+var SERVER_VERSION = "2.4.2";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {

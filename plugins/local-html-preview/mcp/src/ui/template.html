@@ -1192,21 +1192,31 @@
       display: none !important;
     }
 
-    /* 网页模式工具栏内联页内查找条 */
+    /* 网页模式浮动毛玻璃页内查找条（自动锚定在「查找」按钮正下方） */
     .find-bar {
-      display: flex;
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      z-index: 22;
+      display: inline-flex;
       align-items: center;
       gap: 4px;
-      flex-wrap: wrap;
-      padding-top: 6px;
-      border-top: 1px dashed var(--lhp-border);
+      flex-wrap: nowrap;
+      padding: 5px 7px;
+      max-width: calc(100% - 24px);
+      border-radius: 10px;
+      border: 1px solid var(--lhp-border);
+      background: color-mix(in srgb, var(--lhp-card) 94%, transparent);
+      backdrop-filter: blur(10px);
       color: var(--lhp-fg);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
     }
 
     .find-input {
-      flex: 0 1 260px;
-      min-width: 140px;
-      height: 26px;
+      width: 210px;
+      min-width: 110px;
+      max-width: 46vw;
+      height: 24px;
       padding: 0 8px;
       border-radius: 5px;
       border: 1px solid var(--lhp-border);
@@ -1352,24 +1362,6 @@
         <span class="toolbar-spacer"></span>
         <span id="status-chip" class="status-chip">等待宿主连接...</span>
       </div>
-
-      <div id="find-bar" class="find-bar hidden" role="search" aria-label="页内查找">
-        <input
-          id="find-input"
-          class="find-input"
-          type="text"
-          placeholder="页内查找… (Enter 下一个，Esc 关闭)"
-          spellcheck="false"
-          autocomplete="off"
-        />
-        <span id="find-count" class="find-count">0 / 0</span>
-        <button id="find-case-btn" class="find-opt-btn" type="button" title="区分大小写" aria-pressed="false">Aa</button>
-        <button id="find-regex-btn" class="find-opt-btn" type="button" title="使用正则表达式" aria-pressed="false">.*</button>
-        <span class="find-divider"></span>
-        <button id="find-prev-btn" class="find-nav-btn" type="button" title="上一个 (Shift+Enter / ⇧⌘G)" disabled>↑</button>
-        <button id="find-next-btn" class="find-nav-btn" type="button" title="下一个 (Enter / ⌘G)" disabled>↓</button>
-        <button id="find-close-btn" class="find-nav-btn" type="button" title="关闭 (Esc)">✕</button>
-      </div>
     </header>
 
     <main class="workspace-body">
@@ -1392,6 +1384,24 @@
       </aside>
 
       <section class="stage">
+        <div id="find-bar" class="find-bar hidden" role="search" aria-label="页内查找">
+          <input
+            id="find-input"
+            class="find-input"
+            type="text"
+            placeholder="页内查找… (Enter 下一个，Esc 关闭)"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <span id="find-count" class="find-count">0 / 0</span>
+          <button id="find-case-btn" class="find-opt-btn" type="button" title="区分大小写" aria-pressed="false">Aa</button>
+          <button id="find-regex-btn" class="find-opt-btn" type="button" title="使用正则表达式" aria-pressed="false">.*</button>
+          <span class="find-divider"></span>
+          <button id="find-prev-btn" class="find-nav-btn" type="button" title="上一个 (Shift+Enter / ⇧⌘G)" disabled>↑</button>
+          <button id="find-next-btn" class="find-nav-btn" type="button" title="下一个 (Enter / ⌘G)" disabled>↓</button>
+          <button id="find-close-btn" class="find-nav-btn" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+
         <div id="preview-scroll" class="preview-scroll">
           <div id="frame-box" class="frame-box">
             <iframe id="preview-iframe" class="preview-iframe" title="本地 HTML 网页预览" allow="clipboard-write"></iframe>

@@ -280,7 +280,7 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.4.1' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.4.2' }, {});
 
 const findState = {
   open: false,
@@ -602,6 +602,20 @@ function scheduleWebFindQuery(): void {
   }, 60);
 }
 
+function positionFindBar(): void {
+  if (!findState.open) return;
+  const stage = els.findBar.parentElement;
+  if (!stage) return;
+  const stageRect = stage.getBoundingClientRect();
+  const btnRect = els.findToggleBtn.getBoundingClientRect();
+  const rawLeft = btnRect.width > 0 ? btnRect.left - stageRect.left : 12;
+  const barW = els.findBar.offsetWidth || 380;
+  const maxLeft = Math.max(10, stageRect.width - barW - 10);
+  const left = Math.min(maxLeft, Math.max(10, rawLeft));
+  els.findBar.style.left = `${Math.round(left)}px`;
+  els.findBar.style.top = '10px';
+}
+
 function openWebFindBar(initialSelection?: string): void {
   findState.open = true;
   els.findBar.classList.remove('hidden');
@@ -612,6 +626,7 @@ function openWebFindBar(initialSelection?: string): void {
     els.findInput.value = findState.query;
   }
   updateFindBarUi();
+  positionFindBar();
   els.findInput.focus();
   els.findInput.select();
   if (findState.query) {
@@ -643,6 +658,7 @@ function stepWebFind(delta: -1 | 1): void {
     els.findBar.classList.remove('hidden');
     els.findInput.value = findState.query;
     updateFindBarUi();
+    positionFindBar();
   }
   if (findState.total === 0) {
     dispatchWebFindQuery({ preferIndex: 0, scroll: true });
@@ -2488,6 +2504,7 @@ window.addEventListener('resize', () => {
   hideSelectionCapsule();
   hideImageContextMenu();
   applyViewportLayout();
+  positionFindBar();
   if (lightboxState.open) {
     resetLightboxToFit(false);
   }
