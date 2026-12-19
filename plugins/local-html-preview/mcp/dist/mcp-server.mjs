@@ -36240,7 +36240,7 @@ function buildAnnotationBridgeScript() {
               'position:fixed;pointer-events:none;border-radius:3px;box-sizing:border-box;' +
               'border:1.5px solid rgba(234,88,12,0.92);' +
               'box-shadow:0 0 0 2px rgba(249,115,22,0.25);' +
-              (useOverlayAll ? 'background:rgba(249,115,22,0.45);' : '');
+              (useOverlayAll ? 'background:rgba(249,115,22,0.45);' : 'background:rgba(249,115,22,0.24);');
             curBox.style.left = (cr.left - 1) + 'px';
             curBox.style.top = (cr.top - 1) + 'px';
             curBox.style.width = (Math.max(2, cr.width) + 2) + 'px';
@@ -37089,6 +37089,20 @@ function buildAnnotationBridgeScript() {
       return;
     }
     if (ev.defaultPrevented || ev.isComposing || isEditableFocus()) return;
+    if (!pickMode && !ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === '/') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var slashSel = '';
+      var slashSelObj = window.getSelection ? window.getSelection() : null;
+      if (slashSelObj && !slashSelObj.isCollapsed) {
+        var rawSlashSel = String(slashSelObj.toString() || '');
+        if (rawSlashSel.indexOf('\\n') === -1 && rawSlashSel.trim() && rawSlashSel.trim().length <= 120) {
+          slashSel = rawSlashSel.trim();
+        }
+      }
+      postToParent('lhp:find-open', { selection: slashSel });
+      return;
+    }
     var k = kLower;
     if (!pickMode && hasNonEmptySelection()) {
       if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && k === 'c') {
@@ -38421,7 +38435,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.0";
+var SERVER_VERSION = "2.4.1";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {

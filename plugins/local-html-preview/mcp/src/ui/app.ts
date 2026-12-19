@@ -200,7 +200,7 @@ if (!isMac) {
   els.ctxCopyKbd.textContent = 'Ctrl+C';
   els.lightboxCopyBtn.title = '复制图片到剪贴板 (Ctrl+C)';
   els.lightboxFooter.textContent = '滚轮缩放 · 双击放大 · 拖拽平移 · ←/→ 切图 · Ctrl+C 复制 · Esc 关闭';
-  els.findToggleBtn.title = '在当前页面查找 (Ctrl+F)';
+  els.findToggleBtn.title = '在当前页面查找 (快捷键 / 或 Ctrl+F)';
   els.findPrevBtn.title = '上一个 (Shift+Enter / Shift+Ctrl+G)';
   els.findNextBtn.title = '下一个 (Enter / Ctrl+G)';
 }
@@ -280,7 +280,7 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.4.0' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.4.1' }, {});
 
 const findState = {
   open: false,
@@ -649,6 +649,13 @@ function stepWebFind(delta: -1 | 1): void {
     return;
   }
   postToPreviewIframe('lhp:find-step', { delta });
+}
+
+function getPendingShortSelection(): string {
+  const raw = appState.annotations.pendingSelection?.draft.quote || '';
+  if (!raw || raw.includes('\n')) return '';
+  const trimmed = raw.trim();
+  return trimmed && trimmed.length <= 120 ? trimmed : '';
 }
 
 function openFindForCurrentMode(initialSelection?: string): void {
@@ -1890,6 +1897,8 @@ window.addEventListener('message', (event) => {
       closeAnnotationPopover();
     } else if (!els.imageContextMenu.classList.contains('hidden')) {
       hideImageContextMenu();
+    } else if (findState.open) {
+      closeWebFindBar();
     } else if (appState.pickMode) {
       setPickMode(false);
       setStatus('已退出元素标注模式');
@@ -1968,7 +1977,13 @@ els.pickElementBtn.addEventListener('click', () => {
 });
 
 els.annotationsToggleBtn.addEventListener('click', () => toggleAnnotationDrawer());
-els.findToggleBtn.addEventListener('click', () => openFindForCurrentMode());
+els.findToggleBtn.addEventListener('click', () => {
+  if (appState.viewMode === 'web' && findState.open) {
+    closeWebFindBar();
+    return;
+  }
+  openFindForCurrentMode(getPendingShortSelection());
+});
 els.findInput.addEventListener('compositionstart', () => {
   findState.composing = true;
 });
@@ -2398,7 +2413,12 @@ window.addEventListener('keydown', (e) => {
   if (!lightboxState.open && appState.currentFile) {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && keyLower === 'f') {
       e.preventDefault();
-      openFindForCurrentMode();
+      openFindForCurrentMode(getPendingShortSelection());
+      return;
+    }
+    if (!isEditable && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      openFindForCurrentMode(getPendingShortSelection());
       return;
     }
     if (

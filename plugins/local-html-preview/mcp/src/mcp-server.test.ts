@@ -112,6 +112,7 @@ describe('HTML 重写与桥接注入单元测试', () => {
     expect(out).toContain('lhp-find-current');
     expect(out).toContain('CSS.highlights');
     expect(out).toContain('createTreeWalker');
+    expect(out).toContain("ev.key === '/'");
     expect(injectPreviewAnnotationBridge(out).match(/<script data-lhp-annotate="1">/g)?.length).toBe(1);
   });
 
