@@ -20,10 +20,14 @@ import {
 import {
   computeHtmlPriority,
   computePreviewFingerprint,
+  extractMaxParentRelativeDepth,
+  inferProjectMountRoot,
+  isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
   scanHtmlFiles,
 } from './scanner.ts';
+import { MountRegistry } from './preview-http.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_ROOT = resolve(__dirname, '..');
@@ -151,6 +155,50 @@ describe('HTML 重写与桥接注入单元测试', () => {
     const fp2 = computePreviewFingerprint(htmlPath);
     expect(fp2.exists).toBe(true);
     expect(fp2.fingerprint).not.toBe(fp1.fingerprint);
+  });
+
+  test('MountRegistry.mountForFile 优先外层工作区大根目录且忽略过宽系统目录', () => {
+    const projDir = createTempDir('lhp-mount-root-');
+    const outputDir = join(projDir, 'work', 'output');
+    mkdirSync(outputDir, { recursive: true });
+    const htmlPath = join(outputDir, 'replace-report.html');
+    writeFileSync(htmlPath, '<title>Report</title><img src="../assets/zh.png" />');
+
+    const registry = new MountRegistry();
+    const mounted = registry.mountForFile(htmlPath, [tmpdir(), homedir(), outputDir, projDir]);
+    expect(mounted).not.toBeNull();
+    expect(mounted!.rootDir).toBe(resolve(projDir));
+    expect(registry.listRootPaths()).toContain(resolve(projDir));
+    expect(isOverlyBroadMountRoot(tmpdir())).toBe(true);
+    expect(isOverlyBroadMountRoot(homedir())).toBe(true);
+    expect(isOverlyBroadMountRoot(projDir)).toBe(false);
+  });
+
+  test('inferProjectMountRoot 支持 .git 仓库根与无 .git 上级相对路径安全上提', () => {
+    // 含 .git 的项目子目录
+    const gitProj = createTempDir('lhp-git-root-');
+    mkdirSync(join(gitProj, '.git'), { recursive: true });
+    mkdirSync(join(gitProj, 'work', 'output'), { recursive: true });
+    const gitHtml = join(gitProj, 'work', 'output', 'report.html');
+    writeFileSync(gitHtml, '<title>Git Report</title><img src="../assets/zh.png" />');
+    expect(inferProjectMountRoot(gitHtml)).toBe(gitProj);
+
+    // 无 .git 但含 ../../ 相对引用的普通目录
+    const plainProj = createTempDir('lhp-plain-root-');
+    mkdirSync(join(plainProj, 'work', 'output'), { recursive: true });
+    const plainHtml = join(plainProj, 'work', 'output', 'report.html');
+    const plainBuf = Buffer.from('<title>Plain</title><img src="../../assets/zh.png" />');
+    writeFileSync(plainHtml, plainBuf);
+    expect(extractMaxParentRelativeDepth(plainBuf)).toBe(2);
+    expect(inferProjectMountRoot(plainHtml, plainBuf)).toBe(plainProj);
+
+    // 即使引用 ../../../../../ 也绝不上提到 tmpdir()
+    const deepHtml = join(plainProj, 'work', 'output', 'deep.html');
+    const deepBuf = Buffer.from('<title>Deep</title><img src="../../../../../x.png" />');
+    writeFileSync(deepHtml, deepBuf);
+    const inferredDeep = inferProjectMountRoot(deepHtml, deepBuf);
+    expect(isOverlyBroadMountRoot(inferredDeep)).toBe(false);
+    expect(inferredDeep).toBe(plainProj);
   });
 });
 
@@ -800,6 +848,98 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
         });
         expect(badRes.isError).toBe(true);
       }
+    } finally {
+      await client.close();
+    }
+  });
+
+  test('非 brain 工作区 ../ 相对图片在空 recentRoots 与 workspaceDir 持久化下均可 200 加载', async () => {
+    expect(existsSync(DIST_MCP_SERVER)).toBe(true);
+
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+
+    const projRoot = createTempDir('lhp-parent-rel-');
+    mkdirSync(join(projRoot, 'work', 'assets'), { recursive: true });
+    mkdirSync(join(projRoot, 'work', 'output'), { recursive: true });
+    const htmlPath = join(projRoot, 'work', 'output', 'replace-report.html');
+    writeFileSync(
+      htmlPath,
+      '<!doctype html><html><head><title>Replace Report</title></head><body><img src="../assets/zh.png" /></body></html>'
+    );
+    writeFileSync(join(projRoot, 'work', 'assets', 'zh.png'), pngBytes);
+
+    const dataDir = createTempDir('lhp-parent-rel-data-');
+    const transport = new StdioClientTransport({
+      command: 'node',
+      args: [DIST_MCP_SERVER, `--data-dir=${dataDir}`],
+      stderr: 'pipe',
+    });
+
+    const client = new Client(
+      { name: 'lhp-parent-rel-e2e-client', version: '1.0.0' },
+      { capabilities: {} }
+    );
+
+    await client.connect(transport);
+    try {
+      // 场景 A：从未调过 preview_html（recentRoots 为空），直接通过 file:// resourceUri 解析打开
+      const buf = readFileSync(htmlPath);
+      const sha = createHash('sha256').update(buf).digest('hex');
+      const resolveRes = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: {
+          fileName: 'replace-report.html',
+          sha256: sha,
+          byteLength: buf.byteLength,
+          resourceUri: pathToFileURL(htmlPath).href,
+        },
+      });
+      expect(resolveRes.isError).not.toBe(true);
+      const resolveSc = resolveRes.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { mountId: string; root: string };
+        previewUrl?: string;
+      };
+      expect(resolveSc.matched).toBe(true);
+      expect(resolveSc.previewUrl).toContain('output/replace-report.html');
+      const assetResA = await fetch(
+        `${resolveSc.previewOrigin}/site/${resolveSc.file!.mountId}/assets/zh.png?token=${resolveSc.token}`
+      );
+      expect(assetResA.status).toBe(200);
+
+      // 场景 B：调用 preview_html({ filePath, workspaceDir }) 持久化 recentRoots，随后 app_open_html 保持外层根
+      const previewRes = await client.callTool({
+        name: 'preview_html',
+        arguments: { filePath: htmlPath, workspaceDir: projRoot },
+      });
+      expect(previewRes.isError).not.toBe(true);
+      const previewSc = previewRes.structuredContent as {
+        state: { recentRoots: string[] };
+      };
+      expect(previewSc.state.recentRoots).toContain(projRoot);
+
+      const reopenRes = await client.callTool({
+        name: 'app_open_html',
+        arguments: { filePath: htmlPath },
+      });
+      expect(reopenRes.isError).not.toBe(true);
+      const reopenSc = reopenRes.structuredContent as {
+        previewOrigin: string;
+        token: string;
+        file?: { mountId: string; root: string };
+        previewUrl?: string;
+      };
+      expect(reopenSc.file?.root).toBe(projRoot);
+      expect(reopenSc.previewUrl).toContain('/work/output/replace-report.html');
+      const assetResB = await fetch(
+        `${reopenSc.previewOrigin}/site/${reopenSc.file!.mountId}/work/assets/zh.png?token=${reopenSc.token}`
+      );
+      expect(assetResB.status).toBe(200);
     } finally {
       await client.close();
     }

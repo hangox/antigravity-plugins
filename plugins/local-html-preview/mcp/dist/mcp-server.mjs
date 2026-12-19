@@ -34893,7 +34893,7 @@ class StdioServerTransport {
 import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename3, dirname as dirname4, join as join4, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
+import { basename as basename3, dirname as dirname4, join as join4, resolve as resolve3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/clipboard-image.ts
@@ -36837,7 +36837,7 @@ import {
   realpathSync,
   statSync
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { basename, dirname as dirname2, extname, isAbsolute, join as join2, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 var MAX_SCAN_DEPTH = 6;
@@ -36916,6 +36916,126 @@ function resolveRealPathSafely(targetPath) {
     missingParts.push(basename(cursor));
     cursor = parent;
   }
+}
+function isOverlyBroadMountRoot(absDir) {
+  const realDir = resolveRealPathSafely(absDir);
+  const blockedExact = new Set([
+    "/",
+    "/Users",
+    "/home",
+    "/var",
+    "/private",
+    "/private/var",
+    "/tmp",
+    "/private/tmp",
+    resolveRealPathSafely(tmpdir2()),
+    resolveRealPathSafely(homedir()),
+    resolveRealPathSafely(join2(homedir(), "Desktop")),
+    resolveRealPathSafely(join2(homedir(), "Downloads")),
+    resolveRealPathSafely(join2(homedir(), "Documents"))
+  ]);
+  return blockedExact.has(realDir);
+}
+function extractMaxParentRelativeDepth(htmlBuf, maxCap = 6) {
+  const htmlText = htmlBuf.subarray(0, 512 * 1024).toString("utf-8");
+  let maxDepth = 0;
+  const patterns = [
+    /(?:src|href|poster)\s*=\s*["']((?:\.\.\/)+)/gi,
+    /url\(\s*["']?((?:\.\.\/)+)/gi
+  ];
+  for (const regex of patterns) {
+    for (const match of htmlText.matchAll(regex)) {
+      const prefix = match[1] ?? "";
+      const depth = (prefix.match(/\.\.\//g) ?? []).length;
+      if (depth > maxDepth) {
+        maxDepth = depth;
+      }
+      if (maxDepth >= maxCap) {
+        return maxCap;
+      }
+    }
+  }
+  return maxDepth;
+}
+function readFilePrefixSafely(absFilePath, maxBytes) {
+  try {
+    if (!existsSync(absFilePath))
+      return null;
+    const st = statSync(absFilePath);
+    if (!st.isFile() || st.size === 0)
+      return null;
+    const readLen = Math.min(st.size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    const fd = openSync(absFilePath, "r");
+    try {
+      const bytesRead = readSync(fd, buf, 0, readLen, 0);
+      return buf.subarray(0, bytesRead);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+function inferProjectMountRoot(absFilePath, htmlBuf, brainDir) {
+  const fallbackDir = dirname2(absFilePath);
+  const realBrain = brainDir ? resolveRealPathSafely(brainDir) : "";
+  if (brainDir && isPathInsideRoot(absFilePath, brainDir)) {
+    const buf = htmlBuf ?? readFilePrefixSafely(absFilePath, 512 * 1024);
+    if (!buf || extractMaxParentRelativeDepth(buf) === 0) {
+      return fallbackDir;
+    }
+    const realHit = resolveRealPathSafely(absFilePath);
+    const rel = relative(realBrain, realHit);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return fallbackDir;
+    }
+    const firstSegment = rel.split(sep).find((seg) => seg.length > 0);
+    if (!firstSegment) {
+      return fallbackDir;
+    }
+    const convRoot = join2(resolve(brainDir), firstSegment);
+    return isPathInsideRoot(absFilePath, convRoot) ? convRoot : fallbackDir;
+  }
+  const canStepInto = (dir) => {
+    if (!isPathAllowed(dir) || isOverlyBroadMountRoot(dir)) {
+      return false;
+    }
+    if (realBrain && resolveRealPathSafely(dir) === realBrain) {
+      return false;
+    }
+    return true;
+  };
+  if (!canStepInto(fallbackDir)) {
+    return fallbackDir;
+  }
+  let gitRoot = "";
+  let cursor = fallbackDir;
+  for (let i = 0;i < 8; i += 1) {
+    if (existsSync(join2(cursor, ".git"))) {
+      gitRoot = cursor;
+      break;
+    }
+    const parent = dirname2(cursor);
+    if (parent === cursor || !canStepInto(parent)) {
+      break;
+    }
+    cursor = parent;
+  }
+  const probeBuf = htmlBuf ?? readFilePrefixSafely(absFilePath, 512 * 1024);
+  const neededDepth = probeBuf ? extractMaxParentRelativeDepth(probeBuf) : 0;
+  let relNeededRoot = fallbackDir;
+  for (let i = 0;i < neededDepth; i += 1) {
+    const parent = dirname2(relNeededRoot);
+    if (parent === relNeededRoot || !canStepInto(parent)) {
+      break;
+    }
+    relNeededRoot = parent;
+  }
+  if (gitRoot) {
+    return isPathInsideRoot(relNeededRoot, gitRoot) ? gitRoot : relNeededRoot;
+  }
+  return relNeededRoot;
 }
 function isPathInsideRoot(targetPath, rootPath) {
   const realRoot = resolveRealPathSafely(rootPath);
@@ -37464,18 +37584,21 @@ class MountRegistry {
   get(mountId) {
     return this.#mounts.get(mountId);
   }
+  listRootPaths() {
+    return [...this.#mounts.values()].map((m) => m.rootPath);
+  }
   mountForFile(absFilePath, candidateRoots) {
     const realFile = resolveRealPathSafely(absFilePath);
     let bestRoot = "";
     let bestRealLen = -1;
     for (const rootCandidate of candidateRoots) {
       const absCandidate = resolve2(rootCandidate);
-      if (!isPathAllowed(absCandidate) || !existsSync2(absCandidate)) {
+      if (!isPathAllowed(absCandidate) || !existsSync2(absCandidate) || isOverlyBroadMountRoot(absCandidate)) {
         continue;
       }
       if (isPathInsideRoot(realFile, absCandidate)) {
         const realCandidate = resolveRealPathSafely(absCandidate);
-        if (realCandidate.length > bestRealLen) {
+        if (bestRealLen === -1 || realCandidate.length < bestRealLen) {
           bestRealLen = realCandidate.length;
           bestRoot = absCandidate;
         }
@@ -37808,7 +37931,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.3.2";
+var SERVER_VERSION = "2.3.3";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -37862,31 +37985,6 @@ function verifyFileContentMatches(filePath, targetSize, targetHash) {
   } catch {
     return null;
   }
-}
-function hasParentRelativeAssetRef(htmlBuf) {
-  const htmlText = htmlBuf.toString("utf-8");
-  return /(?:src|href|poster)\s*=\s*["']\.\.\//i.test(htmlText) || /url\(\s*["']?\.\.\//i.test(htmlText);
-}
-function resolveBrainMountRoot(hitPath, rootBrainDir, htmlBuf) {
-  const fallbackDir = dirname4(hitPath);
-  if (!rootBrainDir || !hasParentRelativeAssetRef(htmlBuf)) {
-    return fallbackDir;
-  }
-  const realBrain = resolveRealPathSafely(rootBrainDir);
-  const realHit = resolveRealPathSafely(hitPath);
-  const rel = relative2(realBrain, realHit);
-  if (!rel || rel === ".." || rel.startsWith(`..${sep2}`) || isAbsolutePath(rel)) {
-    return fallbackDir;
-  }
-  const firstSegment = rel.split(sep2).find((seg) => seg.length > 0);
-  if (!firstSegment) {
-    return fallbackDir;
-  }
-  const convRoot = join4(resolve3(rootBrainDir), firstSegment);
-  return isPathInsideRoot(hitPath, convRoot) ? convRoot : fallbackDir;
-}
-function isAbsolutePath(p) {
-  return p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p);
 }
 async function createPreviewMcpRuntime(options = {}) {
   const dataDir = options.dataDir ?? join4(homedir3(), ".gemini", "antigravity", "plugin_data", "local-html-preview");
@@ -37958,7 +38056,21 @@ async function createPreviewMcpRuntime(options = {}) {
     }
   }
   async function scanAndBuildPayload(params) {
-    const extraDirs = params.workspaceDir ? [params.workspaceDir] : [];
+    const extraDirs = [];
+    if (params.workspaceDir) {
+      const resolvedWs = resolveInputPath(params.workspaceDir);
+      if (resolvedWs && isPathAllowed(resolvedWs) && existsSync3(resolvedWs) && !isOverlyBroadMountRoot(resolvedWs) && !(brainDir && isPathInsideRoot(resolvedWs, brainDir))) {
+        try {
+          if (statSync3(resolvedWs).isDirectory()) {
+            extraDirs.push(resolvedWs);
+            if (params.rememberCustom !== false) {
+              state.recentRoots = pushRecentUnique(state.recentRoots, resolvedWs, MAX_RECENT_ROOTS);
+              savePersistedState(statePath, state);
+            }
+          }
+        } catch {}
+      }
+    }
     const scanInputs = await collectKnownRoots(extraDirs);
     let directFile = null;
     const customPathRaw = params.customPath?.trim() || "";
@@ -37986,7 +38098,10 @@ async function createPreviewMcpRuntime(options = {}) {
         if (!isHtmlFilename(resolvedCustom)) {
           throw new Error(`暂不支持非 HTML 文件：${basename3(resolvedCustom)}`);
         }
-        const mounted = previewHttp.registry.mountForFile(resolvedCustom, scanInputs);
+        const inBrain = Boolean(brainDir && isPathInsideRoot(resolvedCustom, brainDir));
+        const inferredRoot = inferProjectMountRoot(resolvedCustom, undefined, brainDir);
+        const fileCandidateRoots = inBrain ? [inferredRoot] : [...scanInputs, inferredRoot];
+        const mounted = previewHttp.registry.mountForFile(resolvedCustom, fileCandidateRoots);
         if (!mounted) {
           throw new Error("无法挂载该文件所在目录");
         }
@@ -37998,7 +38113,7 @@ async function createPreviewMcpRuntime(options = {}) {
             previewUrl: previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, record3.relPath)
           };
         }
-        if (!scanInputs.includes(mounted.rootDir)) {
+        if (!inBrain && !scanInputs.includes(mounted.rootDir)) {
           scanInputs.push(mounted.rootDir);
         }
       } else {
@@ -38047,9 +38162,15 @@ async function createPreviewMcpRuntime(options = {}) {
       currentFingerprint
     };
   }
-  async function openHtmlRecord(rawFilePath, knownRoots) {
+  async function openHtmlRecord(rawFilePath, knownRoots, htmlBuf) {
     const absFile = validateTargetFilePath(rawFilePath, { requireHtml: true });
-    const candidateRoots = knownRoots ?? await collectKnownRoots();
+    const inBrain = Boolean(brainDir && isPathInsideRoot(absFile, brainDir));
+    const inferredRoot = inferProjectMountRoot(absFile, htmlBuf, brainDir);
+    const candidateRoots = inBrain ? [inferredRoot] : [
+      ...knownRoots ?? await collectKnownRoots(),
+      ...previewHttp.registry.listRootPaths().filter((r) => !(brainDir && isPathInsideRoot(r, brainDir))),
+      inferredRoot
+    ];
     const mounted = previewHttp.registry.mountForFile(absFile, candidateRoots);
     if (!mounted) {
       throw new Error("无法挂载文件所在目录");
@@ -38225,9 +38346,7 @@ async function createPreviewMcpRuntime(options = {}) {
       if (!matchedBuf) {
         return null;
       }
-      const inBrain = Boolean(brainDir && isPathInsideRoot(absCandidate, brainDir));
-      const mountRoots = inBrain ? [resolveBrainMountRoot(absCandidate, brainDir, matchedBuf)] : candidateRoots ?? await getKnownRoots();
-      const opened = await openHtmlRecord(absCandidate, mountRoots);
+      const opened = await openHtmlRecord(absCandidate, candidateRoots, matchedBuf);
       return {
         content: [{ type: "text", text: `matched:${absCandidate}` }],
         structuredContent: {

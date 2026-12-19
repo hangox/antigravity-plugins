@@ -14,7 +14,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -117,6 +117,148 @@ export function resolveRealPathSafely(targetPath: string): string {
     missingParts.push(basename(cursor));
     cursor = parent;
   }
+}
+
+/** 判断目录是否为过宽的系统或用户顶层目录（禁止自动选为站点挂载根） */
+export function isOverlyBroadMountRoot(absDir: string): boolean {
+  const realDir = resolveRealPathSafely(absDir);
+  const blockedExact = new Set<string>([
+    '/',
+    '/Users',
+    '/home',
+    '/var',
+    '/private',
+    '/private/var',
+    '/tmp',
+    '/private/tmp',
+    resolveRealPathSafely(tmpdir()),
+    resolveRealPathSafely(homedir()),
+    resolveRealPathSafely(join(homedir(), 'Desktop')),
+    resolveRealPathSafely(join(homedir(), 'Downloads')),
+    resolveRealPathSafely(join(homedir(), 'Documents')),
+  ]);
+  return blockedExact.has(realDir);
+}
+
+/** 计算 HTML 前 512KB 内连续 ../ 相对引用的最大层级（无引用返回 0） */
+export function extractMaxParentRelativeDepth(htmlBuf: Buffer, maxCap = 6): number {
+  const htmlText = htmlBuf.subarray(0, 512 * 1024).toString('utf-8');
+  let maxDepth = 0;
+  const patterns = [
+    /(?:src|href|poster)\s*=\s*["']((?:\.\.\/)+)/gi,
+    /url\(\s*["']?((?:\.\.\/)+)/gi,
+  ];
+  for (const regex of patterns) {
+    for (const match of htmlText.matchAll(regex)) {
+      const prefix = match[1] ?? '';
+      const depth = (prefix.match(/\.\.\//g) ?? []).length;
+      if (depth > maxDepth) {
+        maxDepth = depth;
+      }
+      if (maxDepth >= maxCap) {
+        return maxCap;
+      }
+    }
+  }
+  return maxDepth;
+}
+
+/** 安全读取文件前缀字节（最多 maxBytes） */
+function readFilePrefixSafely(absFilePath: string, maxBytes: number): Buffer | null {
+  try {
+    if (!existsSync(absFilePath)) return null;
+    const st = statSync(absFilePath);
+    if (!st.isFile() || st.size === 0) return null;
+    const readLen = Math.min(st.size, maxBytes);
+    const buf = Buffer.alloc(readLen);
+    const fd = openSync(absFilePath, 'r');
+    try {
+      const bytesRead = readSync(fd, buf, 0, readLen, 0);
+      return buf.subarray(0, bytesRead);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 推断 HTML 文件的安全挂载根目录：
+ * - brain 对话产物内：有 ../ 时上提至单个 <convId> 目录，否则保持文件所在目录（绝不挂载整个 brainDir）
+ * - 普通目录：结合 .git 仓库根与 HTML ../ 引用层数安全上提，绝不越过过宽系统/用户顶层目录
+ */
+export function inferProjectMountRoot(
+  absFilePath: string,
+  htmlBuf?: Buffer,
+  brainDir?: string
+): string {
+  const fallbackDir = dirname(absFilePath);
+  const realBrain = brainDir ? resolveRealPathSafely(brainDir) : '';
+
+  if (brainDir && isPathInsideRoot(absFilePath, brainDir)) {
+    const buf = htmlBuf ?? readFilePrefixSafely(absFilePath, 512 * 1024);
+    if (!buf || extractMaxParentRelativeDepth(buf) === 0) {
+      return fallbackDir;
+    }
+    const realHit = resolveRealPathSafely(absFilePath);
+    const rel = relative(realBrain, realHit);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return fallbackDir;
+    }
+    const firstSegment = rel.split(sep).find((seg) => seg.length > 0);
+    if (!firstSegment) {
+      return fallbackDir;
+    }
+    const convRoot = join(resolve(brainDir), firstSegment);
+    return isPathInsideRoot(absFilePath, convRoot) ? convRoot : fallbackDir;
+  }
+
+  const canStepInto = (dir: string): boolean => {
+    if (!isPathAllowed(dir) || isOverlyBroadMountRoot(dir)) {
+      return false;
+    }
+    if (realBrain && resolveRealPathSafely(dir) === realBrain) {
+      return false;
+    }
+    return true;
+  };
+
+  if (!canStepInto(fallbackDir)) {
+    return fallbackDir;
+  }
+
+  // 向上最多 8 层探测最近的 .git 仓库根
+  let gitRoot = '';
+  let cursor = fallbackDir;
+  for (let i = 0; i < 8; i += 1) {
+    if (existsSync(join(cursor, '.git'))) {
+      gitRoot = cursor;
+      break;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor || !canStepInto(parent)) {
+      break;
+    }
+    cursor = parent;
+  }
+
+  const probeBuf = htmlBuf ?? readFilePrefixSafely(absFilePath, 512 * 1024);
+  const neededDepth = probeBuf ? extractMaxParentRelativeDepth(probeBuf) : 0;
+
+  let relNeededRoot = fallbackDir;
+  for (let i = 0; i < neededDepth; i += 1) {
+    const parent = dirname(relNeededRoot);
+    if (parent === relNeededRoot || !canStepInto(parent)) {
+      break;
+    }
+    relNeededRoot = parent;
+  }
+
+  if (gitRoot) {
+    return isPathInsideRoot(relNeededRoot, gitRoot) ? gitRoot : relNeededRoot;
+  }
+  return relNeededRoot;
 }
 
 /** 校验 targetPath 是否严格位于 rootPath 内部（允许等于 rootPath 本身） */

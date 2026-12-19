@@ -1,6 +1,6 @@
 {
   "name": "local-html-preview-mcp",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "type": "module",
   "scripts": {
     "build": "bun run scripts/build.ts",

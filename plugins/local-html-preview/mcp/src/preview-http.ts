@@ -20,6 +20,7 @@ import {
   buildHtmlFileRecord,
   computeMountId,
   isHtmlFilename,
+  isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
   resolveInputPath,
@@ -169,7 +170,12 @@ export class MountRegistry {
     return this.#mounts.get(mountId);
   }
 
-  /** 根据已知根目录集合为文件挑选最优挂载根（优先已有大根目录，确保上级相对资源可读） */
+  /** 返回当前已挂载的所有根目录路径 */
+  listRootPaths(): string[] {
+    return [...this.#mounts.values()].map((m) => m.rootPath);
+  }
+
+  /** 根据已知根目录集合为文件挑选最优挂载根（优先外层大根目录，确保上级相对资源可读） */
   mountForFile(absFilePath: string, candidateRoots: string[]): { entry: MountEntry; rootDir: string } | null {
     const realFile = resolveRealPathSafely(absFilePath);
     let bestRoot = '';
@@ -177,12 +183,12 @@ export class MountRegistry {
 
     for (const rootCandidate of candidateRoots) {
       const absCandidate = resolve(rootCandidate);
-      if (!isPathAllowed(absCandidate) || !existsSync(absCandidate)) {
+      if (!isPathAllowed(absCandidate) || !existsSync(absCandidate) || isOverlyBroadMountRoot(absCandidate)) {
         continue;
       }
       if (isPathInsideRoot(realFile, absCandidate)) {
         const realCandidate = resolveRealPathSafely(absCandidate);
-        if (realCandidate.length > bestRealLen) {
+        if (bestRealLen === -1 || realCandidate.length < bestRealLen) {
           bestRealLen = realCandidate.length;
           bestRoot = absCandidate;
         }

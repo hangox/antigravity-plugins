@@ -15,7 +15,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
@@ -44,7 +44,9 @@ import {
   buildHtmlFileRecord,
   computePreviewFingerprint,
   findHtmlCandidatesInBrainDir,
+  inferProjectMountRoot,
   isHtmlFilename,
+  isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
   readHtmlSourceSafely,
@@ -55,7 +57,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.3.2';
+const SERVER_VERSION = '2.3.3';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -125,36 +127,6 @@ function verifyFileContentMatches(filePath: string, targetSize: number, targetHa
   } catch {
     return null;
   }
-}
-
-/** 判断 HTML 是否引用了上级相对路径（../）静态资源 */
-function hasParentRelativeAssetRef(htmlBuf: Buffer): boolean {
-  const htmlText = htmlBuf.toString('utf-8');
-  return /(?:src|href|poster)\s*=\s*["']\.\.\//i.test(htmlText) || /url\(\s*["']?\.\.\//i.test(htmlText);
-}
-
-/** 为命中的 brain 对话产物文件决定最小安全挂载根目录（绝不挂载整个 brainDir） */
-function resolveBrainMountRoot(hitPath: string, rootBrainDir: string, htmlBuf: Buffer): string {
-  const fallbackDir = dirname(hitPath);
-  if (!rootBrainDir || !hasParentRelativeAssetRef(htmlBuf)) {
-    return fallbackDir;
-  }
-  const realBrain = resolveRealPathSafely(rootBrainDir);
-  const realHit = resolveRealPathSafely(hitPath);
-  const rel = relative(realBrain, realHit);
-  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolutePath(rel)) {
-    return fallbackDir;
-  }
-  const firstSegment = rel.split(sep).find((seg) => seg.length > 0);
-  if (!firstSegment) {
-    return fallbackDir;
-  }
-  const convRoot = join(resolve(rootBrainDir), firstSegment);
-  return isPathInsideRoot(hitPath, convRoot) ? convRoot : fallbackDir;
-}
-
-function isAbsolutePath(p: string): boolean {
-  return p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p);
 }
 
 export interface PreviewMcpRuntime {
@@ -272,7 +244,29 @@ export async function createPreviewMcpRuntime(
     currentPreviewUrl: string;
     currentFingerprint: string;
   }> {
-    const extraDirs = params.workspaceDir ? [params.workspaceDir] : [];
+    const extraDirs: string[] = [];
+    if (params.workspaceDir) {
+      const resolvedWs = resolveInputPath(params.workspaceDir);
+      if (
+        resolvedWs &&
+        isPathAllowed(resolvedWs) &&
+        existsSync(resolvedWs) &&
+        !isOverlyBroadMountRoot(resolvedWs) &&
+        !(brainDir && isPathInsideRoot(resolvedWs, brainDir))
+      ) {
+        try {
+          if (statSync(resolvedWs).isDirectory()) {
+            extraDirs.push(resolvedWs);
+            if (params.rememberCustom !== false) {
+              state.recentRoots = pushRecentUnique(state.recentRoots, resolvedWs, MAX_RECENT_ROOTS);
+              savePersistedState(statePath, state);
+            }
+          }
+        } catch {
+          // 忽略不可访问的 workspaceDir
+        }
+      }
+    }
     const scanInputs = await collectKnownRoots(extraDirs);
     let directFile: EnrichedHtmlFile | null = null;
 
@@ -301,7 +295,10 @@ export async function createPreviewMcpRuntime(
         if (!isHtmlFilename(resolvedCustom)) {
           throw new Error(`暂不支持非 HTML 文件：${basename(resolvedCustom)}`);
         }
-        const mounted = previewHttp.registry.mountForFile(resolvedCustom, scanInputs);
+        const inBrain = Boolean(brainDir && isPathInsideRoot(resolvedCustom, brainDir));
+        const inferredRoot = inferProjectMountRoot(resolvedCustom, undefined, brainDir);
+        const fileCandidateRoots = inBrain ? [inferredRoot] : [...scanInputs, inferredRoot];
+        const mounted = previewHttp.registry.mountForFile(resolvedCustom, fileCandidateRoots);
         if (!mounted) {
           throw new Error('无法挂载该文件所在目录');
         }
@@ -313,7 +310,7 @@ export async function createPreviewMcpRuntime(
             previewUrl: previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, record.relPath),
           };
         }
-        if (!scanInputs.includes(mounted.rootDir)) {
+        if (!inBrain && !scanInputs.includes(mounted.rootDir)) {
           scanInputs.push(mounted.rootDir);
         }
       } else {
@@ -381,7 +378,8 @@ export async function createPreviewMcpRuntime(
   /** 挂载并记录打开单个 HTML 文件 */
   async function openHtmlRecord(
     rawFilePath: string,
-    knownRoots?: string[]
+    knownRoots?: string[],
+    htmlBuf?: Buffer
   ): Promise<{
     file: EnrichedHtmlFile | null;
     previewUrl: string;
@@ -389,7 +387,17 @@ export async function createPreviewMcpRuntime(
     fingerprint: string;
   }> {
     const absFile = validateTargetFilePath(rawFilePath, { requireHtml: true });
-    const candidateRoots = knownRoots ?? (await collectKnownRoots());
+    const inBrain = Boolean(brainDir && isPathInsideRoot(absFile, brainDir));
+    const inferredRoot = inferProjectMountRoot(absFile, htmlBuf, brainDir);
+    const candidateRoots = inBrain
+      ? [inferredRoot]
+      : [
+          ...(knownRoots ?? (await collectKnownRoots())),
+          ...previewHttp.registry
+            .listRootPaths()
+            .filter((r) => !(brainDir && isPathInsideRoot(r, brainDir))),
+          inferredRoot,
+        ];
     const mounted = previewHttp.registry.mountForFile(absFile, candidateRoots);
     if (!mounted) {
       throw new Error('无法挂载文件所在目录');
@@ -613,12 +621,7 @@ export async function createPreviewMcpRuntime(
           return null;
         }
 
-        const inBrain = Boolean(brainDir && isPathInsideRoot(absCandidate, brainDir));
-        const mountRoots = inBrain
-          ? [resolveBrainMountRoot(absCandidate, brainDir, matchedBuf)]
-          : candidateRoots ?? (await getKnownRoots());
-
-        const opened = await openHtmlRecord(absCandidate, mountRoots);
+        const opened = await openHtmlRecord(absCandidate, candidateRoots, matchedBuf);
         return {
           content: [{ type: 'text' as const, text: `matched:${absCandidate}` }],
           structuredContent: {
