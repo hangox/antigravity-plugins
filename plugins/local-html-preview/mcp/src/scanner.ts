@@ -1,0 +1,689 @@
+/**
+ * 本地 HTML 文件扫描、安全路径校验与变更指纹计算模块
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** 扫描单个目录时的最大递归深度 */
+const MAX_SCAN_DEPTH = 6;
+
+/** 单次扫描最终返回的最大文件数量 */
+const MAX_RESULT_FILES = 300;
+
+/** 排序前最多收集的候选文件上限，避免高优先级目录靠后被过早截断 */
+const MAX_COLLECT_CANDIDATES = 1200;
+
+/** 提取 HTML title 时读取的最大文件前缀字节数 */
+const TITLE_READ_BYTES = 8192;
+
+/** 计算目录指纹时子目录内最多检查的文件数 */
+const MAX_FINGERPRINT_SUBFILES = 100;
+
+/** 扫描时默认跳过的目录名称集合 */
+export const IGNORED_DIR_NAMES = new Set<string>([
+  'node_modules',
+  '.git',
+  '.build',
+  'DerivedData',
+  '.venv',
+  '__pycache__',
+  '.next',
+  '.nuxt',
+  'target',
+  'build',
+  '.stversions',
+  'local_cache',
+  '.specstory',
+  '.system_generated',
+  '.user_uploaded',
+  'browser_sandbox',
+  'tempmediaStorage',
+]);
+
+/** 禁止读取与暴露的敏感路径列表 */
+function getBlockedPaths(): string[] {
+  const home = homedir();
+  const candidates = [
+    join(home, '.ssh'),
+    join(home, '.aws'),
+    join(home, '.gnupg'),
+    join(home, '.kube'),
+    join(home, '.netrc'),
+    join(home, '.gemini', 'oauth_creds.json'),
+    join(home, '.gemini', 'google_accounts.json'),
+    '/etc/shadow',
+    '/etc/master.passwd',
+    '/private/etc',
+    '/etc',
+    '/System',
+  ];
+  const normalized = new Set<string>();
+  for (const item of candidates) {
+    const resolved = resolve(item);
+    normalized.add(resolved);
+    try {
+      if (existsSync(resolved)) {
+        normalized.add(realpathSync(resolved));
+      }
+    } catch {
+      // 忽略无法解析的敏感路径
+    }
+  }
+  return [...normalized];
+}
+
+const BLOCKED_PATHS = getBlockedPaths();
+
+/** 对可能尚未完全存在的路径逐层向上消解符号链接 */
+export function resolveRealPathSafely(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  try {
+    if (existsSync(resolved)) {
+      return realpathSync(resolved);
+    }
+  } catch {
+    // 若无权限或坏链，继续走祖先路径回溯
+  }
+
+  const missingParts: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      if (existsSync(cursor)) {
+        const realBase = realpathSync(cursor);
+        return missingParts.length > 0 ? join(realBase, ...missingParts.reverse()) : realBase;
+      }
+    } catch {
+      // 忽略当前层级检查异常
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return resolved;
+    }
+    missingParts.push(basename(cursor));
+    cursor = parent;
+  }
+}
+
+/** 校验 targetPath 是否严格位于 rootPath 内部（允许等于 rootPath 本身） */
+export function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
+  const realRoot = resolveRealPathSafely(rootPath);
+  const realTarget = resolveRealPathSafely(targetPath);
+  const rel = relative(realRoot, realTarget);
+  if (rel === '') {
+    return true;
+  }
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** 校验路径是否处于允许访问的安全范围内 */
+export function isPathAllowed(absPath: string): boolean {
+  if (!absPath || typeof absPath !== 'string' || absPath.includes('\0')) {
+    return false;
+  }
+  const resolved = resolve(absPath);
+  const realTarget = resolveRealPathSafely(resolved);
+  for (const blocked of BLOCKED_PATHS) {
+    if (
+      resolved === blocked ||
+      resolved.startsWith(`${blocked}${sep}`) ||
+      realTarget === blocked ||
+      realTarget.startsWith(`${blocked}${sep}`)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 将普通路径、~ 路径或 file:// URI 统一规范化为本地绝对路径 */
+export function resolveInputPath(rawInput: string): string | null {
+  if (typeof rawInput !== 'string') {
+    return null;
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return null;
+  }
+
+  let fsPath = trimmed;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      fsPath = fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  } else if (trimmed === '~') {
+    fsPath = homedir();
+  } else if (trimmed.startsWith('~/')) {
+    fsPath = join(homedir(), trimmed.slice(2));
+  }
+
+  if (!isAbsolute(fsPath)) {
+    return null;
+  }
+  return resolve(fsPath);
+}
+
+/** 判断文件名是否为 HTML 文件 */
+export function isHtmlFilename(filePath: string): boolean {
+  const ext = extname(filePath).toLowerCase();
+  return ext === '.html' || ext === '.htm';
+}
+
+/** 将路径片段转换为统一的 POSIX 相对路径 */
+export function toPosixRelativePath(rootDir: string, filePath: string): string {
+  const rel = relative(rootDir, filePath);
+  return sep === '/' ? rel : rel.split(sep).join('/');
+}
+
+/** 为根目录计算稳定的 12 位短挂载 ID */
+export function computeMountId(realRoot: string): string {
+  return createHash('sha256').update(realRoot).digest('hex').slice(0, 12);
+}
+
+/** 解码标题中常见的 HTML 实体 */
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    });
+}
+
+/** 从 HTML 文件前 8KB 快速提取 <title> 文本，缺失时回退为文件名 */
+export function extractHtmlTitle(filePath: string): string {
+  const fallback = basename(filePath);
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(TITLE_READ_BYTES);
+    const bytesRead = readSync(fd, buf, 0, TITLE_READ_BYTES, 0);
+    if (bytesRead <= 0) {
+      return fallback;
+    }
+    const snippet = buf.subarray(0, bytesRead).toString('utf-8');
+    const match = snippet.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    if (!match) {
+      return fallback;
+    }
+    const cleaned = decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
+    return cleaned || fallback;
+  } catch {
+    return fallback;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 忽略关闭句柄异常
+      }
+    }
+  }
+}
+
+/** 根据相对路径与绝对路径估算 HTML 展示优先级（越高越靠前） */
+export function computeHtmlPriority(absPath: string): number {
+  const norm = absPath.replace(/\\/g, '/').toLowerCase();
+  if (norm.includes('/output/design/') || norm.endsWith('/output/design')) {
+    return 100;
+  }
+  if (norm.includes('/output/qa-reports/') || norm.includes('/qa-reports/') || norm.includes('/qa-report/')) {
+    return 90;
+  }
+  if (norm.includes('/design/')) {
+    return 75;
+  }
+  if (norm.includes('preview') || norm.includes('report')) {
+    return 60;
+  }
+  return 10;
+}
+
+export interface ScannedHtmlFile {
+  path: string;
+  root: string;
+  relPath: string;
+  name: string;
+  dirGroup: string;
+  title: string;
+  size: number;
+  mtimeMs: number;
+  priority: number;
+}
+
+export interface ScanHtmlOptions {
+  maxDepth?: number;
+  maxResults?: number;
+}
+
+/** 构造单条 HTML 文件元数据 */
+export function buildHtmlFileRecord(absFilePath: string, rootDir: string): ScannedHtmlFile | null {
+  if (!isPathAllowed(absFilePath) || !isPathInsideRoot(absFilePath, rootDir)) {
+    return null;
+  }
+  try {
+    const st = statSync(absFilePath);
+    if (!st.isFile()) {
+      return null;
+    }
+    const relPath = toPosixRelativePath(rootDir, absFilePath);
+    const slashIdx = relPath.lastIndexOf('/');
+    const dirGroup = slashIdx > 0 ? relPath.slice(0, slashIdx) : '.';
+    return {
+      path: absFilePath,
+      root: rootDir,
+      relPath,
+      name: basename(absFilePath),
+      dirGroup,
+      title: extractHtmlTitle(absFilePath),
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      priority: computeHtmlPriority(absFilePath),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 扫描多个目录或单文件入口下的 HTML 文件，按设计稿/报告优先及修改时间降序返回
+ */
+export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}): ScannedHtmlFile[] {
+  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxResults = options.maxResults ?? MAX_RESULT_FILES;
+
+  const byRealPath = new Map<string, ScannedHtmlFile>();
+  const visitedDirs = new Set<string>();
+
+  const recordFile = (filePath: string, rootDir: string): boolean => {
+    if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      return false;
+    }
+    if (!isPathAllowed(filePath)) {
+      return false;
+    }
+    const realFile = resolveRealPathSafely(filePath);
+    if (byRealPath.has(realFile)) {
+      return true;
+    }
+    const item = buildHtmlFileRecord(filePath, rootDir);
+    if (item) {
+      byRealPath.set(realFile, item);
+    }
+    return true;
+  };
+
+  const walkDirectory = (dirPath: string, rootDir: string, depth: number): void => {
+    if (depth > maxDepth || byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      return;
+    }
+    if (!isPathAllowed(dirPath)) {
+      return;
+    }
+    const realDir = resolveRealPathSafely(dirPath);
+    if (visitedDirs.has(realDir)) {
+      return;
+    }
+    visitedDirs.add(realDir);
+
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+        break;
+      }
+      const entryPath = join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        // 对符号链接仅在明确处于安全边界且不指向敏感路径时继续探测
+        try {
+          const targetStat = statSync(entryPath);
+          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, rootDir)) {
+            continue;
+          }
+          if (targetStat.isDirectory() && !IGNORED_DIR_NAMES.has(entry.name)) {
+            walkDirectory(entryPath, rootDir, depth + 1);
+          } else if (targetStat.isFile() && isHtmlFilename(entry.name)) {
+            recordFile(entryPath, rootDir);
+          }
+        } catch {
+          continue;
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        if (IGNORED_DIR_NAMES.has(entry.name)) {
+          continue;
+        }
+        walkDirectory(entryPath, rootDir, depth + 1);
+      } else if (entry.isFile() && isHtmlFilename(entry.name)) {
+        recordFile(entryPath, rootDir);
+      }
+    }
+  };
+
+  for (const rawInput of rawInputs) {
+    const resolved = resolveInputPath(rawInput) ?? (isAbsolute(rawInput) ? resolve(rawInput) : null);
+    if (!resolved || !isPathAllowed(resolved) || !existsSync(resolved)) {
+      continue;
+    }
+    try {
+      const st = lstatSync(resolved);
+      const realSt = st.isSymbolicLink() ? statSync(resolved) : st;
+      if (realSt.isDirectory()) {
+        walkDirectory(resolved, resolved, 0);
+      } else if (realSt.isFile() && isHtmlFilename(resolved)) {
+        recordFile(resolved, dirname(resolved));
+      }
+    } catch {
+      // 忽略无权访问或失效的入口路径
+    }
+  }
+
+  return [...byRealPath.values()]
+    .sort((a, b) => {
+      if (b.priority !== a.priority) {
+        return b.priority - a.priority;
+      }
+      if (b.mtimeMs !== a.mtimeMs) {
+        return b.mtimeMs - a.mtimeMs;
+      }
+      return a.relPath.localeCompare(b.relPath);
+    })
+    .slice(0, maxResults);
+}
+
+export interface PreviewFingerprint {
+  exists: boolean;
+  mtimeMs: number;
+  fingerprint: string;
+}
+
+/** 常用静态资源子目录名，热刷新时一并纳入变更探测 */
+const WATCH_SUBDIRS = ['images', 'img', 'screenshots', 'qa-shots', 'assets', 'css', 'js', 'media', 'static'];
+
+/**
+ * 计算 HTML 文件及其同目录和常用资源子目录的变更指纹，用于前端热刷新判定
+ */
+export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint {
+  if (!isPathAllowed(htmlPath)) {
+    return { exists: false, mtimeMs: 0, fingerprint: 'forbidden' };
+  }
+  try {
+    const st = statSync(htmlPath);
+    if (!st.isFile()) {
+      return { exists: false, mtimeMs: 0, fingerprint: 'missing' };
+    }
+
+    let maxMtime = st.mtimeMs;
+    let fileCount = 1;
+    let totalSize = st.size;
+
+    const parentDir = dirname(htmlPath);
+    const collectDir = (dir: string, limit: number): void => {
+      let checked = 0;
+      try {
+        const entries = readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (checked >= limit) {
+            break;
+          }
+          if (entry.isFile() || entry.isSymbolicLink()) {
+            const p = join(dir, entry.name);
+            if (!isPathAllowed(p)) {
+              continue;
+            }
+            try {
+              const est = statSync(p);
+              if (est.isFile()) {
+                fileCount += 1;
+                totalSize += est.size;
+                if (est.mtimeMs > maxMtime) {
+                  maxMtime = est.mtimeMs;
+                }
+                checked += 1;
+              }
+            } catch {
+              // 忽略单个损坏或无权读取的子项
+            }
+          }
+        }
+      } catch {
+        // 忽略目录列举失败
+      }
+    };
+
+    collectDir(parentDir, MAX_FINGERPRINT_SUBFILES);
+    for (const sub of WATCH_SUBDIRS) {
+      const subPath = join(parentDir, sub);
+      if (existsSync(subPath)) {
+        collectDir(subPath, MAX_FINGERPRINT_SUBFILES);
+      }
+    }
+
+    return {
+      exists: true,
+      mtimeMs: st.mtimeMs,
+      fingerprint: `${fileCount}:${Math.round(maxMtime)}:${totalSize}`,
+    };
+  } catch {
+    return { exists: false, mtimeMs: 0, fingerprint: 'missing' };
+  }
+}
+
+/**
+ * 在 Antigravity 对话产物目录（brain）中按文件名与字节大小快速查找候选 HTML 文件。
+ * 一级会话目录按 mtime 降序排列，确保最近活跃对话优先命中。
+ */
+export function findHtmlCandidatesInBrainDir(
+  brainDir: string,
+  targetName: string,
+  targetSize: number,
+  maxDepth = 5
+): string[] {
+  const MAX_HITS = 200;
+  if (!brainDir || !targetName || targetSize < 0) {
+    return [];
+  }
+  const absBrainDir = resolve(brainDir);
+  if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
+    return [];
+  }
+  try {
+    if (!statSync(absBrainDir).isDirectory()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+
+  let topEntries;
+  try {
+    topEntries = readdirSync(absBrainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const convDirs: Array<{ path: string; mtimeMs: number }> = [];
+  for (const entry of topEntries) {
+    if (IGNORED_DIR_NAMES.has(entry.name)) {
+      continue;
+    }
+    const convPath = join(absBrainDir, entry.name);
+    if (!isPathAllowed(convPath)) {
+      continue;
+    }
+    try {
+      if (entry.isSymbolicLink()) {
+        if (!isPathInsideRoot(convPath, absBrainDir)) {
+          continue;
+        }
+        const st = statSync(convPath);
+        if (st.isDirectory()) {
+          convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+        }
+      } else if (entry.isDirectory()) {
+        const st = statSync(convPath);
+        convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // 忽略无法访问的一级会话目录
+    }
+  }
+
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const hits: string[] = [];
+  const seenFiles = new Set<string>();
+  const visitedDirs = new Set<string>();
+
+  const walkConvDir = (dirPath: string, convRoot: string, depth: number): void => {
+    if (depth > maxDepth || hits.length >= MAX_HITS) {
+      return;
+    }
+    if (!isPathAllowed(dirPath)) {
+      return;
+    }
+    const realDir = resolveRealPathSafely(dirPath);
+    if (visitedDirs.has(realDir)) {
+      return;
+    }
+    visitedDirs.add(realDir);
+
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (hits.length >= MAX_HITS) {
+        break;
+      }
+      const entryPath = join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, convRoot)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isDirectory()) {
+            if (!IGNORED_DIR_NAMES.has(entry.name)) {
+              walkConvDir(entryPath, convRoot, depth + 1);
+            }
+          } else if (st.isFile() && entry.name === targetName && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {
+          // 忽略损坏的符号链接
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+          walkConvDir(entryPath, convRoot, depth + 1);
+        }
+      } else if (entry.isFile() && entry.name === targetName) {
+        try {
+          if (!isPathAllowed(entryPath)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isFile() && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {
+          // 忽略无法 stat 的文件
+        }
+      }
+    }
+  };
+
+  for (const conv of convDirs) {
+    if (hits.length >= MAX_HITS) {
+      break;
+    }
+    walkConvDir(conv.path, conv.path, 0);
+  }
+
+  return hits;
+}
+
+/** 构造安全的 UTF-8 源码读取结果 */
+export function readHtmlSourceSafely(
+  filePath: string,
+  maxBytes = 2 * 1024 * 1024
+): { content: string; size: number; mtimeMs: number; truncated: boolean } | null {
+  if (!isPathAllowed(filePath)) {
+    return null;
+  }
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) {
+      return null;
+    }
+    if (st.size <= maxBytes) {
+      return {
+        content: readFileSync(filePath, 'utf-8'),
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        truncated: false,
+      };
+    }
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+      return {
+        content: buf.subarray(0, bytesRead).toString('utf-8'),
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        truncated: true,
+      };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}

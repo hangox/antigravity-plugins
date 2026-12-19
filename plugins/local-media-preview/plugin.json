@@ -1,0 +1,18 @@
+{
+  "name": "local-media-preview",
+  "displayName": "反重力影音预览",
+  "version": "1.0.0",
+  "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "homepage": "https://github.com/hangox/antigravity-plugins",
+  "repository": "https://github.com/hangox/antigravity-plugins",
+  "suggestedPrompts": [
+    "在反重力影音预览面板打开本地大体积 MP4 视频",
+    "点击预览本地音视频文件并按时间码批注当前画面",
+    "按项目分别记忆视频播放时的静音开关与默认音量"
+  ]
+}

@@ -1,0 +1,7 @@
+# 依赖目录、构建临时产物与系统文件（注意：保留 plugins/*/mcp/dist/ 入库，便于安装即用）
+**/node_modules/
+release-artifacts/
+.DS_Store
+*.log
+.worktrees/
+.tmp/

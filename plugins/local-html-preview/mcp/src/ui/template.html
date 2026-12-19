@@ -1,0 +1,1426 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
+  <title>Local HTML Preview</title>
+  <style>
+    :root {
+      --lhp-bg: var(--color-background-primary, #f6f7f9);
+      --lhp-fg: var(--color-text-primary, #111827);
+      --lhp-muted: var(--color-text-secondary, color-mix(in srgb, var(--lhp-fg) 58%, var(--lhp-bg)));
+      --lhp-card: var(--color-background-secondary, color-mix(in srgb, var(--lhp-bg) 35%, #ffffff));
+      --lhp-hover: color-mix(in srgb, var(--lhp-fg) 6%, transparent);
+      --lhp-border: var(--color-border-primary, color-mix(in srgb, var(--lhp-fg) 13%, transparent));
+      --lhp-primary: var(--color-ring-primary, #0284c7);
+      --lhp-primary-fg: var(--color-text-inverse, #ffffff);
+      --lhp-input-bg: var(--color-background-tertiary, color-mix(in srgb, var(--lhp-card) 82%, var(--lhp-bg)));
+      --lhp-badge-bg: color-mix(in srgb, var(--lhp-primary) 13%, transparent);
+      --lhp-danger: var(--color-text-danger, #dc2626);
+      --lhp-success: var(--color-text-success, #16a34a);
+      --lhp-capsule-bg: #ffffff;
+      --lhp-capsule-kbd-bg: rgba(15, 23, 42, 0.06);
+      --lhp-font: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif);
+      --lhp-mono: var(--font-mono, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace);
+    }
+
+    :root[data-theme="dark"] {
+      --lhp-bg: var(--color-background-primary, #111318);
+      --lhp-fg: var(--color-text-primary, #e5e7eb);
+      --lhp-muted: var(--color-text-secondary, #9ca3af);
+      --lhp-card: var(--color-background-secondary, #1b1f27);
+      --lhp-border: var(--color-border-primary, rgba(255, 255, 255, 0.14));
+      --lhp-input-bg: var(--color-background-tertiary, #161920);
+      --lhp-capsule-bg: var(--color-background-secondary, #232833);
+      --lhp-capsule-kbd-bg: rgba(255, 255, 255, 0.10);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--lhp-bg);
+      color: var(--lhp-fg);
+      font-family: var(--lhp-font);
+      font-size: 12px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .toolbar {
+      flex-shrink: 0;
+      background: var(--lhp-card);
+      border-bottom: 1px solid var(--lhp-border);
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      z-index: 20;
+    }
+
+    .toolbar-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      background: transparent;
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--lhp-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn.active {
+      background: var(--lhp-badge-bg);
+      border-color: color-mix(in srgb, var(--lhp-primary) 50%, transparent);
+      color: var(--lhp-primary);
+      font-weight: 600;
+    }
+
+    .btn-primary {
+      background: var(--lhp-primary);
+      border-color: var(--lhp-primary);
+      color: var(--lhp-primary-fg);
+      font-weight: 600;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.92;
+      background: var(--lhp-primary);
+    }
+
+    .btn-danger-ghost:hover:not(:disabled) {
+      color: var(--lhp-danger);
+      border-color: color-mix(in srgb, var(--lhp-danger) 40%, transparent);
+    }
+
+    .btn-icon {
+      width: 26px;
+      padding: 0;
+    }
+
+    .count-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--lhp-badge-bg);
+      color: var(--lhp-primary);
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .file-select {
+      flex: 1 1 180px;
+      min-width: 120px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+
+    .file-select:focus,
+    .path-input:focus,
+    .drawer-search:focus {
+      border-color: var(--lhp-primary);
+    }
+
+    .path-form {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 1.2 1 200px;
+      min-width: 140px;
+    }
+
+    .path-input {
+      flex: 1;
+      min-width: 0;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      color: var(--lhp-fg);
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      outline: none;
+    }
+
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--lhp-border);
+      border-radius: 6px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
+      height: 24px;
+      padding: 0 8px;
+      border: none;
+      border-right: 1px solid var(--lhp-border);
+      background: transparent;
+      color: var(--lhp-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .seg-btn:last-child {
+      border-right: none;
+    }
+
+    .seg-btn:hover {
+      background: var(--lhp-hover);
+      color: var(--lhp-fg);
+    }
+
+    .seg-btn.active {
+      background: var(--lhp-badge-bg);
+      color: var(--lhp-primary);
+      font-weight: 600;
+    }
+
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      color: var(--lhp-muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .toggle-pill input {
+      margin: 0;
+      accent-color: var(--lhp-primary);
+      cursor: pointer;
+    }
+
+    .toggle-pill.on {
+      color: var(--lhp-fg);
+    }
+
+    .toggle-pill.muted-toggle {
+      opacity: 0.55;
+    }
+
+    .toolbar-spacer {
+      flex: 1;
+      min-width: 4px;
+    }
+
+    .status-chip {
+      font-size: 11px;
+      color: var(--lhp-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .status-chip.error {
+      color: var(--lhp-danger);
+      max-width: 100%;
+    }
+
+    .status-chip.ok {
+      color: var(--lhp-success);
+    }
+
+    .workspace-body {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+
+    .drawer {
+      position: absolute;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: min(320px, 88vw);
+      background: var(--lhp-card);
+      border-right: 1px solid var(--lhp-border);
+      box-shadow: 6px 0 24px rgba(0, 0, 0, 0.14);
+      display: flex;
+      flex-direction: column;
+      z-index: 30;
+      transform: translateX(-104%);
+      transition: transform 0.16s ease;
+    }
+
+    .drawer.open {
+      transform: translateX(0);
+    }
+
+    .drawer.drawer-right {
+      left: auto;
+      right: 0;
+      border-right: none;
+      border-left: 1px solid var(--lhp-border);
+      box-shadow: -6px 0 24px rgba(0, 0, 0, 0.14);
+      transform: translateX(104%);
+      width: min(360px, 92vw);
+    }
+
+    .drawer.drawer-right.open {
+      transform: translateX(0);
+    }
+
+    .drawer-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.22);
+      z-index: 25;
+      display: none;
+    }
+
+    .drawer-backdrop.open {
+      display: block;
+    }
+
+    .drawer-head {
+      padding: 8px;
+      border-bottom: 1px solid var(--lhp-border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .drawer-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .drawer-filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .drawer-search {
+      width: 100%;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+
+    .roots-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-height: 64px;
+      overflow-y: auto;
+    }
+
+    .root-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-hover);
+      font-size: 10.5px;
+      color: var(--lhp-muted);
+    }
+
+    .root-chip span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 210px;
+    }
+
+    .root-chip button {
+      border: none;
+      background: transparent;
+      color: var(--lhp-muted);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 12px;
+      line-height: 1;
+    }
+
+    .root-chip button:hover {
+      color: var(--lhp-danger);
+    }
+
+    .drawer-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .group-title {
+      padding: 2px 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--lhp-muted);
+      word-break: break-all;
+    }
+
+    .file-item {
+      width: 100%;
+      text-align: left;
+      padding: 7px 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--lhp-fg);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-family: inherit;
+    }
+
+    .file-item:hover {
+      background: var(--lhp-hover);
+    }
+
+    .file-item.active {
+      background: var(--lhp-badge-bg);
+      border-color: color-mix(in srgb, var(--lhp-primary) 42%, transparent);
+    }
+
+    .file-item-title {
+      font-size: 12px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .file-item-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--lhp-muted);
+    }
+
+    .file-item-path {
+      font-family: var(--lhp-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .stage {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: var(--lhp-bg);
+    }
+
+    .preview-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      display: flex;
+      justify-content: safe center;
+      align-items: flex-start;
+      padding: 0;
+    }
+
+    .preview-scroll.framed {
+      padding: 12px;
+      background: repeating-conic-gradient(
+        color-mix(in srgb, var(--lhp-fg) 4%, transparent) 0% 25%,
+        transparent 0% 50%
+      ) 50% / 16px 16px;
+    }
+
+    .frame-box {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: #ffffff;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .preview-scroll.framed .frame-box {
+      margin: 0 auto;
+      border-radius: 10px;
+      border: 1px solid var(--lhp-border);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
+    }
+
+    .preview-iframe {
+      display: block;
+      border: none;
+      width: 100%;
+      height: 100%;
+      background: #ffffff;
+      transform-origin: top left;
+    }
+
+    .source-view {
+      flex: 1;
+      min-height: 0;
+      display: none;
+      flex-direction: column;
+      background: var(--lhp-bg);
+    }
+
+    .source-view.active {
+      display: flex;
+    }
+
+    .source-meta {
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--lhp-border);
+      background: var(--lhp-card);
+      font-size: 11px;
+      color: var(--lhp-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .source-meta-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 200px;
+      font-family: var(--lhp-mono);
+    }
+
+    #source-path-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    #source-size-label {
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+
+    .source-meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .source-editor-host {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--lhp-bg);
+    }
+
+    .cm-lhp-plus-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 15px;
+      height: 15px;
+      border-radius: 999px;
+      background: var(--lhp-primary);
+      color: var(--lhp-primary-fg);
+      font-family: var(--lhp-font);
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
+      opacity: 0;
+      transform: scale(0.88);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+
+    .cm-lhp-comment-gutter .cm-gutterElement:hover .cm-lhp-plus-btn,
+    .cm-lhp-comment-gutter .cm-activeLineGutter .cm-lhp-plus-btn {
+      opacity: 0.92;
+      transform: scale(1);
+    }
+
+    .cm-lhp-comment-gutter .cm-activeLineGutter .cm-lhp-plus-btn {
+      opacity: 0.52;
+    }
+
+    .cm-lhp-comment-gutter .cm-activeLineGutter:hover .cm-lhp-plus-btn {
+      opacity: 1;
+    }
+
+    .cm-lhp-annotated-line {
+      background-color: rgba(245, 158, 11, 0.12) !important;
+      box-shadow: inset 3px 0 0 #d97706;
+    }
+
+    .cm-lhp-pulse-line {
+      background-color: rgba(2, 132, 199, 0.22) !important;
+      box-shadow: inset 3px 0 0 #0284c7;
+      transition: background-color 0.25s ease;
+    }
+
+    .empty-state {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      z-index: 10;
+      background: var(--lhp-bg);
+    }
+
+    .empty-state.hidden {
+      display: none;
+    }
+
+    .empty-card {
+      max-width: 440px;
+      width: 100%;
+      padding: 20px;
+      border-radius: 12px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-card);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .empty-card h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .empty-card p {
+      margin: 0;
+      color: var(--lhp-muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .empty-hint {
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--lhp-hover);
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      word-break: break-all;
+      color: var(--lhp-fg);
+    }
+
+    /* 原生手感 Comment C | Quote ⌘L 悬浮胶囊条 */
+    .selection-capsule {
+      position: fixed;
+      z-index: 45;
+      display: inline-flex;
+      align-items: center;
+      height: 30px;
+      padding: 2px;
+      border-radius: 999px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-capsule-bg);
+      color: var(--lhp-fg);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+    }
+
+    .capsule-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border: none;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .capsule-btn:hover {
+      background: var(--lhp-hover);
+    }
+
+    .capsule-kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 4px;
+      height: 16px;
+      border-radius: 4px;
+      background: var(--lhp-capsule-kbd-bg);
+      color: var(--lhp-muted);
+      font-family: var(--lhp-mono);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1;
+    }
+
+    .capsule-divider {
+      width: 1px;
+      height: 14px;
+      background: var(--lhp-border);
+      flex-shrink: 0;
+    }
+
+    /* 批注弹框 */
+    .annotation-popover {
+      position: fixed;
+      z-index: 50;
+      width: min(370px, calc(100vw - 20px));
+      background: var(--lhp-card);
+      color: var(--lhp-fg);
+      border: 1px solid var(--lhp-border);
+      border-radius: 10px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.24);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .popover-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .popover-target {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--lhp-input-bg);
+      border: 1px solid var(--lhp-border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .popover-target-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--lhp-muted);
+      min-width: 0;
+    }
+
+    .popover-target-meta-path {
+      font-family: var(--lhp-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    .popover-target-snippet {
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      color: var(--lhp-fg);
+      max-height: 72px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .annotation-textarea {
+      width: 100%;
+      min-height: 76px;
+      max-height: 180px;
+      resize: vertical;
+      padding: 7px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 12px;
+      line-height: 1.45;
+      outline: none;
+    }
+
+    .annotation-textarea:focus {
+      border-color: var(--lhp-primary);
+    }
+
+    .popover-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .popover-hint {
+      font-size: 10.5px;
+      color: var(--lhp-muted);
+    }
+
+    .popover-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    /* 批注抽屉卡片 */
+    .annotation-card {
+      padding: 8px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .annotation-card.active-file {
+      border-color: color-mix(in srgb, var(--lhp-primary) 40%, var(--lhp-border));
+    }
+
+    .annotation-card-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .annotation-index {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 6px;
+      height: 18px;
+      border-radius: 999px;
+      background: color-mix(in srgb, #f59e0b 20%, transparent);
+      color: #b45309;
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .annotation-kind-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--lhp-badge-bg);
+      color: var(--lhp-primary);
+      font-size: 10.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .annotation-type-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--lhp-fg) 8%, transparent);
+      color: var(--lhp-fg);
+      font-size: 10.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .annotation-file-name {
+      font-size: 10.5px;
+      color: var(--lhp-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      text-align: right;
+    }
+
+    .annotation-quote {
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      color: var(--lhp-muted);
+      background: var(--lhp-hover);
+      padding: 5px 7px;
+      border-radius: 5px;
+      border-left: 2px solid var(--lhp-primary);
+      max-height: 64px;
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      word-break: break-all;
+    }
+
+    .annotation-comment-text {
+      font-size: 12px;
+      color: var(--lhp-fg);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .annotation-card-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .drawer-foot {
+      padding: 8px 10px;
+      border-top: 1px solid var(--lhp-border);
+      background: var(--lhp-card);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--lhp-muted);
+      line-height: 1.45;
+    }
+
+    .drawer-foot-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* 图片右键菜单 */
+    .image-context-menu {
+      position: fixed;
+      z-index: 60;
+      min-width: 152px;
+      padding: 4px;
+      border-radius: 8px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-card);
+      color: var(--lhp-fg);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .context-menu-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      width: 100%;
+      height: 28px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .context-menu-item:hover {
+      background: var(--lhp-hover);
+    }
+
+    /* 图片放大查看 Lightbox */
+    .image-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      background: rgba(9, 13, 20, 0.88);
+      backdrop-filter: blur(8px);
+      color: #f8fafc;
+      user-select: none;
+    }
+
+    .lightbox-header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 12px;
+      background: rgba(15, 23, 42, 0.72);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .lightbox-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .lightbox-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #f8fafc;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lightbox-meta {
+      flex-shrink: 0;
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      color: rgba(226, 232, 240, 0.78);
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .lightbox-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .lightbox-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 26px;
+      min-width: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .lightbox-btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+      border-color: rgba(255, 255, 255, 0.30);
+    }
+
+    .lightbox-btn.active {
+      background: rgba(2, 132, 199, 0.45);
+      border-color: rgba(56, 189, 248, 0.65);
+    }
+
+    .lightbox-viewport {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 24px;
+    }
+
+    .lightbox-img {
+      display: block;
+      flex-shrink: 0;
+      max-width: none;
+      max-height: none;
+      border-radius: 8px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      transform-origin: center center;
+      will-change: transform;
+      cursor: zoom-in;
+      background-color: #111827;
+      background-image:
+        linear-gradient(45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%),
+        linear-gradient(-45deg, rgba(255, 255, 255, 0.06) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.06) 75%),
+        linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.06) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    }
+
+    .lightbox-img.light-canvas {
+      background-color: #ffffff;
+      background-image: none;
+    }
+
+    .lightbox-img.animated {
+      transition: transform 0.16s ease-out;
+    }
+
+    .lightbox-nav-btn {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 5;
+      width: 38px;
+      height: 52px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(15, 23, 42, 0.68);
+      color: #f8fafc;
+      font-size: 24px;
+      line-height: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+      transition: background 0.12s ease;
+    }
+
+    .lightbox-nav-btn:hover {
+      background: rgba(30, 41, 59, 0.92);
+    }
+
+    .lightbox-nav-btn.prev {
+      left: 14px;
+    }
+
+    .lightbox-nav-btn.next {
+      right: 14px;
+    }
+
+    .lightbox-fallback {
+      max-width: 360px;
+      padding: 18px 20px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(15, 23, 42, 0.9);
+      color: #e2e8f0;
+      text-align: center;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+
+    .lightbox-footer {
+      flex-shrink: 0;
+      text-align: center;
+      padding: 6px 12px;
+      font-size: 11px;
+      color: rgba(226, 232, 240, 0.72);
+      background: rgba(15, 23, 42, 0.65);
+      border-top: 1px solid rgba(255, 255, 255, 0.10);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div id="toolbar-browse-row" class="toolbar-row">
+        <button id="drawer-toggle-btn" class="btn" type="button" title="展开/收起扫描文件列表">
+          <span>列表</span>
+          <span id="file-count-badge" class="count-badge">0</span>
+        </button>
+
+        <select id="file-select" class="file-select" title="切换已扫描的 HTML 文件">
+          <option value="">正在初始化 Local HTML Preview...</option>
+        </select>
+
+        <form id="path-form" class="path-form">
+          <input
+            id="path-input"
+            class="path-input"
+            type="text"
+            placeholder="粘贴本地项目目录或 .html 绝对路径后回车..."
+            spellcheck="false"
+          />
+          <button class="btn btn-primary" type="submit">打开</button>
+        </form>
+      </div>
+
+      <div id="toolbar-browse-row" class="toolbar-row">
+        <div class="segmented" role="group" aria-label="预览模式">
+          <button id="mode-web-btn" class="seg-btn active" type="button">网页</button>
+          <button id="mode-source-btn" class="seg-btn" type="button">源码</button>
+        </div>
+
+        <button id="pick-element-btn" class="btn" type="button" title="开启后可在预览页点击任意 DOM 元素添加批注或引用 (Esc 退出)">标注元素</button>
+
+        <button id="annotations-toggle-btn" class="btn" type="button" title="查看并管理挂起到 AGY 输入框的批注与引用">
+          <span>批注</span>
+          <span id="annotation-count-badge" class="count-badge">0</span>
+        </button>
+
+        <div class="segmented" role="group" aria-label="视口宽度">
+          <button class="seg-btn active" type="button" data-viewport="fill">铺满</button>
+          <button class="seg-btn" type="button" data-viewport="desktop">桌面 1440</button>
+          <button class="seg-btn" type="button" data-viewport="mobile">窄屏 390</button>
+        </div>
+
+        <label id="fit-scale-label" class="toggle-pill on" title="视口大于侧边栏宽度时自动等比缩放以查看全貌">
+          <input id="fit-scale-checkbox" type="checkbox" checked />
+          <span>适应宽度</span>
+        </label>
+
+        <button id="reload-btn" class="btn" type="button" title="立即重新加载当前页面">刷新</button>
+
+        <label id="auto-reload-label" class="toggle-pill on" title="每 2 秒自动检查当前 HTML 及关联静态资源变更并热刷新">
+          <input id="auto-reload-checkbox" type="checkbox" checked />
+          <span>自动刷新</span>
+        </label>
+
+        <button id="copy-path-btn" class="btn" type="button" title="复制当前 HTML 文件绝对路径">复制路径</button>
+
+        <button id="open-external-btn" class="btn" type="button" title="在系统默认外部浏览器中打开当前 HTML 文件">浏览器打开</button>
+
+        <span class="toolbar-spacer"></span>
+        <span id="status-chip" class="status-chip">等待宿主连接...</span>
+      </div>
+    </header>
+
+    <main class="workspace-body">
+      <div id="drawer-backdrop" class="drawer-backdrop"></div>
+      <aside id="file-drawer" class="drawer" aria-label="HTML 文件列表">
+        <div class="drawer-head">
+          <div class="drawer-title-row">
+            <span>本地 HTML 列表</span>
+            <button id="drawer-close-btn" class="btn btn-icon" type="button" title="收起列表">✕</button>
+          </div>
+          <input
+            id="drawer-search"
+            class="drawer-search"
+            type="search"
+            placeholder="按标题、文件名或路径过滤..."
+          />
+          <div id="roots-bar" class="roots-bar"></div>
+        </div>
+        <div id="drawer-list" class="drawer-list"></div>
+      </aside>
+
+      <section class="stage">
+        <div id="preview-scroll" class="preview-scroll">
+          <div id="frame-box" class="frame-box">
+            <iframe id="preview-iframe" class="preview-iframe" title="本地 HTML 网页预览" allow="clipboard-write"></iframe>
+          </div>
+        </div>
+
+        <div id="source-view" class="source-view">
+          <div class="source-meta">
+            <div class="source-meta-info">
+              <span id="source-path-label">-</span>
+              <span id="source-size-label">-</span>
+            </div>
+            <div class="source-meta-actions">
+              <button id="source-search-btn" class="btn" type="button" title="在源码中查找 (⌘/Ctrl+F)">查找</button>
+              <label id="source-wrap-label" class="toggle-pill on" title="切换长行自动换行">
+                <input id="source-wrap-checkbox" type="checkbox" checked />
+                <span>换行</span>
+              </label>
+              <button id="source-copy-btn" class="btn" type="button" title="复制完整 HTML 源码">复制源码</button>
+            </div>
+          </div>
+          <div id="source-editor-host" class="source-editor-host"></div>
+        </div>
+
+        <div id="empty-state" class="empty-state hidden">
+          <div class="empty-card">
+            <h2>暂未发现可预览的本地 HTML</h2>
+            <p>当前工作区未扫描到 HTML 文件。你可以直接在上方输入框粘贴任意项目目录或 `.html` 文件的绝对路径并按回车打开。</p>
+            <div class="empty-hint">/path/to/your-project/output/design</div>
+          </div>
+        </div>
+      </section>
+
+      <aside id="annotation-drawer" class="drawer drawer-right" aria-label="待发送 AGY 批注与引用">
+        <div class="drawer-head">
+          <div class="drawer-title-row">
+            <span>待发送 AGY 批注与引用</span>
+            <button id="annotation-drawer-close-btn" class="btn btn-icon" type="button" title="收起列表">✕</button>
+          </div>
+          <div class="drawer-filter-row">
+            <div class="segmented" role="group" aria-label="批注筛选">
+              <button id="ann-scope-current-btn" class="seg-btn active" type="button">当前文件</button>
+              <button id="ann-scope-all-btn" class="seg-btn" type="button">全部文件</button>
+            </div>
+            <span id="ann-scope-count" class="status-chip">0 条</span>
+            <button id="clear-annotations-btn" class="btn btn-danger-ghost" type="button" title="清空全部待发送批注与引用">清空</button>
+          </div>
+        </div>
+        <div id="annotation-list" class="drawer-list"></div>
+        <div class="drawer-foot">
+          <span id="annotation-host-tip">正在检测宿主能力...</span>
+          <div class="drawer-foot-actions">
+            <button id="send-annotations-btn" class="btn btn-primary hidden" type="button">立即发送给 AGY</button>
+            <button id="copy-annotations-md-btn" class="btn hidden" type="button">复制 Markdown</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 原生风格悬浮胶囊条：Comment C | Quote ⌘L -->
+  <div id="selection-capsule" class="selection-capsule hidden" role="toolbar" aria-label="选中操作">
+    <button id="capsule-comment-btn" class="capsule-btn" type="button" title="添加批注并挂起到 AGY 输入框 (快捷键 C)">
+      <span>Comment</span>
+      <kbd class="capsule-kbd">C</kbd>
+    </button>
+    <span class="capsule-divider"></span>
+    <button id="capsule-quote-btn" class="capsule-btn" type="button" title="直接引用并挂起到 AGY 输入框 (快捷键 ⌘L)">
+      <span>Quote</span>
+      <kbd id="capsule-quote-kbd" class="capsule-kbd">⌘L</kbd>
+    </button>
+  </div>
+
+  <!-- 批注弹框 -->
+  <div id="annotation-popover" class="annotation-popover hidden" role="dialog" aria-label="添加 AGY 批注">
+    <div class="popover-head">
+      <span id="popover-title">添加 AGY 批注</span>
+      <button id="popover-close-btn" class="btn btn-icon" type="button" title="取消 (Esc)">✕</button>
+    </div>
+    <div class="popover-target">
+      <div class="popover-target-meta">
+        <span id="popover-kind-tag" class="annotation-kind-tag">划词</span>
+        <span id="popover-target-meta-path" class="popover-target-meta-path"></span>
+      </div>
+      <div id="popover-target-snippet" class="popover-target-snippet"></div>
+    </div>
+    <textarea
+      id="annotation-textarea"
+      class="annotation-textarea"
+      placeholder="输入修改意见或问题… (⌘/Ctrl + Enter 提交)"
+    ></textarea>
+    <div class="popover-foot">
+      <span class="popover-hint">⌘/Ctrl + Enter 提交</span>
+      <div class="popover-actions">
+        <button id="popover-quote-btn" class="btn" type="button" title="不填写意见，直接作为 Quote pill 挂到输入框">直接引用</button>
+        <button id="popover-cancel-btn" class="btn" type="button">取消</button>
+        <button id="popover-submit-btn" class="btn btn-primary" type="button">挂起到输入框</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图片右键快捷菜单 -->
+  <div id="image-context-menu" class="image-context-menu hidden" role="menu" aria-label="图片操作菜单">
+    <button id="ctx-zoom-image-btn" class="context-menu-item" type="button" role="menuitem">
+      <span>查看大图</span>
+    </button>
+    <button id="ctx-copy-image-btn" class="context-menu-item" type="button" role="menuitem">
+      <span>复制图片</span>
+      <kbd id="ctx-copy-kbd" class="capsule-kbd">⌘C</kbd>
+    </button>
+    <button id="ctx-pick-image-btn" class="context-menu-item" type="button" role="menuitem">
+      <span>标注此图片</span>
+    </button>
+  </div>
+
+  <!-- 图片放大查看 Lightbox -->
+  <div id="image-lightbox" class="image-lightbox hidden" role="dialog" aria-modal="true" aria-label="图片放大查看">
+    <div class="lightbox-header">
+      <div class="lightbox-info">
+        <span id="lightbox-title" class="lightbox-title">图片预览</span>
+        <span id="lightbox-meta" class="lightbox-meta"></span>
+      </div>
+      <div class="lightbox-controls">
+        <button id="lightbox-zoom-out-btn" class="lightbox-btn" type="button" title="缩小 (-)">−</button>
+        <button id="lightbox-zoom-reset-btn" class="lightbox-btn" type="button" title="适应窗口 (0)">适应</button>
+        <button id="lightbox-zoom-in-btn" class="lightbox-btn" type="button" title="放大 (+)">+</button>
+        <button id="lightbox-zoom-actual-btn" class="lightbox-btn" type="button" title="原始尺寸 1:1">1:1</button>
+        <button id="lightbox-bg-toggle-btn" class="lightbox-btn active" type="button" title="切换白底 / 透明棋盘底">白底</button>
+        <button id="lightbox-copy-btn" class="lightbox-btn" type="button" title="复制图片到剪贴板 (⌘C)">复制图片</button>
+        <button id="lightbox-close-btn" class="lightbox-btn" type="button" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div id="lightbox-viewport" class="lightbox-viewport">
+      <button id="lightbox-prev-btn" class="lightbox-nav-btn prev hidden" type="button" title="上一张 (←)">‹</button>
+      <img id="lightbox-img" class="lightbox-img light-canvas" alt="" draggable="false" />
+      <div id="lightbox-fallback" class="lightbox-fallback hidden"></div>
+      <button id="lightbox-next-btn" class="lightbox-nav-btn next hidden" type="button" title="下一张 (→)">›</button>
+    </div>
+    <div id="lightbox-footer" class="lightbox-footer">
+      滚轮缩放 · 双击放大 · 拖拽平移 · ←/→ 切图 · ⌘C 复制 · Esc 关闭
+    </div>
+  </div>
+
+  <!-- __LHP_APP_SCRIPT__ -->
+</body>
+</html>

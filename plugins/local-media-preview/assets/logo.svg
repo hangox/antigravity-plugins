@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="lmp-bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="52%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+    <linearGradient id="lmp-play" x1="48" y1="44" x2="84" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+  </defs>
+  <!-- 主圆角底板（约 10% 透明外边距，适配深浅双主题） -->
+  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#lmp-bg)" />
+  <rect x="13.75" y="13.75" width="100.5" height="100.5" rx="23.25" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.5" />
+
+  <!-- 轻微剧场暗晕 -->
+  <circle cx="60" cy="64" r="30" fill="#0F172A" fill-opacity="0.24" />
+
+  <!-- 居中圆角播放三角 -->
+  <path
+    d="M52 46.8C52 43.7 55.3 41.8 57.9 43.4L81.2 57.8C83.7 59.3 83.7 63 81.2 64.5L57.9 78.9C55.3 80.5 52 78.6 52 75.5V46.8Z"
+    transform="translate(-1, 3)"
+    fill="url(#lmp-play)"
+  />
+
+  <!-- 右侧精致声波弧线 -->
+  <path
+    d="M87 51.5C91.2 55 93.8 59.3 93.8 64.2C93.8 69.1 91.2 73.4 87 76.9"
+    stroke="#FFFFFF"
+    stroke-opacity="0.88"
+    stroke-width="4"
+    stroke-linecap="round"
+  />
+  <path
+    d="M95.5 44C101.6 49.4 105.2 56.4 105.2 64.2C105.2 72 101.6 79 95.5 84.4"
+    stroke="#FFFFFF"
+    stroke-opacity="0.54"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+
+  <!-- 底部精简时间轴装饰 -->
+  <rect x="30" y="96" width="68" height="4.5" rx="2.25" fill="#FFFFFF" fill-opacity="0.28" />
+  <rect x="30" y="96" width="38" height="4.5" rx="2.25" fill="#FFFFFF" fill-opacity="0.92" />
+  <circle cx="68" cy="98.25" r="4.5" fill="#FFFFFF" />
+</svg>

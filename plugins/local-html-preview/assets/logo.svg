@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="lhp-bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="lhp-panel" x1="26" y1="42" x2="102" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.92" />
+    </linearGradient>
+  </defs>
+  <!-- 主圆角底板（保留约 10% 外边距） -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#lhp-bg)" />
+  <rect x="13.75" y="13.75" width="100.5" height="100.5" rx="21.25" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.5" />
+
+  <!-- 浏览器窗口顶部圆点 -->
+  <circle cx="30" cy="29" r="3.5" fill="#FFFFFF" fill-opacity="0.92" />
+  <circle cx="41" cy="29" r="3.5" fill="#FFFFFF" fill-opacity="0.72" />
+  <circle cx="52" cy="29" r="3.5" fill="#FFFFFF" fill-opacity="0.52" />
+
+  <!-- 内容预览白底区 -->
+  <rect x="23" y="40" width="82" height="62" rx="12" fill="url(#lhp-panel)" />
+
+  <!-- HTML 代码角括号与预览眼眸融合符号 -->
+  <path d="M44 62L33 71L44 80" stroke="#0284C7" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M84 62L95 71L84 80" stroke="#0284C7" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M51 71C55.2 63.6 60.2 60 64 60C67.8 60 72.8 63.6 77 71C72.8 78.4 67.8 82 64 82C60.2 82 55.2 78.4 51 71Z" stroke="#1D4ED8" stroke-width="4" stroke-linejoin="round" />
+  <circle cx="64" cy="71" r="4.5" fill="#0284C7" />
+</svg>

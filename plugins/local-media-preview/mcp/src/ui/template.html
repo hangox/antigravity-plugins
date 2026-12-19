@@ -1,0 +1,1634 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Local Media Preview</title>
+    <style>
+      :root {
+        --chrome-bg: var(--color-background-secondary, #ffffff);
+        --chrome-subtle: var(--color-background-tertiary, #f2f4f7);
+        --chrome-fg: var(--color-text-primary, #14181f);
+        --chrome-muted: var(--color-text-secondary, #647082);
+        --chrome-border: var(--color-border-primary, rgba(15, 23, 42, 0.1));
+        --chrome-hover: rgba(15, 23, 42, 0.06);
+        --accent: var(--color-ring-primary, #3b82f6);
+        --accent-soft: rgba(59, 130, 246, 0.14);
+        --amber: #f59e0b;
+        --amber-soft: rgba(245, 158, 11, 0.18);
+        --danger: var(--color-text-danger, #ef4444);
+        --success: var(--color-text-success, #22c55e);
+
+        --stage-bg: #0b0d11;
+        --stage-elevated: #141820;
+        --dock-bg: rgba(12, 15, 21, 0.88);
+        --dock-border: rgba(255, 255, 255, 0.1);
+        --dock-fg: #f1f5f9;
+        --dock-muted: #94a3b8;
+
+        --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif);
+        --mono: var(--font-mono, "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace);
+      }
+
+      :root[data-theme="dark"] {
+        --chrome-bg: var(--color-background-secondary, #161a22);
+        --chrome-subtle: var(--color-background-tertiary, #1e2430);
+        --chrome-fg: var(--color-text-primary, #e5e9f0);
+        --chrome-muted: var(--color-text-secondary, #94a0b2);
+        --chrome-border: var(--color-border-primary, rgba(255, 255, 255, 0.11));
+        --chrome-hover: rgba(255, 255, 255, 0.08);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--stage-bg);
+        color: var(--chrome-fg);
+        font-family: var(--font);
+        font-size: 12px;
+        line-height: 1.4;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      button,
+      select,
+      input,
+      textarea {
+        font-family: inherit;
+        color: inherit;
+      }
+
+      .app-shell {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100vh;
+        overflow: hidden;
+        background: var(--stage-bg);
+      }
+
+      /* ══ 极简图标化顶栏（40px） ══ */
+      .topbar {
+        position: relative;
+        z-index: 30;
+        height: 40px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 10px;
+        background: var(--chrome-bg);
+        color: var(--chrome-fg);
+        border-bottom: 1px solid var(--chrome-border);
+      }
+
+      .topbar-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+
+      .kind-icon {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--accent-soft);
+        color: var(--accent);
+        flex-shrink: 0;
+      }
+
+      .kind-icon.audio {
+        background: rgba(168, 85, 247, 0.16);
+        color: #a855f7;
+      }
+
+      .file-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 42vw;
+      }
+
+      .spec-pill {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 999px;
+        background: var(--chrome-subtle);
+        color: var(--chrome-muted);
+        font-size: 10.5px;
+        font-family: var(--mono);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .spec-pill.err {
+        background: rgba(239, 68, 68, 0.14);
+        color: var(--danger);
+      }
+
+      .candidate-select {
+        height: 24px;
+        max-width: 210px;
+        padding: 0 6px;
+        border-radius: 6px;
+        border: 1px solid var(--chrome-border);
+        background: var(--chrome-subtle);
+        color: var(--chrome-fg);
+        font-size: 11px;
+        outline: none;
+        cursor: pointer;
+        flex-shrink: 1;
+      }
+
+      .topbar-right {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .icon-btn {
+        position: relative;
+        height: 28px;
+        min-width: 28px;
+        padding: 0 7px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--chrome-muted);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.12s ease, color 0.12s ease;
+      }
+
+      .icon-btn:hover:not(:disabled) {
+        background: var(--chrome-hover);
+        color: var(--chrome-fg);
+      }
+
+      .icon-btn.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .icon-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+
+      /* 外部打开 Split Button */
+      .split-btn {
+        display: inline-flex;
+        align-items: center;
+        border-radius: 6px;
+        overflow: hidden;
+      }
+
+      .split-btn .icon-btn {
+        border-radius: 0;
+      }
+
+      .split-btn .split-main {
+        padding: 0 6px;
+        min-width: 26px;
+      }
+
+      .split-btn .split-arrow {
+        padding: 0 3px;
+        min-width: 18px;
+        border-left: 1px solid var(--chrome-border);
+      }
+
+      .open-with-popover {
+        width: 240px;
+        padding: 6px;
+      }
+
+      .open-with-list {
+        max-height: 280px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .open-with-item {
+        width: 100%;
+        height: 30px;
+        padding: 0 8px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--chrome-fg);
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .open-with-item:hover {
+        background: var(--chrome-hover);
+      }
+
+      .open-with-name {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .open-with-default {
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        flex-shrink: 0;
+      }
+
+      .open-with-empty {
+        padding: 10px 8px;
+        font-size: 11.5px;
+        color: var(--chrome-muted);
+        text-align: center;
+      }
+
+      .count-badge {
+        min-width: 16px;
+        height: 16px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: var(--amber);
+        color: #111827;
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 16px;
+        text-align: center;
+      }
+
+      /* ══ 轻量 Popover 面板 ══ */
+      .popover {
+        position: fixed;
+        z-index: 80;
+        width: 340px;
+        max-width: calc(100vw - 20px);
+        background: var(--chrome-bg);
+        color: var(--chrome-fg);
+        border: 1px solid var(--chrome-border);
+        border-radius: 10px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+        padding: 12px;
+        user-select: text;
+      }
+
+      .popover.dark-pop {
+        background: rgba(18, 22, 30, 0.96);
+        color: #f1f5f9;
+        border-color: rgba(255, 255, 255, 0.14);
+        backdrop-filter: blur(14px);
+      }
+
+      .pop-title {
+        font-size: 12px;
+        font-weight: 600;
+        margin: 0 0 8px 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .pop-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .pop-input {
+        flex: 1 1 auto;
+        height: 30px;
+        padding: 0 9px;
+        border-radius: 6px;
+        border: 1px solid var(--chrome-border);
+        background: var(--chrome-subtle);
+        color: var(--chrome-fg);
+        font-size: 12px;
+        outline: none;
+      }
+
+      .pop-input:focus {
+        border-color: var(--accent);
+      }
+
+      .btn-solid {
+        height: 30px;
+        padding: 0 12px;
+        border-radius: 6px;
+        border: none;
+        background: var(--accent);
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .btn-solid:hover:not(:disabled) {
+        filter: brightness(1.08);
+      }
+
+      .btn-solid:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .btn-ghost {
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--chrome-border);
+        background: transparent;
+        color: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        background: var(--chrome-hover);
+      }
+
+      .dark-pop .btn-ghost {
+        border-color: rgba(255, 255, 255, 0.14);
+      }
+
+      .dark-pop .btn-ghost:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.08);
+      }
+
+      .info-grid {
+        display: grid;
+        grid-template-columns: 82px minmax(0, 1fr);
+        gap: 5px 10px;
+        font-size: 11px;
+        align-items: start;
+      }
+
+      .info-k {
+        color: var(--chrome-muted);
+      }
+
+      .info-v {
+        font-family: var(--mono);
+        word-break: break-all;
+      }
+
+      .divider {
+        height: 1px;
+        background: var(--chrome-border);
+        margin: 10px 0;
+      }
+
+      .dark-pop .divider {
+        background: rgba(255, 255, 255, 0.1);
+      }
+
+      /* 项目音频记忆 popover */
+      .scope-seg {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 7px;
+        background: rgba(255, 255, 255, 0.06);
+        margin-bottom: 10px;
+      }
+
+      .scope-seg button {
+        height: 26px;
+        border: none;
+        border-radius: 5px;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .scope-seg button.active {
+        background: rgba(255, 255, 255, 0.14);
+        color: #f8fafc;
+        font-weight: 600;
+      }
+
+      .pref-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 6px;
+        border-radius: 6px;
+        font-size: 11px;
+      }
+
+      .pref-item:hover {
+        background: rgba(255, 255, 255, 0.05);
+      }
+
+      .pref-item .meta {
+        color: #94a3b8;
+        font-family: var(--mono);
+        font-size: 10.5px;
+      }
+
+      .pref-list {
+        max-height: 140px;
+        overflow-y: auto;
+        margin-top: 6px;
+      }
+
+      .pref-reset-btn {
+        border: none;
+        background: transparent;
+        color: #94a3b8;
+        font-size: 11px;
+        cursor: pointer;
+        padding: 2px 5px;
+        border-radius: 4px;
+      }
+
+      .pref-reset-btn:hover {
+        background: rgba(239, 68, 68, 0.18);
+        color: #fca5a5;
+      }
+
+      /* ══ 主剧场区域 ══ */
+      .workspace {
+        position: relative;
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        overflow: hidden;
+        background: var(--stage-bg);
+      }
+
+      .stage {
+        position: relative;
+        flex: 1 1 auto;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background: radial-gradient(circle at 50% 42%, #151924 0%, #0b0d11 72%);
+      }
+
+      .stage.idle-playing {
+        cursor: none;
+      }
+
+      video.media-video {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        background: #000000;
+        outline: none;
+      }
+
+      /* 音频剧场舞台 */
+      .audio-stage {
+        width: 100%;
+        max-width: 680px;
+        padding: 28px 32px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        color: #f1f5f9;
+      }
+
+      .audio-card {
+        width: 100%;
+        padding: 26px 26px 22px;
+        border-radius: 16px;
+        background: linear-gradient(155deg, rgba(30, 41, 59, 0.72), rgba(15, 23, 42, 0.88));
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+      }
+
+      .audio-hero-name {
+        font-size: 16px;
+        font-weight: 600;
+        text-align: center;
+        word-break: break-word;
+      }
+
+      .audio-big-time {
+        font-family: var(--mono);
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: #e2e8f0;
+      }
+
+      .audio-spec-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+      }
+
+      .audio-spec-tag {
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        color: #cbd5e1;
+        font-size: 11px;
+        font-family: var(--mono);
+      }
+
+      canvas.spectrum-canvas {
+        width: 100%;
+        height: 110px;
+        border-radius: 10px;
+        background: rgba(2, 6, 23, 0.48);
+      }
+
+      /* 舞台中央 OSD 徽标 */
+      .osd {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%) scale(0.92);
+        padding: 10px 16px;
+        border-radius: 12px;
+        background: rgba(10, 12, 18, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #f8fafc;
+        font-size: 14px;
+        font-weight: 600;
+        font-family: var(--mono);
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.14s ease, transform 0.14s ease;
+        backdrop-filter: blur(10px);
+        z-index: 15;
+      }
+
+      .osd.show {
+        opacity: 1;
+        transform: translate(-50%, -50%) scale(1);
+      }
+
+      /* 画面悬浮极简审片胶囊 */
+      .stage-quick-bar {
+        position: absolute;
+        right: 14px;
+        bottom: 14px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        z-index: 14;
+        transition: opacity 0.22s ease;
+      }
+
+      .stage.idle-playing .stage-quick-bar {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .quick-chip {
+        height: 28px;
+        padding: 0 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        background: rgba(10, 12, 18, 0.72);
+        color: #f8fafc;
+        font-size: 11.5px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        backdrop-filter: blur(10px);
+        transition: background 0.12s ease, border-color 0.12s ease;
+      }
+
+      .quick-chip:hover {
+        background: rgba(30, 41, 59, 0.9);
+        border-color: rgba(255, 255, 255, 0.34);
+      }
+
+      .quick-chip kbd {
+        font-family: var(--mono);
+        font-size: 10px;
+        padding: 1px 4px;
+        border-radius: 4px;
+        background: rgba(255, 255, 255, 0.14);
+        color: #e2e8f0;
+      }
+
+      /* 影院风空态卡片 */
+      .empty-card {
+        width: min(520px, calc(100% - 32px));
+        padding: 28px 24px;
+        border-radius: 14px;
+        background: rgba(17, 21, 30, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        color: #e2e8f0;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      }
+
+      .empty-card h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+
+      .empty-card p {
+        margin: 0;
+        font-size: 12px;
+        color: #94a3b8;
+        line-height: 1.55;
+      }
+
+      .empty-card .pop-input {
+        background: rgba(255, 255, 255, 0.06);
+        border-color: rgba(255, 255, 255, 0.14);
+        color: #f8fafc;
+      }
+
+      .empty-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .empty-error {
+        font-size: 11.5px;
+        color: #fca5a5;
+      }
+
+      /* ══ 底部自绘专业播控坞 ══ */
+      .dock {
+        position: relative;
+        z-index: 25;
+        flex-shrink: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 12px 10px;
+        background: var(--dock-bg);
+        color: var(--dock-fg);
+        border-top: 1px solid var(--dock-border);
+        backdrop-filter: blur(16px);
+      }
+
+      /* 时间轴 Scrubber */
+      .timeline-wrap {
+        position: relative;
+        height: 18px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+        touch-action: none;
+      }
+
+      .timeline-track {
+        position: relative;
+        width: 100%;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.18);
+        transition: height 0.12s ease;
+      }
+
+      .timeline-wrap:hover .timeline-track,
+      .timeline-wrap.dragging .timeline-track {
+        height: 7px;
+      }
+
+      .timeline-buffered {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 0%;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.28);
+        pointer-events: none;
+      }
+
+      .timeline-played {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #3b82f6, #06b6d4);
+        pointer-events: none;
+      }
+
+      .timeline-thumb {
+        position: absolute;
+        top: 50%;
+        left: 0%;
+        width: 12px;
+        height: 12px;
+        border-radius: 999px;
+        background: #ffffff;
+        box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+        transform: translate(-50%, -50%) scale(0);
+        transition: transform 0.12s ease;
+        pointer-events: none;
+      }
+
+      .timeline-wrap:hover .timeline-thumb,
+      .timeline-wrap.dragging .timeline-thumb {
+        transform: translate(-50%, -50%) scale(1);
+      }
+
+      .timeline-markers {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+
+      .marker-pin {
+        position: absolute;
+        top: 50%;
+        width: 7px;
+        height: 13px;
+        border-radius: 3px;
+        background: var(--amber);
+        border: 1px solid #0b0d11;
+        transform: translate(-50%, -50%);
+        pointer-events: auto;
+        cursor: pointer;
+        transition: transform 0.12s ease;
+      }
+
+      .marker-pin:hover {
+        transform: translate(-50%, -50%) scale(1.28);
+      }
+
+      .timeline-tooltip {
+        position: absolute;
+        bottom: 22px;
+        transform: translateX(-50%);
+        padding: 3px 7px;
+        border-radius: 6px;
+        background: rgba(10, 12, 18, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        color: #f8fafc;
+        font-size: 10.5px;
+        font-family: var(--mono);
+        white-space: nowrap;
+        max-width: 240px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.1s ease;
+      }
+
+      .timeline-tooltip.show {
+        opacity: 1;
+      }
+
+      /* 三区播控行（宽屏三列网格保证中区严格水平居中，窄屏回退换行） */
+      .controls-row {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .ctrl-group {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .ctrl-left {
+        justify-self: start;
+      }
+
+      .ctrl-center {
+        justify-self: center;
+      }
+
+      .ctrl-right {
+        justify-self: end;
+      }
+
+      .ctrl-sep {
+        width: 1px;
+        height: 14px;
+        background: rgba(255, 255, 255, 0.14);
+        margin: 0 4px;
+        flex-shrink: 0;
+      }
+
+      @media (max-width: 720px) {
+        .controls-row {
+          display: flex;
+          justify-content: space-between;
+          flex-wrap: wrap;
+        }
+      }
+
+      .dock-btn {
+        height: 28px;
+        min-width: 28px;
+        padding: 0 6px;
+        border-radius: 6px;
+        border: none;
+        background: transparent;
+        color: #e2e8f0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: background 0.12s ease, color 0.12s ease;
+      }
+
+      .dock-btn:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.11);
+      }
+
+      .dock-btn.active {
+        background: rgba(59, 130, 246, 0.25);
+        color: #93c5fd;
+      }
+
+      .dock-btn.highlight {
+        background: var(--amber-soft);
+        color: #fcd34d;
+        padding: 0 9px;
+      }
+
+      .dock-btn.highlight:hover:not(:disabled) {
+        background: rgba(245, 158, 11, 0.28);
+      }
+
+      .dock-btn:disabled {
+        opacity: 0.35;
+        cursor: not-allowed;
+      }
+
+      .timecode-btn {
+        height: 26px;
+        padding: 0 7px;
+        border-radius: 5px;
+        border: none;
+        background: transparent;
+        color: #cbd5e1;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .timecode-btn:hover {
+        background: rgba(255, 255, 255, 0.08);
+        color: #f8fafc;
+      }
+
+      .volume-slider {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 72px;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.22);
+        outline: none;
+        cursor: pointer;
+      }
+
+      .volume-slider::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 11px;
+        height: 11px;
+        border-radius: 999px;
+        background: #ffffff;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+      }
+
+      /* 项目音频记忆胶囊 */
+      .project-audio-pill {
+        height: 26px;
+        max-width: 220px;
+        padding: 0 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.07);
+        color: #e2e8f0;
+        font-size: 11px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .project-audio-pill:hover {
+        background: rgba(255, 255, 255, 0.14);
+      }
+
+      .project-audio-pill.muted {
+        color: #fca5a5;
+        border-color: rgba(239, 68, 68, 0.34);
+        background: rgba(239, 68, 68, 0.12);
+      }
+
+      .project-audio-pill.no-audio {
+        color: #94a3b8;
+        cursor: default;
+      }
+
+      .scope-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: #22c55e;
+        flex-shrink: 0;
+      }
+
+      .scope-dot.global {
+        background: #60a5fa;
+      }
+
+      .rate-btn {
+        height: 26px;
+        min-width: 44px;
+        padding: 0 7px;
+        border-radius: 5px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(255, 255, 255, 0.07);
+        color: #e2e8f0;
+        font-size: 11px;
+        font-family: var(--mono);
+        cursor: pointer;
+        outline: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      }
+
+      .rate-btn:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: #f8fafc;
+      }
+
+      .rate-btn.active {
+        background: rgba(59, 130, 246, 0.25);
+        border-color: rgba(96, 165, 250, 0.45);
+        color: #93c5fd;
+      }
+
+      .rate-popover {
+        width: 88px;
+        padding: 4px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .rate-option {
+        width: 100%;
+        height: 26px;
+        padding: 0 8px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: #cbd5e1;
+        font-size: 11.5px;
+        font-family: var(--mono);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        cursor: pointer;
+        transition: background 0.1s ease, color 0.1s ease;
+      }
+
+      .rate-option:hover {
+        background: rgba(255, 255, 255, 0.1);
+        color: #f8fafc;
+      }
+
+      .rate-option .check {
+        font-size: 11px;
+        opacity: 0;
+        color: #93c5fd;
+      }
+
+      .rate-option.active {
+        background: rgba(59, 130, 246, 0.24);
+        color: #93c5fd;
+        font-weight: 600;
+      }
+
+      .rate-option.active .check {
+        opacity: 1;
+      }
+
+      /* ══ 右侧滑出批注抽屉 ══ */
+      .drawer {
+        width: 310px;
+        max-width: 82vw;
+        flex-shrink: 0;
+        display: flex;
+        flex-direction: column;
+        background: var(--chrome-bg);
+        color: var(--chrome-fg);
+        border-left: 1px solid var(--chrome-border);
+        z-index: 28;
+      }
+
+      .drawer-header {
+        height: 40px;
+        padding: 0 12px;
+        border-bottom: 1px solid var(--chrome-border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      .drawer-list {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        user-select: text;
+      }
+
+      .drawer-empty {
+        padding: 28px 14px;
+        text-align: center;
+        color: var(--chrome-muted);
+        font-size: 12px;
+      }
+
+      .anno-card {
+        border: 1px solid var(--chrome-border);
+        border-radius: 8px;
+        background: var(--chrome-subtle);
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .anno-card-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .anno-tc-btn {
+        border: none;
+        background: var(--amber-soft);
+        color: #b45309;
+        font-family: var(--mono);
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 999px;
+        cursor: pointer;
+      }
+
+      :root[data-theme="dark"] .anno-tc-btn {
+        color: #fcd34d;
+      }
+
+      .anno-thumb {
+        width: 100%;
+        border-radius: 5px;
+        max-height: 112px;
+        object-fit: cover;
+        background: #000000;
+        cursor: pointer;
+      }
+
+      .anno-text {
+        font-size: 12px;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .anno-actions {
+        display: flex;
+        gap: 4px;
+      }
+
+      .anno-actions button {
+        border: none;
+        background: transparent;
+        color: var(--chrome-muted);
+        font-size: 11px;
+        padding: 2px 5px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+
+      .anno-actions button:hover {
+        background: var(--chrome-hover);
+        color: var(--chrome-fg);
+      }
+
+      .drawer-footer {
+        padding: 8px 10px;
+        border-top: 1px solid var(--chrome-border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .drawer-footer .btn-solid {
+        flex: 1 1 100%;
+        height: 28px;
+      }
+
+      /* ══ 时间码批注弹窗 ══ */
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 90;
+        background: rgba(0, 0, 0, 0.56);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        backdrop-filter: blur(4px);
+      }
+
+      .modal {
+        width: min(440px, 100%);
+        border-radius: 12px;
+        background: var(--chrome-bg);
+        color: var(--chrome-fg);
+        border: 1px solid var(--chrome-border);
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        user-select: text;
+      }
+
+      .modal-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-weight: 600;
+        font-size: 13px;
+      }
+
+      .modal-tc-pill {
+        font-family: var(--mono);
+        font-size: 11px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--amber-soft);
+        color: #b45309;
+      }
+
+      :root[data-theme="dark"] .modal-tc-pill {
+        color: #fcd34d;
+      }
+
+      .modal-preview-img {
+        width: 100%;
+        max-height: 180px;
+        object-fit: contain;
+        background: #000000;
+        border-radius: 8px;
+      }
+
+      .modal textarea {
+        width: 100%;
+        min-height: 82px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--chrome-border);
+        background: var(--chrome-subtle);
+        color: var(--chrome-fg);
+        font-size: 12.5px;
+        line-height: 1.5;
+        resize: vertical;
+        outline: none;
+      }
+
+      .modal textarea:focus {
+        border-color: var(--accent);
+      }
+
+      .modal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .checkbox-line {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: var(--chrome-muted);
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- 极简图标化顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="kindIcon" class="kind-icon" title="视频">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="3" />
+              <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <span id="fileName" class="file-title">Local Media Preview</span>
+          <span id="specPill" class="spec-pill">未加载</span>
+          <select id="candidateSelect" class="candidate-select hidden" title="切换同名候选文件"></select>
+        </div>
+        <div class="topbar-right">
+          <button id="drawerToggleBtn" class="icon-btn" type="button" title="时间码批注抽屉 (C 批注)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span id="annoCountBadge" class="count-badge hidden">0</span>
+          </button>
+          <button id="openPopoverBtn" class="icon-btn" type="button" title="打开本地路径">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+          <div class="split-btn">
+            <button id="openExternalBtn" class="icon-btn split-main" type="button" title="用系统默认应用打开" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </button>
+            <button id="openWithBtn" class="icon-btn split-arrow" type="button" title="选择打开方式" disabled>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </button>
+          </div>
+          <button id="infoPopoverBtn" class="icon-btn" type="button" title="媒体信息与诊断">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="16" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12.01" y2="8" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主工作区 -->
+      <div class="workspace">
+        <main id="stage" class="stage">
+          <!-- 视频播放器（无原生 controls） -->
+          <video
+            id="videoPlayer"
+            class="media-video hidden"
+            playsinline
+            preload="metadata"
+            crossorigin="anonymous"
+          ></video>
+
+          <!-- 音频播放器与实时频谱舞台 -->
+          <audio
+            id="audioPlayer"
+            class="hidden"
+            preload="metadata"
+            crossorigin="anonymous"
+          ></audio>
+          <div id="audioStage" class="audio-stage hidden">
+            <div class="audio-card">
+              <div id="audioHeroName" class="audio-hero-name">audio.mp3</div>
+              <div id="audioBigTime" class="audio-big-time">00:00 / 00:00</div>
+              <canvas id="spectrumCanvas" class="spectrum-canvas" width="600" height="110"></canvas>
+              <div id="audioSpecRow" class="audio-spec-row"></div>
+            </div>
+          </div>
+
+          <!-- 空态 / 未定位到路径卡片 -->
+          <div id="emptyCard" class="empty-card">
+            <h2 id="emptyTitle">打开本地音视频文件</h2>
+            <p id="emptyDesc">
+              点击对话中的音视频链接即可通过本地 HTTP Range 流式播放（支持 &gt;200 MB 文件）。也可以直接粘贴本地绝对路径或 <code>file://</code> URI 加载：
+            </p>
+            <div class="pop-row">
+              <input
+                id="emptyPathInput"
+                class="pop-input"
+                type="text"
+                placeholder="/path/to/video.mp4 或 file:///..."
+              />
+              <button id="emptyLoadBtn" class="btn-solid" type="button">加载</button>
+            </div>
+            <div class="empty-actions">
+              <span id="emptyError" class="empty-error"></span>
+              <button id="fallbackReadBtn" class="btn-ghost hidden" type="button">
+                尝试直接读取小文件 (&lt;50MB)
+              </button>
+            </div>
+          </div>
+
+          <!-- 画面中央 OSD -->
+          <div id="osd" class="osd"></div>
+
+          <!-- 视频悬浮审片快捷胶囊 -->
+          <div id="stageQuickBar" class="stage-quick-bar hidden">
+            <button id="quickAnnotateBtn" class="quick-chip" type="button" title="暂停并批注当前时间点 (C)">
+              <span>批注此帧</span>
+              <kbd>C</kbd>
+            </button>
+            <button id="quickCaptureBtn" class="quick-chip" type="button" title="复制当前画面截帧 (S)">
+              <span>截帧</span>
+              <kbd>S</kbd>
+            </button>
+          </div>
+        </main>
+
+        <!-- 右侧滑出批注抽屉 -->
+        <aside id="annoDrawer" class="drawer hidden">
+          <div class="drawer-header">
+            <span>时间码批注</span>
+            <button id="closeDrawerBtn" class="icon-btn" type="button" title="关闭">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+          <div id="drawerList" class="drawer-list">
+            <div class="drawer-empty">暂无批注。播放或暂停时按 <b>C</b> 即可在当前时间点添加批注与截帧。</div>
+          </div>
+          <div class="drawer-footer">
+            <button id="copyMarkdownBtn" class="btn-ghost" type="button">复制 Markdown</button>
+            <button id="clearAnnosBtn" class="btn-ghost" type="button">清空</button>
+            <button id="sendToAgyBtn" class="btn-solid hidden" type="button">立即发送给 AGY</button>
+          </div>
+        </aside>
+      </div>
+
+      <!-- 自绘底部专业播控坞 -->
+      <footer id="dock" class="dock">
+        <div id="timelineWrap" class="timeline-wrap">
+          <div class="timeline-track">
+            <div id="timelineBuffered" class="timeline-buffered"></div>
+            <div id="timelinePlayed" class="timeline-played"></div>
+            <div id="timelineMarkers" class="timeline-markers"></div>
+            <div id="timelineThumb" class="timeline-thumb"></div>
+          </div>
+          <div id="timelineTooltip" class="timeline-tooltip">00:00</div>
+        </div>
+
+        <div class="controls-row">
+          <!-- 左区：播控、逐帧、时间码与音量 -->
+          <div class="ctrl-group ctrl-left">
+            <button id="playPauseBtn" class="dock-btn" type="button" title="播放 / 暂停 (Space)">
+              <svg id="playIcon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <svg id="pauseIcon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="4" width="4" height="16" rx="1" />
+                <rect x="14" y="4" width="4" height="16" rx="1" />
+              </svg>
+            </button>
+            <button id="seekBackBtn" class="dock-btn" type="button" title="快退 5 秒 (←)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 19 2 12 11 5 11 19" />
+                <polygon points="22 19 13 12 22 5 22 19" />
+              </svg>
+            </button>
+            <button id="prevFrameBtn" class="dock-btn" type="button" title="上一帧 (,)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="6" y1="5" x2="6" y2="19" />
+                <polyline points="18 6 10 12 18 18" />
+              </svg>
+            </button>
+            <button id="nextFrameBtn" class="dock-btn" type="button" title="下一帧 (.)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 6 14 12 6 18" />
+                <line x1="18" y1="5" x2="18" y2="19" />
+              </svg>
+            </button>
+            <button id="seekFwdBtn" class="dock-btn" type="button" title="快进 5 秒 (→)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 19 22 12 13 5 13 19" />
+                <polygon points="2 19 11 12 2 5 2 19" />
+              </svg>
+            </button>
+            <button id="timecodeBtn" class="timecode-btn" type="button" title="点击切换标准 / 帧精确时间码">
+              00:00 / 00:00
+            </button>
+            <span class="ctrl-sep" aria-hidden="true"></span>
+            <button id="muteBtn" class="dock-btn" type="button" title="静音 / 取消静音 (M)">
+              <svg id="volOnIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+              </svg>
+              <svg id="volOffIcon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <line x1="23" y1="9" x2="17" y2="15" />
+                <line x1="17" y1="9" x2="23" y2="15" />
+              </svg>
+            </button>
+            <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.01" value="0.85" title="音量 (↑ / ↓)" />
+          </div>
+
+          <!-- 中区：项目声音记忆胶囊（严格水平居中） -->
+          <div class="ctrl-group ctrl-center">
+            <button id="projectAudioPill" class="project-audio-pill" type="button" title="配置当前项目声音记忆策略">
+              <span id="scopeDot" class="scope-dot"></span>
+              <span id="projectAudioLabel">默认开声</span>
+            </button>
+          </div>
+
+          <!-- 右区：审片动作与播放器视图 -->
+          <div class="ctrl-group ctrl-right">
+            <button id="annotateBtn" class="dock-btn highlight" type="button" title="批注当前时间点 (C)">批注</button>
+            <button id="captureBtn" class="dock-btn" type="button" title="截帧复制到剪贴板 (S)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
+            </button>
+            <button id="loopBtn" class="dock-btn" type="button" title="循环播放 (L)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="17 1 21 5 17 9" />
+                <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                <polyline points="7 23 3 19 7 15" />
+                <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+              </svg>
+            </button>
+            <button id="rateBtn" class="rate-btn" type="button" title="播放倍速（随项目/全局记忆）">1x</button>
+            <button id="pipBtn" class="dock-btn" type="button" title="画中画 (P)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="2" />
+                <rect x="12" y="11" width="8" height="7" rx="1" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <button id="fullscreenBtn" class="dock-btn" type="button" title="全屏 (F)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Popover: 打开本地路径 -->
+    <div id="openPopover" class="popover hidden">
+      <div class="pop-title">打开本地音视频</div>
+      <div class="pop-row">
+        <input id="popPathInput" class="pop-input" type="text" placeholder="/path/to/media.mp4 或 file://..." />
+        <button id="popLoadBtn" class="btn-solid" type="button">打开</button>
+      </div>
+    </div>
+
+    <!-- Popover: 选择外部打开方式 -->
+    <div id="openWithPopover" class="popover open-with-popover hidden">
+      <div class="pop-title" style="padding: 2px 6px 4px; margin-bottom: 4px">打开方式</div>
+      <div id="openWithList" class="open-with-list">
+        <div class="open-with-empty">正在读取可用应用...</div>
+      </div>
+      <div id="openWithDivider" class="divider" style="margin: 6px 0"></div>
+      <button id="revealInFinderBtn" class="open-with-item hidden" type="button">
+        <span class="open-with-name">在访达中显示</span>
+      </button>
+    </div>
+
+    <!-- Popover: 信息与诊断 -->
+    <div id="infoPopover" class="popover hidden">
+      <div class="pop-title">媒体信息与诊断</div>
+      <div id="infoGrid" class="info-grid"></div>
+    </div>
+
+    <!-- Popover: 项目音频记忆配置 -->
+    <div id="audioPrefPopover" class="popover dark-pop hidden">
+      <div class="pop-title">
+        <span>声音记忆策略</span>
+        <span id="popCurrentProjectName" style="font-size: 11px; color: #94a3b8; font-weight: 500"></span>
+      </div>
+      <div class="scope-seg">
+        <button id="scopeProjectBtn" type="button">按项目记住</button>
+        <button id="scopeGlobalBtn" type="button">全局统一</button>
+      </div>
+      <div class="pop-row" style="justify-content: space-between">
+        <span style="font-size: 11.5px; color: #cbd5e1">当前声音状态</span>
+        <button id="popToggleMuteBtn" class="btn-ghost" type="button">切换静音</button>
+      </div>
+      <div class="divider"></div>
+      <div style="font-size: 11px; color: #94a3b8; font-weight: 500">已保存的项目偏好</div>
+      <div id="savedProjectPrefsList" class="pref-list"></div>
+    </div>
+
+    <!-- Popover: 播放倍速选择 -->
+    <div id="ratePopover" class="popover dark-pop rate-popover hidden">
+      <button class="rate-option" type="button" data-rate="2"><span>2x</span><span class="check">✓</span></button>
+      <button class="rate-option" type="button" data-rate="1.5"><span>1.5x</span><span class="check">✓</span></button>
+      <button class="rate-option" type="button" data-rate="1.25"><span>1.25x</span><span class="check">✓</span></button>
+      <button class="rate-option" type="button" data-rate="1"><span>1x</span><span class="check">✓</span></button>
+      <button class="rate-option" type="button" data-rate="0.75"><span>0.75x</span><span class="check">✓</span></button>
+      <button class="rate-option" type="button" data-rate="0.5"><span>0.5x</span><span class="check">✓</span></button>
+    </div>
+
+    <!-- Modal: 时间码批注编辑 -->
+    <div id="annoModalBackdrop" class="modal-backdrop hidden">
+      <div class="modal">
+        <div class="modal-head">
+          <span id="annoModalTitle">添加时间码批注</span>
+          <span id="annoModalTc" class="modal-tc-pill">00:00</span>
+        </div>
+        <img id="annoModalThumb" class="modal-preview-img hidden" alt="当前帧预览" />
+        <textarea id="annoModalInput" placeholder="输入对该画面/时间点的批注意见（⌘Enter 提交）..."></textarea>
+        <div class="modal-foot">
+          <label id="attachFrameLine" class="checkbox-line">
+            <input id="attachFrameCheck" type="checkbox" checked />
+            <span>附带当前截帧 PNG</span>
+          </label>
+          <div class="pop-row">
+            <button id="annoCancelBtn" class="btn-ghost" type="button">取消</button>
+            <button id="annoSubmitBtn" class="btn-solid" type="button">添加批注</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- __LMP_APP_SCRIPT__ -->
+  </body>
+</html>

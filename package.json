@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-plugins",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:all": "bun run scripts/monorepo-cli.ts build",
+    "test:all": "bun run scripts/monorepo-cli.ts test",
+    "validate:all": "bun run scripts/monorepo-cli.ts validate",
+    "pack:marketplace": "bun run scripts/monorepo-cli.ts pack-marketplace"
+  }
+}

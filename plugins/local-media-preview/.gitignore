@@ -1,0 +1,6 @@
+# 依赖目录与系统临时文件（注意：故意保留 mcp/dist/ 入库，便于从 GitHub 安装后开箱即用）
+mcp/node_modules/
+.DS_Store
+*.log
+.worktrees/
+.tmp/

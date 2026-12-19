@@ -1,0 +1,27 @@
+{
+  "name": "hangox-antigravity-plugins",
+  "owner": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "plugins": [
+    {
+      "name": "local-html-preview",
+      "version": "2.3.2",
+      "description": "在 Antigravity 右侧辅助面板以 MCP App 预览本地 HTML 页面，支持划词 Comment (C) / Quote (⌘L) 与元素点选，并直接将批注作为 pill 挂起到聊天输入框上方。",
+      "source": {
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.0.0/local-html-preview-2.3.2.zip",
+        "sha256": "6ca4502767f1c1e6cd98efa9bc860a9a4841ff32eb64bcdd27b1f0219859cb3e"
+      }
+    },
+    {
+      "name": "local-media-preview",
+      "version": "1.0.0",
+      "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
+      "source": {
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.0.0/local-media-preview-1.0.0.zip",
+        "sha256": "f644b295d05d46ba7aac1e39a9129670ab2c064edbcc28d3b6a365005e44c920"
+      }
+    }
+  ]
+}
