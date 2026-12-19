@@ -1191,6 +1191,107 @@
     .hidden {
       display: none !important;
     }
+
+    /* 网页模式悬浮页内查找条 */
+    .find-bar {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      z-index: 22;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 6px;
+      max-width: calc(100% - 24px);
+      border-radius: 8px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-card);
+      color: var(--lhp-fg);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    }
+
+    .find-input {
+      width: 196px;
+      max-width: 44vw;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 5px;
+      border: 1px solid var(--lhp-border);
+      background: var(--lhp-input-bg);
+      color: var(--lhp-fg);
+      font-family: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+
+    .find-input:focus {
+      border-color: var(--lhp-primary);
+    }
+
+    .find-input.no-match {
+      border-color: color-mix(in srgb, var(--lhp-danger) 70%, transparent);
+    }
+
+    .find-count {
+      min-width: 44px;
+      padding: 0 4px;
+      text-align: right;
+      font-size: 11px;
+      color: var(--lhp-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .find-count.no-match {
+      color: var(--lhp-danger);
+      font-weight: 600;
+    }
+
+    .find-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--lhp-border);
+      flex-shrink: 0;
+      margin: 0 1px;
+    }
+
+    .find-opt-btn,
+    .find-nav-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 5px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--lhp-muted);
+      font-family: var(--lhp-mono);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .find-opt-btn:hover:not(:disabled),
+    .find-nav-btn:hover:not(:disabled) {
+      background: var(--lhp-hover);
+      color: var(--lhp-fg);
+    }
+
+    .find-opt-btn.active {
+      background: var(--lhp-badge-bg);
+      border-color: color-mix(in srgb, var(--lhp-primary) 50%, transparent);
+      color: var(--lhp-primary);
+    }
+
+    .find-nav-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
   </style>
 </head>
 <body>
@@ -1218,7 +1319,7 @@
         </form>
       </div>
 
-      <div id="toolbar-browse-row" class="toolbar-row">
+      <div id="toolbar-actions-row" class="toolbar-row">
         <div class="segmented" role="group" aria-label="预览模式">
           <button id="mode-web-btn" class="seg-btn active" type="button">网页</button>
           <button id="mode-source-btn" class="seg-btn" type="button">源码</button>
@@ -1230,6 +1331,8 @@
           <span>批注</span>
           <span id="annotation-count-badge" class="count-badge">0</span>
         </button>
+
+        <button id="find-toggle-btn" class="btn" type="button" title="在当前页面查找 (⌘F)">查找</button>
 
         <div class="segmented" role="group" aria-label="视口宽度">
           <button class="seg-btn active" type="button" data-viewport="fill">铺满</button>
@@ -1278,6 +1381,24 @@
       </aside>
 
       <section class="stage">
+        <div id="find-bar" class="find-bar hidden" role="search" aria-label="页内查找">
+          <input
+            id="find-input"
+            class="find-input"
+            type="text"
+            placeholder="查找页面文本…"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <span id="find-count" class="find-count">0 / 0</span>
+          <button id="find-case-btn" class="find-opt-btn" type="button" title="区分大小写" aria-pressed="false">Aa</button>
+          <button id="find-regex-btn" class="find-opt-btn" type="button" title="使用正则表达式" aria-pressed="false">.*</button>
+          <span class="find-divider"></span>
+          <button id="find-prev-btn" class="find-nav-btn" type="button" title="上一个 (Shift+Enter / ⇧⌘G)" disabled>↑</button>
+          <button id="find-next-btn" class="find-nav-btn" type="button" title="下一个 (Enter / ⌘G)" disabled>↓</button>
+          <button id="find-close-btn" class="find-nav-btn" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+
         <div id="preview-scroll" class="preview-scroll">
           <div id="frame-box" class="frame-box">
             <iframe id="preview-iframe" class="preview-iframe" title="本地 HTML 网页预览" allow="clipboard-write"></iframe>

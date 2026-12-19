@@ -35484,6 +35484,410 @@ function buildAnnotationBridgeScript() {
   var selectionTimer = 0;
   var pulseTimer = 0;
   var pulseTarget = null;
+  var FIND_MAX_MATCHES = 5000;
+  var FIND_STYLE_ATTR = 'data-lhp-find-style';
+  var findQuery = '';
+  var findMatchCase = false;
+  var findUseRegex = false;
+  var findMatches = [];
+  var findCurrentIndex = -1;
+
+  function supportsCssHighlights() {
+    return (
+      typeof CSS !== 'undefined' &&
+      Boolean(CSS) &&
+      Boolean(CSS.highlights) &&
+      typeof Highlight === 'function'
+    );
+  }
+
+  function ensureFindHighlightStyle() {
+    if (!supportsCssHighlights()) return;
+    if (document.querySelector('style[' + FIND_STYLE_ATTR + '="1"]')) return;
+    var parent = document.head || document.documentElement;
+    if (!parent) return;
+    var styleEl = document.createElement('style');
+    styleEl.setAttribute(FIND_STYLE_ATTR, '1');
+    styleEl.textContent =
+      '::highlight(lhp-find-match){background-color:rgba(250,204,21,0.45);color:inherit;}' +
+      '::highlight(lhp-find-current){background-color:rgba(249,115,22,0.82);color:#111827;}';
+    parent.appendChild(styleEl);
+  }
+
+  function applyFindHighlights() {
+    if (supportsCssHighlights()) {
+      ensureFindHighlightStyle();
+      try {
+        if (findMatches.length === 0) {
+          CSS.highlights.delete('lhp-find-match');
+          CSS.highlights.delete('lhp-find-current');
+        } else {
+          var matchRanges = [];
+          var currentRanges = [];
+          for (var hi = 0; hi < findMatches.length; hi++) {
+            if (hi === findCurrentIndex) {
+              currentRanges.push(findMatches[hi].range);
+            } else {
+              matchRanges.push(findMatches[hi].range);
+            }
+          }
+          if (matchRanges.length > 0) {
+            var matchHl = new Highlight();
+            for (var mri = 0; mri < matchRanges.length; mri++) {
+              matchHl.add(matchRanges[mri]);
+            }
+            CSS.highlights.set('lhp-find-match', matchHl);
+          } else {
+            CSS.highlights.delete('lhp-find-match');
+          }
+          if (currentRanges.length > 0) {
+            var curHl = new Highlight();
+            for (var cri = 0; cri < currentRanges.length; cri++) {
+              curHl.add(currentRanges[cri]);
+            }
+            CSS.highlights.set('lhp-find-current', curHl);
+          } else {
+            CSS.highlights.delete('lhp-find-current');
+          }
+        }
+      } catch (e) {}
+    }
+    scheduleRenderOverlay();
+  }
+
+  var FIND_SKIP_TAGS = {
+    SCRIPT: 1,
+    STYLE: 1,
+    NOSCRIPT: 1,
+    TEMPLATE: 1,
+    HEAD: 1,
+    TITLE: 1,
+    IFRAME: 1,
+    OBJECT: 1,
+    EMBED: 1,
+    AUDIO: 1,
+    VIDEO: 1,
+    CANVAS: 1,
+    TEXTAREA: 1,
+    SELECT: 1,
+    OPTION: 1,
+    META: 1,
+    LINK: 1,
+    DEFS: 1,
+    CLIPPATH: 1,
+    MASK: 1,
+    SYMBOL: 1,
+    MARKER: 1,
+    METADATA: 1,
+    DESC: 1
+  };
+
+  var FIND_BLOCK_TAGS = {
+    ADDRESS: 1, ARTICLE: 1, ASIDE: 1, BLOCKQUOTE: 1, DD: 1, DETAILS: 1,
+    DIALOG: 1, DIV: 1, DL: 1, DT: 1, FIELDSET: 1, FIGCAPTION: 1, FIGURE: 1,
+    FOOTER: 1, FORM: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, HEADER: 1,
+    HGROUP: 1, HR: 1, LI: 1, MAIN: 1, NAV: 1, OL: 1, P: 1, PRE: 1, SECTION: 1,
+    SUMMARY: 1, TABLE: 1, TBODY: 1, TD: 1, TFOOT: 1, TH: 1, THEAD: 1, TR: 1,
+    UL: 1, TEXT: 1
+  };
+
+  function isHiddenInClosedDetails(el) {
+    var cur = el;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      var parent = cur.parentElement;
+      if (parent && parent.tagName && parent.tagName.toUpperCase() === 'DETAILS' && !parent.hasAttribute('open')) {
+        if (!cur.tagName || cur.tagName.toUpperCase() !== 'SUMMARY') {
+          return true;
+        }
+      }
+      cur = parent;
+    }
+    return false;
+  }
+
+  function findNearestBlockAncestor(el) {
+    var cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      var tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+      if (FIND_BLOCK_TAGS[tag]) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return document.body || document.documentElement;
+  }
+
+  function collectSearchSegments() {
+    var root = document.body || document.documentElement;
+    if (!root || typeof document.createTreeWalker !== 'function') return [];
+    var segments = [];
+    var curSegment = null;
+    var lastBlock = null;
+    var styleCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+    function getCachedStyle(el) {
+      if (!el || el.nodeType !== 1) return null;
+      if (styleCache && styleCache.has(el)) return styleCache.get(el);
+      var cs = null;
+      try {
+        cs = window.getComputedStyle(el);
+      } catch (e) {}
+      if (styleCache && cs) styleCache.set(el, cs);
+      return cs;
+    }
+
+    var walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      {
+        acceptNode: function(node) {
+          if (node.nodeType === 1) {
+            if (isOwnOverlayNode(node)) return NodeFilter.FILTER_REJECT;
+            var tag = node.tagName ? node.tagName.toUpperCase() : '';
+            if (tag === 'BR') return NodeFilter.FILTER_ACCEPT;
+            if (FIND_SKIP_TAGS[tag]) return NodeFilter.FILTER_REJECT;
+            if (node.hasAttribute && node.hasAttribute('hidden')) return NodeFilter.FILTER_REJECT;
+            if (isHiddenInClosedDetails(node)) return NodeFilter.FILTER_REJECT;
+            var cs = getCachedStyle(node);
+            if (cs && cs.display === 'none') return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_SKIP;
+          }
+          if (node.nodeType === 3) {
+            var val = node.nodeValue || '';
+            if (!val) return NodeFilter.FILTER_REJECT;
+            var parentEl = node.parentElement;
+            if (!parentEl || isOwnOverlayNode(parentEl)) return NodeFilter.FILTER_REJECT;
+            var pcs = getCachedStyle(parentEl);
+            if (pcs && pcs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+      }
+    );
+
+    var current = walker.nextNode();
+    while (current) {
+      if (current.nodeType === 1) {
+        // 遇到 <br> 断开当前文本段
+        curSegment = null;
+        lastBlock = null;
+      } else if (current.nodeType === 3) {
+        var text = current.nodeValue || '';
+        var block = findNearestBlockAncestor(current.parentElement);
+        if (!curSegment || block !== lastBlock) {
+          curSegment = { text: '', nodes: [] };
+          segments.push(curSegment);
+          lastBlock = block;
+        }
+        var startOffset = curSegment.text.length;
+        curSegment.text += text;
+        curSegment.nodes.push({
+          node: current,
+          start: startOffset,
+          end: startOffset + text.length
+        });
+      }
+      current = walker.nextNode();
+    }
+    return segments;
+  }
+
+  function buildSearchRegex(query, matchCase, useRegex) {
+    if (!query) return { regex: null, invalid: false };
+    var flags = matchCase ? 'g' : 'gi';
+    if (useRegex) {
+      try {
+        return { regex: new RegExp(query, flags), invalid: false };
+      } catch (e) {
+        return { regex: null, invalid: true };
+      }
+    }
+    var escaped = query.replace(/[.*+?^\\$\\{\\}()|[\\]\\\\]/g, '\\\\$&');
+    return { regex: new RegExp(escaped, flags), invalid: false };
+  }
+
+  function resolveRangeFromSegment(segNodes, startIdx, endIdx) {
+    var startNode = null;
+    var startOffset = 0;
+    var endNode = null;
+    var endOffset = 0;
+    for (var i = 0; i < segNodes.length; i++) {
+      var entry = segNodes[i];
+      if (!startNode && startIdx >= entry.start && startIdx < entry.end) {
+        startNode = entry.node;
+        startOffset = startIdx - entry.start;
+      }
+      if (endIdx > entry.start && endIdx <= entry.end) {
+        endNode = entry.node;
+        endOffset = endIdx - entry.start;
+        break;
+      }
+    }
+    if (!startNode || !endNode) return null;
+    try {
+      var range = document.createRange();
+      range.setStart(startNode, startOffset);
+      range.setEnd(endNode, endOffset);
+      return range;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function hasVisibleRect(range) {
+    if (!range || !range.getClientRects) return false;
+    var rects = range.getClientRects();
+    for (var i = 0; i < rects.length; i++) {
+      var r = rects[i];
+      if (r.width > 0 || r.height > 0) return true;
+    }
+    return false;
+  }
+
+  function scrollToFindMatch(index) {
+    if (index < 0 || index >= findMatches.length) return;
+    var entry = findMatches[index];
+    if (!entry || !entry.range) return;
+    var range = entry.range;
+    var anchorEl = range.startContainer && range.startContainer.nodeType === 1
+      ? range.startContainer
+      : (range.startContainer ? range.startContainer.parentElement : null);
+
+    // 1. 先检查并滚动可滚动祖先容器
+    var cur = anchorEl;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      var cs = null;
+      try {
+        cs = window.getComputedStyle(cur);
+      } catch (e) {}
+      if (cs) {
+        var oy = cs.overflowY;
+        var ox = cs.overflowX;
+        var canScrollY = (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 2;
+        var canScrollX = (ox === 'auto' || ox === 'scroll' || ox === 'overlay') && cur.scrollWidth > cur.clientWidth + 2;
+        if (canScrollY || canScrollX) {
+          var mr = range.getBoundingClientRect();
+          var cr = cur.getBoundingClientRect();
+          if (canScrollY) {
+            if (mr.top < cr.top + 24 || mr.bottom > cr.bottom - 24) {
+              cur.scrollTop += (mr.top - cr.top) - (cr.height - mr.height) / 2;
+            }
+          }
+          if (canScrollX) {
+            if (mr.left < cr.left + 16 || mr.right > cr.right - 16) {
+              cur.scrollLeft += (mr.left - cr.left) - (cr.width - mr.width) / 2;
+            }
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+
+    // 2. 再检查并滚动窗口视口
+    var rect = range.getBoundingClientRect();
+    var targetY = window.scrollY || 0;
+    var targetX = window.scrollX || 0;
+    var needWindowScroll = false;
+    if (rect.top < 56 || rect.bottom > window.innerHeight - 40) {
+      targetY = Math.max(0, (window.scrollY || 0) + rect.top - Math.max(80, (window.innerHeight - rect.height) / 2));
+      needWindowScroll = true;
+    }
+    if (rect.left < 16 || rect.right > window.innerWidth - 16) {
+      targetX = Math.max(0, (window.scrollX || 0) + rect.left - Math.max(40, (window.innerWidth - rect.width) / 2));
+      needWindowScroll = true;
+    }
+    if (needWindowScroll) {
+      try {
+        window.scrollTo({ left: targetX, top: targetY, behavior: 'auto' });
+      } catch (e) {
+        try {
+          window.scrollTo(targetX, targetY);
+        } catch (e2) {}
+      }
+    }
+    scheduleRenderOverlay();
+  }
+
+  function postFindResult(invalidRegex) {
+    postToParent('lhp:find-result', {
+      query: findQuery,
+      total: findMatches.length,
+      current: findMatches.length > 0 && findCurrentIndex >= 0 ? findCurrentIndex + 1 : 0,
+      invalidRegex: Boolean(invalidRegex)
+    });
+  }
+
+  function executeFind(query, matchCase, useRegex, preferIndex, shouldScroll) {
+    findQuery = typeof query === 'string' ? query : '';
+    findMatchCase = Boolean(matchCase);
+    findUseRegex = Boolean(useRegex);
+    findMatches = [];
+    findCurrentIndex = -1;
+
+    if (!findQuery) {
+      applyFindHighlights();
+      postFindResult(false);
+      return;
+    }
+
+    var built = buildSearchRegex(findQuery, findMatchCase, findUseRegex);
+    if (built.invalid || !built.regex) {
+      applyFindHighlights();
+      postFindResult(built.invalid);
+      return;
+    }
+
+    var regex = built.regex;
+    var segments = collectSearchSegments();
+    for (var si = 0; si < segments.length && findMatches.length < FIND_MAX_MATCHES; si++) {
+      var seg = segments[si];
+      if (!seg.text) continue;
+      regex.lastIndex = 0;
+      var m;
+      while ((m = regex.exec(seg.text)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex += 1;
+          if (regex.lastIndex > seg.text.length) break;
+          continue;
+        }
+        var range = resolveRangeFromSegment(seg.nodes, m.index, m.index + m[0].length);
+        if (range && hasVisibleRect(range)) {
+          findMatches.push({ range: range });
+          if (findMatches.length >= FIND_MAX_MATCHES) break;
+        }
+      }
+    }
+
+    if (findMatches.length > 0) {
+      var idx = typeof preferIndex === 'number' && isFinite(preferIndex) ? Math.floor(preferIndex) : 0;
+      findCurrentIndex = Math.max(0, Math.min(findMatches.length - 1, idx));
+    } else {
+      findCurrentIndex = -1;
+    }
+
+    applyFindHighlights();
+    if (shouldScroll && findCurrentIndex >= 0) {
+      scrollToFindMatch(findCurrentIndex);
+    }
+    postFindResult(false);
+  }
+
+  function stepFind(delta) {
+    if (findMatches.length === 0) return;
+    var step = delta < 0 ? -1 : 1;
+    findCurrentIndex = (findCurrentIndex + step + findMatches.length) % findMatches.length;
+    applyFindHighlights();
+    scrollToFindMatch(findCurrentIndex);
+    postFindResult(false);
+  }
+
+  function clearFindState() {
+    findQuery = '';
+    findMatches = [];
+    findCurrentIndex = -1;
+    applyFindHighlights();
+  }
 
   function isOwnOverlayNode(node) {
     if (!node || node.nodeType !== 1) return false;
@@ -35793,6 +36197,57 @@ function buildAnnotationBridgeScript() {
         toolbar.appendChild(divider);
         toolbar.appendChild(copyBtn);
         layer.appendChild(toolbar);
+      }
+    }
+
+    // 5. 渲染页内搜索匹配高亮（CSS Highlight API 不可用时回退绘制全部视口矩形；聚焦框始终绘制）
+    if (findMatches.length > 0) {
+      var useOverlayAll = !supportsCssHighlights();
+      var vw = window.innerWidth;
+      var vh = window.innerHeight;
+      if (useOverlayAll) {
+        for (var fi = 0; fi < findMatches.length; fi++) {
+          if (fi === findCurrentIndex) continue;
+          var mEntry = findMatches[fi];
+          if (!mEntry || !mEntry.range || !mEntry.range.getClientRects) continue;
+          var mRects = mEntry.range.getClientRects();
+          for (var mri = 0; mri < mRects.length; mri++) {
+            var mr = mRects[mri];
+            if (mr.width <= 0 || mr.height <= 0) continue;
+            if (mr.bottom < 0 || mr.top > vh || mr.right < 0 || mr.left > vw) continue;
+            var matchBox = document.createElement('div');
+            matchBox.style.cssText =
+              'position:fixed;pointer-events:none;border-radius:2px;' +
+              'background:rgba(250,204,21,0.42);box-sizing:border-box;';
+            matchBox.style.left = mr.left + 'px';
+            matchBox.style.top = mr.top + 'px';
+            matchBox.style.width = Math.max(2, mr.width) + 'px';
+            matchBox.style.height = Math.max(2, mr.height) + 'px';
+            layer.appendChild(matchBox);
+          }
+        }
+      }
+      if (findCurrentIndex >= 0 && findCurrentIndex < findMatches.length) {
+        var curEntry = findMatches[findCurrentIndex];
+        if (curEntry && curEntry.range && curEntry.range.getClientRects) {
+          var cRects = curEntry.range.getClientRects();
+          for (var cri = 0; cri < cRects.length; cri++) {
+            var cr = cRects[cri];
+            if (cr.width <= 0 || cr.height <= 0) continue;
+            if (cr.bottom < 0 || cr.top > vh || cr.right < 0 || cr.left > vw) continue;
+            var curBox = document.createElement('div');
+            curBox.style.cssText =
+              'position:fixed;pointer-events:none;border-radius:3px;box-sizing:border-box;' +
+              'border:1.5px solid rgba(234,88,12,0.92);' +
+              'box-shadow:0 0 0 2px rgba(249,115,22,0.25);' +
+              (useOverlayAll ? 'background:rgba(249,115,22,0.45);' : '');
+            curBox.style.left = (cr.left - 1) + 'px';
+            curBox.style.top = (cr.top - 1) + 'px';
+            curBox.style.width = (Math.max(2, cr.width) + 2) + 'px';
+            curBox.style.height = (Math.max(2, cr.height) + 2) + 'px';
+            layer.appendChild(curBox);
+          }
+        }
       }
     }
   }
@@ -36612,8 +37067,29 @@ function buildAnnotationBridgeScript() {
       postToParent('lhp:escape', {});
       return;
     }
+    var kLower = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && kLower === 'f') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var initSel = '';
+      var selObj = window.getSelection ? window.getSelection() : null;
+      if (selObj && !selObj.isCollapsed) {
+        var rawSel = String(selObj.toString() || '');
+        if (rawSel.indexOf('\\n') === -1 && rawSel.trim() && rawSel.trim().length <= 120) {
+          initSel = rawSel.trim();
+        }
+      }
+      postToParent('lhp:find-open', { selection: initSel });
+      return;
+    }
+    if ((((ev.metaKey || ev.ctrlKey) && !ev.altKey && kLower === 'g') || ev.key === 'F3') && (findMatches.length > 0 || findQuery)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      postToParent('lhp:find-nav', { delta: ev.shiftKey ? -1 : 1 });
+      return;
+    }
     if (ev.defaultPrevented || ev.isComposing || isEditableFocus()) return;
-    var k = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    var k = kLower;
     if (!pickMode && hasNonEmptySelection()) {
       if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && k === 'c') {
         ev.preventDefault();
@@ -36736,6 +37212,20 @@ function buildAnnotationBridgeScript() {
           );
         }
       }
+    } else if (data.type === 'lhp:find-query') {
+      var fp = data.payload || {};
+      executeFind(
+        typeof fp.query === 'string' ? fp.query : '',
+        Boolean(fp.matchCase),
+        Boolean(fp.useRegex),
+        typeof fp.preferIndex === 'number' ? fp.preferIndex : 0,
+        fp.scroll !== false
+      );
+    } else if (data.type === 'lhp:find-step') {
+      var sp = data.payload || {};
+      stepFind(Number(sp.delta) < 0 ? -1 : 1);
+    } else if (data.type === 'lhp:find-clear') {
+      clearFindState();
     }
   });
 })();
@@ -37931,7 +38421,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.3.3";
+var SERVER_VERSION = "2.4.0";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {

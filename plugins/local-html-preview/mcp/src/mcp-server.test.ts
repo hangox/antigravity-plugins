@@ -102,7 +102,35 @@ describe('HTML 重写与桥接注入单元测试', () => {
     expect(out).toContain('lhp:lightbox-navigate');
     expect(out).toContain('data-lhp-svg-vars');
     expect(out).toContain('url(#$1)');
+    expect(out).toContain('lhp:find-query');
+    expect(out).toContain('lhp:find-step');
+    expect(out).toContain('lhp:find-clear');
+    expect(out).toContain('lhp:find-open');
+    expect(out).toContain('lhp:find-nav');
+    expect(out).toContain('lhp:find-result');
+    expect(out).toContain('lhp-find-match');
+    expect(out).toContain('lhp-find-current');
+    expect(out).toContain('CSS.highlights');
+    expect(out).toContain('createTreeWalker');
     expect(injectPreviewAnnotationBridge(out).match(/<script data-lhp-annotate="1">/g)?.length).toBe(1);
+  });
+
+  test('injectPreviewAnnotationBridge 注入脚本语法合法且转义正确', () => {
+    const injected = injectPreviewAnnotationBridge('<!doctype html><html><head></head><body></body></html>');
+    const match = /<script data-lhp-annotate="1">([\s\S]*?)<\/script>/.exec(injected);
+    expect(match).not.toBeNull();
+    const scriptBody = match![1];
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    // 验证 buildSearchRegex 的转义正则在运行时可正确转义元字符
+    const escapedMatch = /var escaped = query\.replace\((\/[^/]+\/g), ('[^']+')\);/.exec(scriptBody);
+    expect(escapedMatch).not.toBeNull();
+    const escapeFn = new Function('query', `return query.replace(${escapedMatch![1]}, ${escapedMatch![2]});`) as (
+      q: string
+    ) => string;
+    const escapedResult = escapeFn('a.b+c(d)[e]{f}^g$h|i\\j*?');
+    expect(new RegExp(escapedResult).test('a.b+c(d)[e]{f}^g$h|i\\j*?')).toBe(true);
+    expect(new RegExp(escapedResult).test('axb+c(d)[e]{f}^g$h|i\\j*?')).toBe(false);
   });
 
   test('parseBase64ImageInput 校验与拒绝非法或未栅格化的 SVG 输入', () => {
@@ -396,6 +424,16 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(uiText).toContain('app_copy_image');
       expect(uiText).toContain('lhp:copy-image');
       expect(uiText).toContain('lhp:lightbox-open');
+      expect(uiText).toContain('find-toggle-btn');
+      expect(uiText).toContain('find-bar');
+      expect(uiText).toContain('find-input');
+      expect(uiText).toContain('find-count');
+      expect(uiText).toContain('find-case-btn');
+      expect(uiText).toContain('find-regex-btn');
+      expect(uiText).toContain('find-prev-btn');
+      expect(uiText).toContain('find-next-btn');
+      expect(uiText).toContain('find-close-btn');
+      expect(uiText).toContain('lhp:find-query');
 
       const uiContentMeta = (
         uiContent as {

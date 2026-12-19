@@ -7,7 +7,7 @@ import {
   foldKeymap,
   syntaxHighlighting,
 } from '@codemirror/language';
-import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
+import { closeSearchPanel, highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
 import {
   Compartment,
   EditorState,
@@ -500,6 +500,17 @@ export class SourceViewer {
 
   openSearch(): void {
     openSearchPanel(this.view);
+    const input = this.view.dom.querySelector<HTMLInputElement>(
+      '.cm-panel.cm-search input[name="search"], .cm-panel.cm-search input.cm-textfield'
+    );
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  closeSearch(): void {
+    closeSearchPanel(this.view);
   }
 
   syncAnnotations(items: SourceLineRange[]): void {

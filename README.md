@@ -6,7 +6,7 @@
 
 | 插件 | 目录 / 标识 | 版本 | 支持格式 / 场景 | 一键安装 |
 | :--- | :--- | :--- | :--- | :--- |
-| **反重力网页预览** | [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.3.3` | `.html` / `.htm`、多文件静态站点、设计稿与 QA HTML 报告 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
+| **反重力网页预览** | [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.4.0` | `.html` / `.htm`、多文件静态站点、设计稿与 QA HTML 报告 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
 | **反重力影音预览** | [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.1` | `.mp4` / `.mov` / `.webm` / `.m4v` / `.mkv` / `.mp3` / `.wav` / `.m4a` / `.aac` / `.flac` / `.ogg`（突破 200 MB） | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
 | **反重力 Ego 浏览器预览** | [`plugins/ego-browser-preview`](plugins/ego-browser-preview/plugin.json)<br>`ego-browser-preview` | `1.2.0` | `ego-browser` 实时直播、多 Space 切换、面板内鼠标/键盘/导航操作、右下角置顶浮窗（PiP）与精准接管 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/ego-browser-preview` |
 

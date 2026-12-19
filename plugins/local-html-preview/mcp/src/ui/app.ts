@@ -118,6 +118,15 @@ const els = {
   pickElementBtn: document.getElementById('pick-element-btn') as HTMLButtonElement,
   annotationsToggleBtn: document.getElementById('annotations-toggle-btn') as HTMLButtonElement,
   annotationCountBadge: document.getElementById('annotation-count-badge') as HTMLSpanElement,
+  findToggleBtn: document.getElementById('find-toggle-btn') as HTMLButtonElement,
+  findBar: document.getElementById('find-bar') as HTMLDivElement,
+  findInput: document.getElementById('find-input') as HTMLInputElement,
+  findCount: document.getElementById('find-count') as HTMLSpanElement,
+  findCaseBtn: document.getElementById('find-case-btn') as HTMLButtonElement,
+  findRegexBtn: document.getElementById('find-regex-btn') as HTMLButtonElement,
+  findPrevBtn: document.getElementById('find-prev-btn') as HTMLButtonElement,
+  findNextBtn: document.getElementById('find-next-btn') as HTMLButtonElement,
+  findCloseBtn: document.getElementById('find-close-btn') as HTMLButtonElement,
   viewportBtns: [...document.querySelectorAll<HTMLButtonElement>('[data-viewport]')],
   fitScaleLabel: document.getElementById('fit-scale-label') as HTMLLabelElement,
   fitScaleCheckbox: document.getElementById('fit-scale-checkbox') as HTMLInputElement,
@@ -191,6 +200,9 @@ if (!isMac) {
   els.ctxCopyKbd.textContent = 'Ctrl+C';
   els.lightboxCopyBtn.title = '复制图片到剪贴板 (Ctrl+C)';
   els.lightboxFooter.textContent = '滚轮缩放 · 双击放大 · 拖拽平移 · ←/→ 切图 · Ctrl+C 复制 · Esc 关闭';
+  els.findToggleBtn.title = '在当前页面查找 (Ctrl+F)';
+  els.findPrevBtn.title = '上一个 (Shift+Enter / Shift+Ctrl+G)';
+  els.findNextBtn.title = '下一个 (Enter / Ctrl+G)';
 }
 
 const KIND_LABELS: Record<AnnotationItem['kind'], string> = {
@@ -268,7 +280,20 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.3.1' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.4.0' }, {});
+
+const findState = {
+  open: false,
+  query: '',
+  matchCase: false,
+  useRegex: false,
+  total: 0,
+  current: 0,
+  invalidRegex: false,
+  composing: false,
+  debounceTimer: 0,
+  preserveScrollOnNextLoad: false,
+};
 
 const sourceViewer = new SourceViewer({
   parent: els.sourceEditorHost,
@@ -523,6 +548,119 @@ function hideSelectionCapsule(): void {
 function hideImageContextMenu(): void {
   appState.contextMenuTargetId = '';
   els.imageContextMenu.classList.add('hidden');
+}
+
+function updateFindBarUi(): void {
+  const hasQuery = findState.query.length > 0;
+  const noMatch = hasQuery && !findState.invalidRegex && findState.total === 0;
+  if (findState.invalidRegex) {
+    els.findCount.textContent = '正则无效';
+  } else {
+    els.findCount.textContent = `${findState.current} / ${findState.total}`;
+  }
+  els.findCount.classList.toggle('no-match', noMatch || findState.invalidRegex);
+  els.findInput.classList.toggle('no-match', noMatch || findState.invalidRegex);
+  els.findCaseBtn.classList.toggle('active', findState.matchCase);
+  els.findCaseBtn.setAttribute('aria-pressed', String(findState.matchCase));
+  els.findRegexBtn.classList.toggle('active', findState.useRegex);
+  els.findRegexBtn.setAttribute('aria-pressed', String(findState.useRegex));
+  const navDisabled = findState.total === 0;
+  els.findPrevBtn.disabled = navDisabled;
+  els.findNextBtn.disabled = navDisabled;
+  els.findToggleBtn.classList.toggle('active', appState.viewMode === 'web' && findState.open);
+}
+
+function dispatchWebFindQuery(opts: { preferIndex?: number; scroll?: boolean } = {}): void {
+  if (findState.debounceTimer) {
+    clearTimeout(findState.debounceTimer);
+    findState.debounceTimer = 0;
+  }
+  if (!findState.query) {
+    findState.total = 0;
+    findState.current = 0;
+    findState.invalidRegex = false;
+    updateFindBarUi();
+    postToPreviewIframe('lhp:find-clear');
+    return;
+  }
+  postToPreviewIframe('lhp:find-query', {
+    query: findState.query,
+    matchCase: findState.matchCase,
+    useRegex: findState.useRegex,
+    preferIndex: typeof opts.preferIndex === 'number' ? opts.preferIndex : 0,
+    scroll: opts.scroll !== false,
+  });
+}
+
+function scheduleWebFindQuery(): void {
+  if (findState.debounceTimer) {
+    clearTimeout(findState.debounceTimer);
+  }
+  findState.debounceTimer = window.setTimeout(() => {
+    findState.debounceTimer = 0;
+    dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+  }, 60);
+}
+
+function openWebFindBar(initialSelection?: string): void {
+  findState.open = true;
+  els.findBar.classList.remove('hidden');
+  if (typeof initialSelection === 'string' && initialSelection.trim()) {
+    findState.query = initialSelection.trim();
+    els.findInput.value = findState.query;
+  } else {
+    els.findInput.value = findState.query;
+  }
+  updateFindBarUi();
+  els.findInput.focus();
+  els.findInput.select();
+  if (findState.query) {
+    dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+  }
+}
+
+function closeWebFindBar(): void {
+  if (findState.debounceTimer) {
+    clearTimeout(findState.debounceTimer);
+    findState.debounceTimer = 0;
+  }
+  findState.open = false;
+  findState.total = 0;
+  findState.current = 0;
+  findState.invalidRegex = false;
+  els.findBar.classList.add('hidden');
+  updateFindBarUi();
+  postToPreviewIframe('lhp:find-clear');
+}
+
+function stepWebFind(delta: -1 | 1): void {
+  if (!findState.query) {
+    openWebFindBar();
+    return;
+  }
+  if (!findState.open) {
+    findState.open = true;
+    els.findBar.classList.remove('hidden');
+    els.findInput.value = findState.query;
+    updateFindBarUi();
+  }
+  if (findState.total === 0) {
+    dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+    return;
+  }
+  postToPreviewIframe('lhp:find-step', { delta });
+}
+
+function openFindForCurrentMode(initialSelection?: string): void {
+  if (!appState.currentFile) {
+    setStatus('请先打开一个本地 HTML 文件', 'error');
+    return;
+  }
+  if (appState.viewMode === 'source') {
+    sourceViewer.openSearch();
+    return;
+  }
+  openWebFindBar(initialSelection);
 }
 
 function flushPendingAutoReload(): void {
@@ -1513,6 +1651,7 @@ async function setViewMode(mode: 'web' | 'source'): Promise<void> {
   hideSelectionCapsule();
   if (isSource) {
     closeImageLightbox();
+    closeWebFindBar();
   }
   if (isSource && appState.pickMode) {
     setPickMode(false);
@@ -1521,6 +1660,7 @@ async function setViewMode(mode: 'web' | 'source'): Promise<void> {
   els.modeSourceBtn.classList.toggle('active', isSource);
   els.previewScroll.classList.toggle('hidden', isSource);
   els.sourceView.classList.toggle('active', isSource);
+  updateFindBarUi();
   if (isSource) {
     await loadSourceForCurrentFile();
   }
@@ -1531,6 +1671,7 @@ async function openHtmlFile(filePath: string, preserveScroll = false): Promise<v
   hideSelectionCapsule();
   closeImageLightbox();
   try {
+    findState.preserveScrollOnNextLoad = preserveScroll;
     appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
     const res = await callAppTool<ToolPayload>('app_open_html', { filePath });
     if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
@@ -1614,6 +1755,7 @@ function applyPayloadFromServer(data: ToolPayload): void {
   } else {
     appState.currentFile = null;
     appState.currentPreviewUrl = '';
+    closeWebFindBar();
     els.emptyState.classList.remove('hidden');
     setStatus('未扫描到 HTML 文件');
   }
@@ -1665,6 +1807,8 @@ app.onhostcontextchanged = (ctx) => {
 
 // 2. 绑定 iframe 事件与消息通道
 els.iframe.addEventListener('load', () => {
+  const wasPreserveScroll = findState.preserveScrollOnNextLoad;
+  findState.preserveScrollOnNextLoad = false;
   if (appState.pendingScrollRestore) {
     const pos = appState.pendingScrollRestore;
     appState.pendingScrollRestore = null;
@@ -1672,6 +1816,12 @@ els.iframe.addEventListener('load', () => {
   }
   postToPreviewIframe('lhp:set-pick-mode', { enabled: appState.pickMode });
   syncAnnotationsToViews();
+  if (appState.viewMode === 'web' && findState.open && findState.query) {
+    dispatchWebFindQuery({
+      preferIndex: wasPreserveScroll ? Math.max(0, findState.current - 1) : 0,
+      scroll: !wasPreserveScroll,
+    });
+  }
 });
 
 window.addEventListener('message', (event) => {
@@ -1759,6 +1909,20 @@ window.addEventListener('message', (event) => {
     void handleCopyImageRequest(payload);
   } else if (data.type === 'lhp:lightbox-open') {
     openImageLightbox(payload);
+  } else if (data.type === 'lhp:find-open') {
+    const selText = typeof payload.selection === 'string' ? payload.selection : undefined;
+    openFindForCurrentMode(selText);
+  } else if (data.type === 'lhp:find-nav') {
+    const delta = Number(payload.delta) < 0 ? -1 : 1;
+    stepWebFind(delta);
+  } else if (data.type === 'lhp:find-result') {
+    if ((typeof payload.query === 'string' ? payload.query : '') !== findState.query) {
+      return;
+    }
+    findState.total = Math.max(0, Number(payload.total) || 0);
+    findState.current = Math.max(0, Number(payload.current) || 0);
+    findState.invalidRegex = Boolean(payload.invalidRegex);
+    updateFindBarUi();
   }
 });
 
@@ -1804,6 +1968,54 @@ els.pickElementBtn.addEventListener('click', () => {
 });
 
 els.annotationsToggleBtn.addEventListener('click', () => toggleAnnotationDrawer());
+els.findToggleBtn.addEventListener('click', () => openFindForCurrentMode());
+els.findInput.addEventListener('compositionstart', () => {
+  findState.composing = true;
+});
+els.findInput.addEventListener('compositionend', () => {
+  findState.composing = false;
+  findState.query = els.findInput.value;
+  dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+});
+els.findInput.addEventListener('input', () => {
+  findState.query = els.findInput.value;
+  if (findState.composing) return;
+  scheduleWebFindQuery();
+});
+els.findInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !findState.composing) {
+    e.preventDefault();
+    stepWebFind(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeWebFindBar();
+  }
+});
+els.findCaseBtn.addEventListener('click', () => {
+  findState.matchCase = !findState.matchCase;
+  updateFindBarUi();
+  if (findState.query) {
+    dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+  }
+  els.findInput.focus();
+});
+els.findRegexBtn.addEventListener('click', () => {
+  findState.useRegex = !findState.useRegex;
+  updateFindBarUi();
+  if (findState.query) {
+    dispatchWebFindQuery({ preferIndex: 0, scroll: true });
+  }
+  els.findInput.focus();
+});
+els.findPrevBtn.addEventListener('click', () => {
+  stepWebFind(-1);
+  els.findInput.focus();
+});
+els.findNextBtn.addEventListener('click', () => {
+  stepWebFind(1);
+  els.findInput.focus();
+});
+els.findCloseBtn.addEventListener('click', () => closeWebFindBar());
 els.annotationDrawerCloseBtn.addEventListener('click', () => toggleAnnotationDrawer(false));
 els.annScopeCurrentBtn.addEventListener('click', () => {
   appState.annotationDrawerScope = 'current';
@@ -2171,6 +2383,8 @@ window.addEventListener('keydown', (e) => {
       closeAnnotationPopover();
     } else if (!els.imageContextMenu.classList.contains('hidden')) {
       hideImageContextMenu();
+    } else if (findState.open) {
+      closeWebFindBar();
     } else if (appState.pickMode) {
       setPickMode(false);
       setStatus('已退出元素标注模式');
@@ -2178,6 +2392,24 @@ window.addEventListener('keydown', (e) => {
       hideSelectionCapsule();
     }
     return;
+  }
+
+  const keyLower = e.key.toLowerCase();
+  if (!lightboxState.open && appState.currentFile) {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && keyLower === 'f') {
+      e.preventDefault();
+      openFindForCurrentMode();
+      return;
+    }
+    if (
+      appState.viewMode === 'web' &&
+      (((e.metaKey || e.ctrlKey) && !e.altKey && keyLower === 'g') || e.key === 'F3') &&
+      (findState.open || Boolean(findState.query))
+    ) {
+      e.preventDefault();
+      stepWebFind(e.shiftKey ? -1 : 1);
+      return;
+    }
   }
 
   if (lightboxState.open) {
@@ -2274,6 +2506,7 @@ setInterval(async () => {
         return;
       }
       appState.currentFingerprint = statRes.fingerprint;
+      findState.preserveScrollOnNextLoad = true;
       appState.pendingScrollRestore = await captureIframeScrollAsync();
       els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
       if (appState.viewMode === 'source') {
