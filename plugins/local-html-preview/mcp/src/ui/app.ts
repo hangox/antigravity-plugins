@@ -288,7 +288,7 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.4.3' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.4.4' }, {});
 
 const FIND_BAR_POS_STORAGE_KEY = 'lhp:find-bar-pos:v1';
 
@@ -1604,6 +1604,48 @@ function applySurfaceChrome(): void {
   els.autoReloadLabel.classList.toggle('hidden', !hasDiskPath);
 }
 
+interface ResolveFileResult {
+  matched: boolean;
+  previewOrigin?: string;
+  token?: string;
+  file?: HtmlFileRecord | null;
+  previewUrl?: string;
+  fingerprint?: string;
+  state?: PersistedState;
+}
+
+async function applyResolvedDiskFile(
+  resolved: ResolveFileResult,
+  statusText: string
+): Promise<boolean> {
+  if (!resolved.matched || !resolved.file || !resolved.previewUrl) {
+    return false;
+  }
+  if (resolved.previewOrigin) appState.previewOrigin = resolved.previewOrigin;
+  if (resolved.token) appState.token = resolved.token;
+  if (resolved.state) {
+    appState.persistedState = resolved.state;
+    syncFindBarPosFromState(resolved.state);
+  }
+  if (appState.fileViewerMeta) {
+    appState.fileViewerMeta.resolvedPath = resolved.file.path;
+  }
+  appState.currentFile = resolved.file;
+  appState.currentPreviewUrl = resolved.previewUrl;
+  appState.currentFingerprint = resolved.fingerprint || '';
+  applySurfaceChrome();
+
+  els.emptyState.classList.add('hidden');
+  els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
+  renderAnnotationDrawer();
+  applyViewportLayout();
+  if (appState.viewMode === 'source') {
+    await loadSourceForCurrentFile();
+  }
+  setStatus(statusText);
+  return true;
+}
+
 async function loadFileViewerResource(
   name: string,
   resourceUri: string,
@@ -1626,11 +1668,39 @@ async function loadFileViewerResource(
     return;
   }
 
+  const displayName = name || resourceUri.split('/').pop() || 'preview.html';
+
   try {
-    setStatus(`正在读取 ${name || 'HTML 文件'}...`);
+    setStatus(`正在读取 ${displayName}...`);
     appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
 
-    const readRes = await app.readServerResource({ uri: resourceUri });
+    let readRes: Awaited<ReturnType<typeof app.readServerResource>>;
+    try {
+      readRes = await app.readServerResource({ uri: resourceUri });
+    } catch (readErr) {
+      const readErrMsg = readErr instanceof Error ? readErr.message : String(readErr);
+      const sizeMatch = readErrMsg.match(/is\s+(\d+)\s+bytes/i);
+      const parsedSize = sizeMatch ? Number.parseInt(sizeMatch[1] || '', 10) : undefined;
+      const fallback = await callAppTool<ResolveFileResult>('app_resolve_file_by_name', {
+        fileName: displayName,
+        resourceUri,
+        ...(typeof parsedSize === 'number' && Number.isFinite(parsedSize) && parsedSize >= 0
+          ? { byteLength: parsedSize }
+          : {}),
+      });
+      if (
+        await applyResolvedDiskFile(
+          fallback,
+          `已加载 · ${fallback.file?.relPath || displayName}（已绕过宿主 10 MiB 限制）`
+        )
+      ) {
+        return;
+      }
+      throw new Error(
+        `${readErrMsg}（未能自动反查到本地路径；请通过 preview_html 工具按绝对路径打开，或将多图报告拆至 ./<报告名>-assets/ 目录）`
+      );
+    }
+
     const first = readRes.contents?.[0];
     if (!first) {
       throw new Error('宿主未返回文件内容');
@@ -1648,45 +1718,20 @@ async function loadFileViewerResource(
       throw new Error('不支持的文件内容格式');
     }
 
-    const displayName = name || resourceUri.split('/').pop() || 'preview.html';
     const sha256 = await computeSha256Hex(bytes);
-    const resolved = await callAppTool<{
-      matched: boolean;
-      previewOrigin?: string;
-      token?: string;
-      file?: HtmlFileRecord | null;
-      previewUrl?: string;
-      fingerprint?: string;
-      state?: PersistedState;
-    }>('app_resolve_file_by_content', {
+    const resolved = await callAppTool<ResolveFileResult>('app_resolve_file_by_content', {
       fileName: displayName,
       sha256,
       byteLength: bytes.byteLength,
       resourceUri,
     });
 
-    if (resolved.matched && resolved.file && resolved.previewUrl) {
-      if (resolved.previewOrigin) appState.previewOrigin = resolved.previewOrigin;
-      if (resolved.token) appState.token = resolved.token;
-      if (resolved.state) {
-        appState.persistedState = resolved.state;
-        syncFindBarPosFromState(resolved.state);
-      }
-
-      appState.fileViewerMeta.resolvedPath = resolved.file.path;
-      appState.currentFile = resolved.file;
-      appState.currentPreviewUrl = resolved.previewUrl;
-      appState.currentFingerprint = resolved.fingerprint || '';
-      applySurfaceChrome();
-
-      els.emptyState.classList.add('hidden');
-      els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
-      renderAnnotationDrawer();
-      applyViewportLayout();
-      if (appState.viewMode === 'source') {
-        await loadSourceForCurrentFile();
-      }
-      setStatus(`已加载 · ${resolved.file.relPath || displayName}（划词按 C 批注 / ⌘L 引用）`);
+    if (
+      await applyResolvedDiskFile(
+        resolved,
+        `已加载 · ${resolved.file?.relPath || displayName}（划词按 C 批注 / ⌘L 引用）`
+      )
+    ) {
       return;
     }
 

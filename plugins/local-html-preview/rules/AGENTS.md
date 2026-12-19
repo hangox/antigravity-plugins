@@ -6,4 +6,4 @@
 - 如需在右侧辅助面板主动弹出预览，或确保包含相对路径图片/CSS/JS 的多文件复杂站点完整加载，同时调用 `local-html-preview_preview` MCP Server 的 `preview_html` 工具（传入 `filePath` 和可选的 `workspaceDir`）；
 - 若用户需要手动切换页面，可提示其从右侧辅助面板顶部 `+` 菜单打开 **Local HTML Preview**；
 - 用户可在预览页面通过 `Comment (C)` / `Quote (⌘L)` 或「标注元素」把批注直接作为 pill 挂到聊天输入框上方。
-- 生成验收/审阅类 HTML 报告时，图片资源优先压缩转 Data URI 单文件内嵌或归集到报告同级 `./` 子目录（避免跨级散落引用）；预览多文件站点时推荐向 `preview_html` 一并传入 `workspaceDir`。
+- 生成验收/审阅类 HTML 报告时，禁止使用 `../` 跨上级目录引用散落图片；多图或体量较大的 HTML 报告（图片 > 5 张或预计 HTML 体积 > 2 MiB）一律强制将图片归集输出到报告同级的 `./<报告名>-assets/` 子目录并仅用 `./` 向下相对路径引用；仅少量图片（≤ 5 张且最终 HTML < 2 MiB）的轻量报告才允许压缩转 Data URI 单文件内嵌；严禁生成 ≥ 8 MiB 的单文件 HTML（Antigravity 文件查看器有 10 MiB 硬上限）。预览多文件站点时推荐向 `preview_html` 一并传入 `workspaceDir`。

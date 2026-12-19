@@ -1005,4 +1005,68 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       await client.close();
     }
   });
+
+  test('app_resolve_file_by_name 可绕过 10 MiB 限制直接挂载超大 HTML 并通过 HTTP 读回', async () => {
+    expect(existsSync(DIST_MCP_SERVER)).toBe(true);
+    const caseRoot = createTempDir('lhp-large-report-');
+    const outDir = join(caseRoot, 'output');
+    const assetsDir = join(outDir, 'big-report-assets');
+    mkdirSync(assetsDir, { recursive: true });
+    writeFileSync(join(assetsDir, 'sample.txt'), 'ok-asset', 'utf-8');
+
+    const largeHtmlPath = join(outDir, 'big-report.html');
+    const padSize = 10 * 1024 * 1024 + 512 * 1024;
+    const htmlContent = `<!doctype html><html><body><h1>Huge Report</h1><!--${'A'.repeat(padSize)}--></body></html>`;
+    writeFileSync(largeHtmlPath, htmlContent, 'utf-8');
+    const byteLength = Buffer.byteLength(htmlContent, 'utf-8');
+    expect(byteLength).toBeGreaterThan(10 * 1024 * 1024);
+
+    const dataDir = createTempDir('lhp-large-report-data-');
+    const transport = new StdioClientTransport({
+      command: 'node',
+      args: [DIST_MCP_SERVER, `--data-dir=${dataDir}`],
+      stderr: 'pipe',
+    });
+    const client = new Client(
+      { name: 'lhp-large-file-client', version: '1.0.0' },
+      { capabilities: {} }
+    );
+    await client.connect(transport);
+    try {
+      const res = await client.callTool({
+        name: 'app_resolve_file_by_name',
+        arguments: {
+          fileName: 'big-report.html',
+          resourceUri: pathToFileURL(largeHtmlPath).href,
+          byteLength,
+        },
+      });
+      expect(res.isError).not.toBe(true);
+      const sc = res.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { path: string; mountId: string };
+        previewUrl?: string;
+      };
+      expect(sc.matched).toBe(true);
+      expect(sc.file?.path).toBe(largeHtmlPath);
+      expect(sc.previewUrl).toContain('big-report.html');
+
+      const httpRes = await fetch(
+        `${sc.previewOrigin}${sc.previewUrl}?token=${sc.token}`
+      );
+      expect(httpRes.status).toBe(200);
+      const body = await httpRes.text();
+      expect(body).toContain('Huge Report');
+
+      const assetRes = await fetch(
+        `${sc.previewOrigin}/site/${sc.file!.mountId}/big-report-assets/sample.txt?token=${sc.token}`
+      );
+      expect(assetRes.status).toBe(200);
+      expect(await assetRes.text()).toBe('ok-asset');
+    } finally {
+      await client.close();
+    }
+  });
 });

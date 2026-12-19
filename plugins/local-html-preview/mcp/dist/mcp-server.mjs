@@ -35145,13 +35145,13 @@ async function copyImageBufferToClipboard(buffer, mimeType = "image/png") {
 }
 
 // src/preview-http.ts
-import { execFile as execFile2 } from "node:child_process";
+import { execFile as execFile3 } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createReadStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename2, dirname as dirname3, extname as extname2, join as join3, resolve as resolve2 } from "node:path";
-import { promisify as promisify2 } from "node:util";
+import { promisify as promisify3 } from "node:util";
 
 // src/html-rewriter.ts
 var SKIP_URL_PATTERN = /^(?:#|\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
@@ -37329,6 +37329,7 @@ function injectPreviewTokenAndBridge(html, token) {
 }
 
 // src/scanner.ts
+import { execFile as execFile2 } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -37344,6 +37345,8 @@ import {
 import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { basename, dirname as dirname2, extname, isAbsolute, join as join2, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
 var MAX_SCAN_DEPTH = 6;
 var MAX_RESULT_FILES = 300;
 var MAX_COLLECT_CANDIDATES = 1200;
@@ -37954,6 +37957,54 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
   }
   return hits;
 }
+async function findHtmlCandidatesViaSpotlight(targetName, targetSize) {
+  if (process.platform !== "darwin" || !targetName || targetName.includes("/") || targetName.includes("\\") || /[\x00-\x1f\x7f]/.test(targetName) || !isHtmlFilename(targetName)) {
+    return [];
+  }
+  const escaped = targetName.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
+  const query = `kMDItemFSName == "${escaped}"`;
+  try {
+    const { stdout } = await execFileAsync2("mdfind", [query], {
+      encoding: "utf-8",
+      timeout: 3000,
+      maxBuffer: 2 * 1024 * 1024
+    });
+    const seen = new Set;
+    const matches = [];
+    for (const rawLine of stdout.split(`
+`)) {
+      const candidate = rawLine.trim();
+      if (!candidate || !isHtmlFilename(candidate) || !isPathAllowed(candidate)) {
+        continue;
+      }
+      if (basename(candidate) !== targetName) {
+        continue;
+      }
+      try {
+        if (!existsSync(candidate)) {
+          continue;
+        }
+        const st = statSync(candidate);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (typeof targetSize === "number" && targetSize >= 0 && st.size !== targetSize) {
+          continue;
+        }
+        const realKey = resolveRealPathSafely(candidate);
+        if (seen.has(realKey)) {
+          continue;
+        }
+        seen.add(realKey);
+        matches.push({ path: candidate, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return matches.map((item) => item.path);
+  } catch {
+    return [];
+  }
+}
 function readHtmlSourceSafely(filePath, maxBytes = 2 * 1024 * 1024) {
   if (!isPathAllowed(filePath)) {
     return null;
@@ -37990,7 +38041,7 @@ function readHtmlSourceSafely(filePath, maxBytes = 2 * 1024 * 1024) {
 }
 
 // src/preview-http.ts
-var execFileAsync2 = promisify2(execFile2);
+var execFileAsync3 = promisify3(execFile3);
 var BIND_HOST = "127.0.0.1";
 var MAX_RECENT_ROOTS = 12;
 var MAX_RECENT_FILES = 20;
@@ -38162,7 +38213,7 @@ async function resolveMacDefaultBrowserBundleId() {
     return null;
   }
   try {
-    const { stdout } = await execFileAsync2("plutil", ["-convert", "json", "-o", "-", plistPath], {
+    const { stdout } = await execFileAsync3("plutil", ["-convert", "json", "-o", "-", plistPath], {
       encoding: "utf-8",
       timeout: 3000
     });
@@ -38180,21 +38231,21 @@ async function openInExternalBrowser(absFilePath) {
     const bundleId = await resolveMacDefaultBrowserBundleId();
     if (bundleId) {
       try {
-        await execFileAsync2("open", ["-b", bundleId, absFilePath], { timeout: 5000 });
+        await execFileAsync3("open", ["-b", bundleId, absFilePath], { timeout: 5000 });
         return;
       } catch (err) {
         console.error(`[local-html-preview] 使用默认浏览器 ${bundleId} 打开失败，回退默认 open:`, err);
       }
     }
-    await execFileAsync2("open", [absFilePath], { timeout: 5000 });
+    await execFileAsync3("open", [absFilePath], { timeout: 5000 });
     return;
   }
   if (process.platform === "linux") {
-    await execFileAsync2("xdg-open", [absFilePath], { timeout: 5000 });
+    await execFileAsync3("xdg-open", [absFilePath], { timeout: 5000 });
     return;
   }
   if (process.platform === "win32") {
-    await execFileAsync2("cmd", ["/c", "start", "", absFilePath], { timeout: 5000 });
+    await execFileAsync3("cmd", ["/c", "start", "", absFilePath], { timeout: 5000 });
     return;
   }
   throw new Error(`暂不支持在当前平台 (${process.platform}) 自动打开外部浏览器`);
@@ -38440,7 +38491,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.3";
+var SERVER_VERSION = "2.4.4";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -38502,6 +38553,7 @@ async function createPreviewMcpRuntime(options = {}) {
   const uiHtmlPath = options.uiHtmlPath ?? resolveUiHtmlPath();
   const openExternal = options.openExternalFn ?? openInExternalBrowser;
   const copyImage = options.copyImageFn ?? copyImageBufferToClipboard;
+  const enableSpotlight = options.enableSpotlight ?? process.platform === "darwin";
   const previewHttp = await startPreviewHttpServer({
     port: options.previewPort ?? 0,
     token: options.previewToken
@@ -38908,6 +38960,131 @@ async function createPreviewMcpRuntime(options = {}) {
       const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
       for (const candidate of brainCandidates) {
         const hit = await tryMatchAndOpen(candidate, []);
+        if (hit)
+          return hit;
+      }
+    }
+    if (enableSpotlight) {
+      const spotlightCandidates = await findHtmlCandidatesViaSpotlight(targetName, targetSize);
+      for (const candidate of spotlightCandidates) {
+        const hit = await tryMatchAndOpen(candidate, knownRoots);
+        if (hit)
+          return hit;
+      }
+    }
+    return {
+      content: [{ type: "text", text: "unmatched" }],
+      structuredContent: { matched: false }
+    };
+  });
+  j(server, "app_resolve_file_by_name", {
+    title: "Resolve Large HTML By Metadata",
+    description: "当宿主 readServerResource 因 >10 MiB 拒绝读取时，按 URI/最近记录/工作区/brain/Spotlight 定位本地 HTML 路径并直接挂盘预览",
+    inputSchema: exports_external.object({
+      fileName: exports_external.string(),
+      resourceUri: exports_external.string().optional(),
+      byteLength: exports_external.number().int().nonnegative().optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const targetName = basename3(args.fileName);
+    if (!targetName || !isHtmlFilename(targetName)) {
+      return {
+        content: [{ type: "text", text: "unmatched" }],
+        structuredContent: { matched: false }
+      };
+    }
+    const targetSize = typeof args.byteLength === "number" && Number.isFinite(args.byteLength) && args.byteLength >= 0 ? args.byteLength : undefined;
+    const checkedPaths = new Set;
+    let cachedKnownRoots = null;
+    const getKnownRoots = async () => {
+      if (!cachedKnownRoots) {
+        cachedKnownRoots = await collectKnownRoots();
+      }
+      return cachedKnownRoots;
+    };
+    const tryOpenByStat = async (candidatePath, candidateRoots) => {
+      const absCandidate = resolve3(candidatePath);
+      const realKey = resolveRealPathSafely(absCandidate);
+      if (checkedPaths.has(realKey)) {
+        return null;
+      }
+      checkedPaths.add(realKey);
+      if (!isPathAllowed(absCandidate) || !isHtmlFilename(absCandidate) || !existsSync3(absCandidate)) {
+        return null;
+      }
+      try {
+        const st = statSync3(absCandidate);
+        if (!st.isFile()) {
+          return null;
+        }
+        if (targetSize !== undefined && st.size !== targetSize) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+      const opened = await openHtmlRecord(absCandidate, candidateRoots);
+      return {
+        content: [{ type: "text", text: `matched:${absCandidate}` }],
+        structuredContent: {
+          matched: true,
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          file: opened.file,
+          previewUrl: opened.previewUrl,
+          fingerprint: opened.fingerprint,
+          state
+        }
+      };
+    };
+    if (typeof args.resourceUri === "string" && args.resourceUri.trim()) {
+      const uriPath = resolveInputPath(args.resourceUri);
+      if (uriPath && isHtmlFilename(uriPath)) {
+        const hit = await tryOpenByStat(uriPath);
+        if (hit)
+          return hit;
+      }
+    }
+    const recentCandidates = [state.lastFile, ...state.recentFiles].filter((item) => typeof item === "string" && item.trim().length > 0);
+    for (const recentFile of recentCandidates) {
+      if (basename3(recentFile) === targetName) {
+        const hit = await tryOpenByStat(recentFile);
+        if (hit)
+          return hit;
+      }
+    }
+    const checkedDirs = new Set;
+    for (const recentFile of recentCandidates) {
+      const dir = dirname4(recentFile);
+      if (!dir || checkedDirs.has(dir))
+        continue;
+      checkedDirs.add(dir);
+      const siblingPath = join4(dir, targetName);
+      const hit = await tryOpenByStat(siblingPath);
+      if (hit)
+        return hit;
+    }
+    const knownRoots = await getKnownRoots();
+    const scanned = scanHtmlFiles(knownRoots);
+    const workspaceCandidates = scanned.filter((item) => item.name === targetName && (targetSize === undefined || item.size === targetSize));
+    for (const item of workspaceCandidates) {
+      const hit = await tryOpenByStat(item.path, knownRoots);
+      if (hit)
+        return hit;
+    }
+    if (brainDir && targetSize !== undefined) {
+      const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+      for (const candidate of brainCandidates) {
+        const hit = await tryOpenByStat(candidate, []);
+        if (hit)
+          return hit;
+      }
+    }
+    if (enableSpotlight) {
+      const spotlightCandidates = await findHtmlCandidatesViaSpotlight(targetName, targetSize);
+      for (const candidate of spotlightCandidates) {
+        const hit = await tryOpenByStat(candidate, knownRoots);
         if (hit)
           return hit;
       }

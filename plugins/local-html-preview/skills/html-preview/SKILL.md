@@ -15,7 +15,7 @@ description: 当用户需要预览本地 HTML 文件、预设计网页、原型�
 
 ## 支持能力
 
-1. **单文件与多文件本地站点预览**：既支持内联 CSS/SVG/JS 的单文件预设计稿（如 `output/design/*.html`），也支持引用相对路径图片、CSS、JS 的多文件目录（如 `output/qa-reports/**/report.html`）。
+1. **单文件与多文件本地站点预览**：既支持内联 CSS/SVG/JS 的单文件预设计稿（如 `output/design/*.html`），也支持引用相对路径图片、CSS、JS 的多文件目录（如 `output/qa-reports/**/report.html`）。生成多图 HTML 报告（图片 > 5 张或预计 HTML > 2 MiB）时，务必将图片归集到同级 `./<报告名>-assets/` 子目录并用 `./` 向下相对路径引用，严禁全量 Base64 内嵌导致 ≥ 8 MiB（Antigravity 文件查看器有 10 MiB 硬上限）或使用 `../` 跨上级目录引用。
 2. **工作区自动扫描与优先排序**：自动读取客户端工作区目录（MCP `roots`）及历史目录，扫描 `.html` / `.htm` 文件（优先置顶 `output/design`、`output/qa-reports`、`design/`、`preview`、`report`），跳过 `node_modules`、`.git`、`.build` 等构建与依赖目录。
 3. **手动路径切换与历史记住**：支持在面板顶部粘贴任意本地目录或 `.html` 文件绝对路径立即打开。
 4. **多视口与自适应缩放**：支持 `铺满`、`桌面 1440`、`窄屏 390` 切换，以及在窄侧边栏内自动等比缩放（`适应宽度`）查看宽屏设计稿全貌。

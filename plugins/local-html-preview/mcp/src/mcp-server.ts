@@ -44,6 +44,7 @@ import {
   buildHtmlFileRecord,
   computePreviewFingerprint,
   findHtmlCandidatesInBrainDir,
+  findHtmlCandidatesViaSpotlight,
   inferProjectMountRoot,
   isHtmlFilename,
   isOverlyBroadMountRoot,
@@ -57,7 +58,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.4.3';
+const SERVER_VERSION = '2.4.4';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -104,6 +105,7 @@ export interface PreviewSessionOptions {
   uiHtmlPath?: string;
   previewPort?: number;
   previewToken?: string;
+  enableSpotlight?: boolean;
   openExternalFn?: (absFilePath: string) => Promise<void>;
   copyImageFn?: (buffer: Buffer, mimeType: string) => Promise<void>;
 }
@@ -149,6 +151,7 @@ export async function createPreviewMcpRuntime(
   const uiHtmlPath = options.uiHtmlPath ?? resolveUiHtmlPath();
   const openExternal = options.openExternalFn ?? openInExternalBrowser;
   const copyImage = options.copyImageFn ?? copyImageBufferToClipboard;
+  const enableSpotlight = options.enableSpotlight ?? process.platform === 'darwin';
 
   const previewHttp = await startPreviewHttpServer({
     port: options.previewPort ?? 0,
@@ -681,6 +684,153 @@ export async function createPreviewMcpRuntime(
         const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
         for (const candidate of brainCandidates) {
           const hit = await tryMatchAndOpen(candidate, []);
+          if (hit) return hit;
+        }
+      }
+
+      // 第 4 层：跨工作区 macOS Spotlight（mdfind）兜底，仍严格校验字节数与 SHA-256
+      if (enableSpotlight) {
+        const spotlightCandidates = await findHtmlCandidatesViaSpotlight(targetName, targetSize);
+        for (const candidate of spotlightCandidates) {
+          const hit = await tryMatchAndOpen(candidate, knownRoots);
+          if (hit) return hit;
+        }
+      }
+
+      return {
+        content: [{ type: 'text', text: 'unmatched' }],
+        structuredContent: { matched: false },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_resolve_file_by_name',
+    {
+      title: 'Resolve Large HTML By Metadata',
+      description: '当宿主 readServerResource 因 >10 MiB 拒绝读取时，按 URI/最近记录/工作区/brain/Spotlight 定位本地 HTML 路径并直接挂盘预览',
+      inputSchema: z.object({
+        fileName: z.string(),
+        resourceUri: z.string().optional(),
+        byteLength: z.number().int().nonnegative().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const targetName = basename(args.fileName);
+      if (!targetName || !isHtmlFilename(targetName)) {
+        return {
+          content: [{ type: 'text', text: 'unmatched' }],
+          structuredContent: { matched: false },
+        };
+      }
+      const targetSize =
+        typeof args.byteLength === 'number' && Number.isFinite(args.byteLength) && args.byteLength >= 0
+          ? args.byteLength
+          : undefined;
+
+      const checkedPaths = new Set<string>();
+      let cachedKnownRoots: string[] | null = null;
+      const getKnownRoots = async (): Promise<string[]> => {
+        if (!cachedKnownRoots) {
+          cachedKnownRoots = await collectKnownRoots();
+        }
+        return cachedKnownRoots;
+      };
+
+      const tryOpenByStat = async (candidatePath: string, candidateRoots?: string[]) => {
+        const absCandidate = resolve(candidatePath);
+        const realKey = resolveRealPathSafely(absCandidate);
+        if (checkedPaths.has(realKey)) {
+          return null;
+        }
+        checkedPaths.add(realKey);
+
+        if (!isPathAllowed(absCandidate) || !isHtmlFilename(absCandidate) || !existsSync(absCandidate)) {
+          return null;
+        }
+        try {
+          const st = statSync(absCandidate);
+          if (!st.isFile()) {
+            return null;
+          }
+          if (targetSize !== undefined && st.size !== targetSize) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+
+        const opened = await openHtmlRecord(absCandidate, candidateRoots);
+        return {
+          content: [{ type: 'text' as const, text: `matched:${absCandidate}` }],
+          structuredContent: {
+            matched: true,
+            previewOrigin: previewHttp.origin,
+            token: previewHttp.token,
+            file: opened.file,
+            previewUrl: opened.previewUrl,
+            fingerprint: opened.fingerprint,
+            state,
+          },
+        };
+      };
+
+      // 第 0 层：若宿主传入 file:// URI，直接校验对应路径
+      if (typeof args.resourceUri === 'string' && args.resourceUri.trim()) {
+        const uriPath = resolveInputPath(args.resourceUri);
+        if (uriPath && isHtmlFilename(uriPath)) {
+          const hit = await tryOpenByStat(uriPath);
+          if (hit) return hit;
+        }
+      }
+
+      // 第 1 层：优先检查最近打开文件及其同目录兄弟文件
+      const recentCandidates = [state.lastFile, ...state.recentFiles].filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0
+      );
+      for (const recentFile of recentCandidates) {
+        if (basename(recentFile) === targetName) {
+          const hit = await tryOpenByStat(recentFile);
+          if (hit) return hit;
+        }
+      }
+      const checkedDirs = new Set<string>();
+      for (const recentFile of recentCandidates) {
+        const dir = dirname(recentFile);
+        if (!dir || checkedDirs.has(dir)) continue;
+        checkedDirs.add(dir);
+        const siblingPath = join(dir, targetName);
+        const hit = await tryOpenByStat(siblingPath);
+        if (hit) return hit;
+      }
+
+      // 第 2 层：扫描已知工作区与历史根目录
+      const knownRoots = await getKnownRoots();
+      const scanned = scanHtmlFiles(knownRoots);
+      const workspaceCandidates = scanned.filter(
+        (item) => item.name === targetName && (targetSize === undefined || item.size === targetSize)
+      );
+      for (const item of workspaceCandidates) {
+        const hit = await tryOpenByStat(item.path, knownRoots);
+        if (hit) return hit;
+      }
+
+      // 第 3 层：兜底扫描 Antigravity 对话产物目录（brain）
+      if (brainDir && targetSize !== undefined) {
+        const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+        for (const candidate of brainCandidates) {
+          const hit = await tryOpenByStat(candidate, []);
+          if (hit) return hit;
+        }
+      }
+
+      // 第 4 层：跨工作区 macOS Spotlight（mdfind）兜底
+      if (enableSpotlight) {
+        const spotlightCandidates = await findHtmlCandidatesViaSpotlight(targetName, targetSize);
+        for (const candidate of spotlightCandidates) {
+          const hit = await tryOpenByStat(candidate, knownRoots);
           if (hit) return hit;
         }
       }

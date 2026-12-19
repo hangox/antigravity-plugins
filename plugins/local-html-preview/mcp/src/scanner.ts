@@ -2,6 +2,7 @@
  * 本地 HTML 文件扫描、安全路径校验与变更指纹计算模块
  */
 
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -17,6 +18,9 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 /** 扫描单个目录时的最大递归深度 */
 const MAX_SCAN_DEPTH = 6;
@@ -789,6 +793,67 @@ export function findHtmlCandidatesInBrainDir(
   }
 
   return hits;
+}
+
+/** 通过 macOS Spotlight (mdfind) 按纯文件名（可选精确字节数）快速查找本地同名 HTML 文件 */
+export async function findHtmlCandidatesViaSpotlight(
+  targetName: string,
+  targetSize?: number
+): Promise<string[]> {
+  if (
+    process.platform !== 'darwin' ||
+    !targetName ||
+    targetName.includes('/') ||
+    targetName.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(targetName) ||
+    !isHtmlFilename(targetName)
+  ) {
+    return [];
+  }
+  const escaped = targetName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const query = `kMDItemFSName == "${escaped}"`;
+  try {
+    const { stdout } = await execFileAsync('mdfind', [query], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const seen = new Set<string>();
+    const matches: Array<{ path: string; mtimeMs: number }> = [];
+    for (const rawLine of stdout.split('\n')) {
+      const candidate = rawLine.trim();
+      if (!candidate || !isHtmlFilename(candidate) || !isPathAllowed(candidate)) {
+        continue;
+      }
+      if (basename(candidate) !== targetName) {
+        continue;
+      }
+      try {
+        if (!existsSync(candidate)) {
+          continue;
+        }
+        const st = statSync(candidate);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (typeof targetSize === 'number' && targetSize >= 0 && st.size !== targetSize) {
+          continue;
+        }
+        const realKey = resolveRealPathSafely(candidate);
+        if (seen.has(realKey)) {
+          continue;
+        }
+        seen.add(realKey);
+        matches.push({ path: candidate, mtimeMs: st.mtimeMs });
+      } catch {
+        // 忽略无权限或瞬态消失的候选文件
+      }
+    }
+    matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return matches.map((item) => item.path);
+  } catch {
+    return [];
+  }
 }
 
 /** 构造安全的 UTF-8 源码读取结果 */
