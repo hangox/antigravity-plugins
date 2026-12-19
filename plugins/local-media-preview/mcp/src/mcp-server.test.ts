@@ -289,9 +289,17 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
       enableSpotlight: false,
       includeFallbackRoots: false,
     });
-    expect(mergedResolved.bestPath).toBe(realpathSync(newRootFile));
-    expect(mergedResolved.strategy).toBe('roots');
-    expect(mergedResolved.candidates.length).toBe(2);
+    // 3. 命中 recentFiles 时跳过慢速回退扫描，直接返回 recent 策略
+    const recentHit = await resolveMediaCandidates({
+      fileName: 'sample.mp4',
+      resourceUri: 'antigravity-file://uuid/sample.mp4',
+      recentFiles: [newRootFile],
+      enableSpotlight: false,
+      includeFallbackRoots: true,
+    });
+    expect(recentHit.bestPath).toBe(realpathSync(newRootFile));
+    expect(recentHit.strategy).toBe('recent');
+    expect(recentHit.candidates.length).toBe(1);
   });
 
   test('frame-capture PNG 校验与落盘', () => {
@@ -324,7 +332,7 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
   });
 });
 
-describe('MCP stdio 端到端测试 (v1.0.0)', () => {
+describe('MCP stdio 端到端测试 (v1.0.1)', () => {
   test('工具元数据、音频记忆跨重启持久化、截帧落盘与 file:// 预览链路', async () => {
     const dataDir = createTempDir('lmp-e2e-data-');
     const mediaDir = createTempDir('lmp-e2e-media-');
@@ -337,7 +345,7 @@ describe('MCP stdio 端到端测试 (v1.0.0)', () => {
         args: [DIST_MCP_SERVER, `--data-dir=${dataDir}`],
         stderr: 'pipe',
       });
-      const client = new Client({ name: 'lmp-e2e-client', version: '1.0.0' }, { capabilities: {} });
+      const client = new Client({ name: 'lmp-e2e-client', version: '1.0.1' }, { capabilities: {} });
       await client.connect(transport);
       return client;
     };

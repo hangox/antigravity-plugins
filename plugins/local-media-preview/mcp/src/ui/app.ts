@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP App 前端脚本 (v1.0.0)
+ * Local Media Preview MCP App 前端脚本 (v1.0.1)
  * - IINA + Frame.io 审片级全自绘播放界面，支持视频与音频（Web Audio 动态频谱）
  * - 默认跳过 readServerResource，通过 127.0.0.1 HTTP Range 服务秒开 >200MB 文件
  * - 支持按项目记忆静音/音量/倍速、逐帧进退、截帧落盘/复制以及时间码批注 pill 同步
@@ -244,6 +244,7 @@ const state = {
   modalTimeSec: 0,
   modalFrameNum: null as number | null,
   modalCaptureDataUrl: '',
+  modalThumbDataUrl: '',
   editingAnnoId: null as string | null,
   hostCaps: { message: false, updateModelContext: false },
   openWithCache: new Map<string, OpenWithAppsResult>(),
@@ -258,8 +259,9 @@ let audioCtx: AudioContext | null = null;
 let audioAnalyser: AnalyserNode | null = null;
 let audioSourceNode: MediaElementAudioSourceNode | null = null;
 let spectrumRafId: number | null = null;
+let spectrumLastDrawTs = 0;
 
-const app = new App({ name: 'Local Media Preview', version: '1.0.0' }, {});
+const app = new App({ name: 'Local Media Preview', version: '1.0.1' }, {});
 
 function getActiveMedia(): HTMLMediaElement {
   return state.currentFile?.kind === 'audio' ? els.audioPlayer : els.videoPlayer;
@@ -807,48 +809,74 @@ function ensureAudioAnalyser(): void {
   }
 }
 
-function startSpectrumLoop(): void {
-  if (spectrumRafId !== null) return;
+function renderSpectrumFrame(isPlaying: boolean, freqData?: Uint8Array, phase = 0): void {
   const canvas = els.spectrumCanvas;
   const ctx2d = canvas.getContext('2d');
   if (!ctx2d) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx2d.clearRect(0, 0, w, h);
+
+  const bars = 40;
+  const gap = 5;
+  const barW = (w - gap * (bars - 1)) / bars;
+  for (let i = 0; i < bars; i += 1) {
+    let amp = 0.1 + 0.06 * Math.sin(phase + i * 0.35);
+    if (isPlaying && freqData) {
+      const val = freqData[i % freqData.length] ?? 0;
+      amp = Math.max(0.06, val / 255);
+    }
+    const barH = Math.max(6, amp * (h - 14));
+    const x = i * (barW + gap);
+    const y = (h - barH) / 2;
+    const grad = ctx2d.createLinearGradient(0, y, 0, y + barH);
+    grad.addColorStop(0, '#38bdf8');
+    grad.addColorStop(1, '#818cf8');
+    ctx2d.fillStyle = grad;
+    ctx2d.beginPath();
+    ctx2d.roundRect(x, y, barW, barH, 3);
+    ctx2d.fill();
+  }
+}
+
+function drawStaticSpectrum(): void {
+  renderSpectrumFrame(false, undefined, 0.4);
+}
+
+function stopSpectrumLoop(): void {
+  if (spectrumRafId !== null) {
+    cancelAnimationFrame(spectrumRafId);
+    spectrumRafId = null;
+  }
+  if (state.currentFile?.kind === 'audio') {
+    drawStaticSpectrum();
+  }
+}
+
+function startSpectrumLoop(): void {
+  if (state.currentFile?.kind !== 'audio') return;
+  if (els.audioPlayer.paused || els.audioPlayer.ended) {
+    stopSpectrumLoop();
+    return;
+  }
+  if (spectrumRafId !== null) return;
   const freqData = new Uint8Array(64);
   let phase = 0;
+  spectrumLastDrawTs = 0;
 
-  const draw = () => {
-    if (state.currentFile?.kind !== 'audio') {
-      spectrumRafId = null;
+  const draw = (ts: number) => {
+    if (state.currentFile?.kind !== 'audio' || els.audioPlayer.paused || els.audioPlayer.ended) {
+      stopSpectrumLoop();
       return;
     }
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx2d.clearRect(0, 0, w, h);
-
-    const bars = 40;
-    const gap = 5;
-    const barW = (w - gap * (bars - 1)) / bars;
-    const isPlaying = !els.audioPlayer.paused && !els.audioPlayer.ended;
-    if (isPlaying && audioAnalyser) {
-      audioAnalyser.getByteFrequencyData(freqData);
-    }
-
-    phase += isPlaying ? 0.08 : 0.025;
-    for (let i = 0; i < bars; i += 1) {
-      let amp = 0.08 + 0.05 * Math.sin(phase + i * 0.35);
-      if (isPlaying && audioAnalyser) {
-        const val = freqData[i % freqData.length] ?? 0;
-        amp = Math.max(0.06, val / 255);
+    // 播放期按 ~30fps（33ms）节流重绘，降低持续 GPU/CPU 占用
+    if (ts - spectrumLastDrawTs >= 33) {
+      spectrumLastDrawTs = ts;
+      if (audioAnalyser) {
+        audioAnalyser.getByteFrequencyData(freqData);
       }
-      const barH = Math.max(6, amp * (h - 14));
-      const x = i * (barW + gap);
-      const y = (h - barH) / 2;
-      const grad = ctx2d.createLinearGradient(0, y, 0, y + barH);
-      grad.addColorStop(0, '#38bdf8');
-      grad.addColorStop(1, '#818cf8');
-      ctx2d.fillStyle = grad;
-      ctx2d.beginPath();
-      ctx2d.roundRect(x, y, barW, barH, 3);
-      ctx2d.fill();
+      phase += 0.14;
+      renderSpectrumFrame(true, audioAnalyser ? freqData : undefined, phase);
     }
     spectrumRafId = requestAnimationFrame(draw);
   };
@@ -856,7 +884,11 @@ function startSpectrumLoop(): void {
 }
 
 // ══ 截帧工具 ══
-function captureCurrentFrameDataUrl(maxWidth = 1280): string {
+function captureCurrentFrameDataUrl(
+  maxWidth = 1280,
+  format: 'image/png' | 'image/jpeg' = 'image/png',
+  quality = 0.85
+): string {
   if (state.currentFile?.kind !== 'video') return '';
   const video = els.videoPlayer;
   if (video.videoWidth <= 0 || video.videoHeight <= 0) return '';
@@ -868,7 +900,9 @@ function captureCurrentFrameDataUrl(maxWidth = 1280): string {
     const ctx2d = canvas.getContext('2d');
     if (!ctx2d) return '';
     ctx2d.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/png');
+    return format === 'image/jpeg'
+      ? canvas.toDataURL('image/jpeg', quality)
+      : canvas.toDataURL('image/png');
   } catch (err) {
     console.error('[local-media-preview] 截帧失败（检查 CORS）:', err);
     return '';
@@ -1080,7 +1114,8 @@ function openAnnotationModal(editTarget?: TimecodeAnnotation): void {
     state.editingAnnoId = editTarget.id;
     state.modalTimeSec = editTarget.timeSec;
     state.modalFrameNum = editTarget.frameNum;
-    state.modalCaptureDataUrl = editTarget.thumbDataUrl || '';
+    state.modalCaptureDataUrl = '';
+    state.modalThumbDataUrl = editTarget.thumbDataUrl || '';
     els.annoModalTitle.textContent = '编辑时间码批注';
     els.annoModalInput.value = editTarget.comment;
     els.annoSubmitBtn.textContent = '保存修改';
@@ -1090,7 +1125,9 @@ function openAnnotationModal(editTarget?: TimecodeAnnotation): void {
     state.modalTimeSec = Number.isFinite(media.currentTime) ? media.currentTime : 0;
     const isVideo = state.currentFile.kind === 'video';
     state.modalFrameNum = isVideo ? Math.floor(state.modalTimeSec * getEffectiveFps()) : null;
-    state.modalCaptureDataUrl = isVideo ? captureCurrentFrameDataUrl(960) : '';
+    // 落盘给 AGY 看图用高清 PNG；抽屉预览用轻量 320px JPEG，避免多条批注常驻内存膨胀
+    state.modalCaptureDataUrl = isVideo ? captureCurrentFrameDataUrl(1280, 'image/png') : '';
+    state.modalThumbDataUrl = isVideo ? captureCurrentFrameDataUrl(320, 'image/jpeg', 0.78) : '';
     els.annoModalTitle.textContent = '添加时间码批注';
     els.annoModalInput.value = '';
     els.annoSubmitBtn.textContent = '添加批注';
@@ -1102,8 +1139,9 @@ function openAnnotationModal(editTarget?: TimecodeAnnotation): void {
     ? `${formatTime(state.modalTimeSec, true)} · #${state.modalFrameNum} 帧`
     : formatTime(state.modalTimeSec, true);
 
-  if (state.modalCaptureDataUrl) {
-    els.annoModalThumb.src = state.modalCaptureDataUrl;
+  const previewUrl = state.modalThumbDataUrl || state.modalCaptureDataUrl;
+  if (previewUrl) {
+    els.annoModalThumb.src = previewUrl;
     els.annoModalThumb.classList.remove('hidden');
   } else {
     els.annoModalThumb.classList.add('hidden');
@@ -1116,6 +1154,8 @@ function openAnnotationModal(editTarget?: TimecodeAnnotation): void {
 function closeAnnotationModal(): void {
   els.annoModalBackdrop.classList.add('hidden');
   state.editingAnnoId = null;
+  state.modalCaptureDataUrl = '';
+  state.modalThumbDataUrl = '';
 }
 
 async function submitAnnotationModal(): Promise<void> {
@@ -1136,7 +1176,8 @@ async function submitAnnotationModal(): Promise<void> {
       let framePath: string | undefined;
       let thumbDataUrl: string | undefined;
       if (file.kind === 'video' && els.attachFrameCheck.checked && state.modalCaptureDataUrl) {
-        thumbDataUrl = state.modalCaptureDataUrl;
+        // 抽屉仅保留轻量 320px JPEG 缩略图，高清 PNG 落盘后由 closeAnnotationModal 立即释放
+        thumbDataUrl = state.modalThumbDataUrl || undefined;
         try {
           const saved = await app.callServerTool({
             name: 'app_save_frame',
@@ -1183,9 +1224,10 @@ function applyLoadedMedia(fileInfo: MediaFileInfo | null, srcUrl: string): void 
   revokeActiveBlob();
   state.currentFile = fileInfo;
 
-  // 暂停两个元素
+  // 暂停两个元素并停止频谱空转
   els.videoPlayer.pause();
   els.audioPlayer.pause();
+  stopSpectrumLoop();
 
   if (!fileInfo || !srcUrl) {
     els.videoPlayer.classList.add('hidden');
@@ -1242,7 +1284,9 @@ function applyLoadedMedia(fileInfo: MediaFileInfo | null, srcUrl: string): void 
   updateTimeAndProgress();
 
   if (isAudio) {
-    startSpectrumLoop();
+    drawStaticSpectrum();
+  } else {
+    stopSpectrumLoop();
   }
 }
 
@@ -1517,9 +1561,22 @@ for (const media of [els.videoPlayer, els.audioPlayer]) {
   media.addEventListener('play', () => {
     updatePlayPauseUI();
     bumpIdleTimer();
+    if (media === els.audioPlayer) {
+      startSpectrumLoop();
+    }
   });
-  media.addEventListener('pause', updatePlayPauseUI);
-  media.addEventListener('ended', updatePlayPauseUI);
+  media.addEventListener('pause', () => {
+    updatePlayPauseUI();
+    if (media === els.audioPlayer) {
+      stopSpectrumLoop();
+    }
+  });
+  media.addEventListener('ended', () => {
+    updatePlayPauseUI();
+    if (media === els.audioPlayer) {
+      stopSpectrumLoop();
+    }
+  });
   media.addEventListener('error', () => {
     const code = media.error?.code;
     els.specPill.textContent = `错误 ${String(code ?? '')}`;

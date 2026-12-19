@@ -936,12 +936,13 @@ export function getDefaultFallbackRoots(): RootScanSpec[] {
   return result;
 }
 
-/** 在指定根目录内有界深度扫描同名音视频文件（不跳过 .tmp 等临时工作目录） */
+/** 在指定根目录内有界深度扫描同名音视频文件（支持时间预算 deadlineMs，不跳过 .tmp 等临时工作目录） */
 function scanMatchingMediaInDir(
   rootDir: string,
   targetName: string,
   source: MediaCandidate['source'],
-  maxDepth = MAX_SCAN_DEPTH
+  maxDepth = MAX_SCAN_DEPTH,
+  deadlineMs?: number
 ): MediaCandidate[] {
   const hits: MediaCandidate[] = [];
   const rootAbs = resolve(rootDir);
@@ -951,6 +952,9 @@ function scanMatchingMediaInDir(
 
   const stack: Array<{ dir: string; depth: number }> = [{ dir: rootAbs, depth: 0 }];
   while (stack.length > 0 && hits.length < MAX_CANDIDATES) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      break;
+    }
     const current = stack.pop();
     if (!current) continue;
     let entries;
@@ -961,6 +965,7 @@ function scanMatchingMediaInDir(
     }
     for (const entry of entries) {
       if (hits.length >= MAX_CANDIDATES) break;
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       const fullPath = join(current.dir, entry.name);
       if (entry.isDirectory()) {
         if (current.depth < maxDepth && !SKIP_DIRS.has(entry.name)) {
@@ -1079,49 +1084,67 @@ export async function resolveMediaCandidates(params: {
     }
   }
 
-  // 3. 合并工作区 roots、历史项目目录与常用回退目录进行有界扫描（包含 .tmp 等目录）
-  const scanSpecs: RootScanSpec[] = [];
-  const seenRoots = new Set<string>();
-  const pushSpec = (dir: string, maxDepth: number) => {
-    const real = resolveRealPathSafely(dir);
-    if (!seenRoots.has(real) && isPathAllowed(real) && existsSync(real)) {
-      seenRoots.add(real);
-      scanSpecs.push({ dir: real, maxDepth });
-    }
-  };
-
-  for (const rootDir of params.roots ?? []) {
-    pushSpec(rootDir, MAX_SCAN_DEPTH);
-  }
-  for (const savedRoot of params.recentRoots ?? []) {
-    pushSpec(savedRoot, 5);
-  }
-  if (params.includeFallbackRoots !== false) {
-    for (const fallback of getDefaultFallbackRoots()) {
-      pushSpec(fallback.dir, fallback.maxDepth);
-    }
-  }
-
-  for (const spec of scanSpecs) {
-    const hits = scanMatchingMediaInDir(spec.dir, targetName, 'roots', spec.maxDepth);
-    for (const hit of hits) {
+  // 3. macOS Spotlight 优先（走系统索引，通常 20~60ms，零磁盘递归遍历）
+  if (params.enableSpotlight !== false && process.platform === 'darwin') {
+    const spotlightHits = await findViaSpotlight(targetName);
+    for (const hit of spotlightHits) {
       addCandidate(hit);
     }
   }
 
-  // 4. 在 Antigravity brain 目录扫描同名音视频
+  // 4. 检查客户端显式传入的工作区 roots 与 brain 目录（各带 200ms 预算，覆盖 .tmp 等未索引隐藏目录）
+  const explicitRoots = params.roots ?? [];
+  if (explicitRoots.length > 0) {
+    const rootsDeadline = Date.now() + 200;
+    const seenExplicit = new Set<string>();
+    for (const rootDir of explicitRoots) {
+      if (Date.now() >= rootsDeadline) break;
+      const real = resolveRealPathSafely(rootDir);
+      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync(real)) continue;
+      seenExplicit.add(real);
+      const hits = scanMatchingMediaInDir(real, targetName, 'roots', MAX_SCAN_DEPTH, rootsDeadline);
+      for (const hit of hits) {
+        addCandidate(hit);
+      }
+    }
+  }
+
   if (params.brainDir && existsSync(params.brainDir)) {
-    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, 'brain');
+    const brainDeadline = Date.now() + 200;
+    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, 'brain', MAX_SCAN_DEPTH, brainDeadline);
     for (const hit of brainHits) {
       addCandidate(hit);
     }
   }
 
-  // 5. macOS Spotlight 汇总兜底（非 uri 直命时总是合并候选，避免旧同名文件遮蔽更新的真实成片）
-  if (params.enableSpotlight !== false && process.platform === 'darwin') {
-    const spotlightHits = await findViaSpotlight(targetName);
-    for (const hit of spotlightHits) {
-      addCandidate(hit);
+  // 5. 仅当以上高速路径未命中任何候选时，才降级扫描 recentRoots 与常用回退根目录（总预算 300ms）
+  if (deduped.size === 0) {
+    const fallbackDeadline = Date.now() + 300;
+    const scanSpecs: RootScanSpec[] = [];
+    const seenRoots = new Set<string>();
+    const pushSpec = (dir: string, maxDepth: number) => {
+      const real = resolveRealPathSafely(dir);
+      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync(real)) {
+        seenRoots.add(real);
+        scanSpecs.push({ dir: real, maxDepth });
+      }
+    };
+
+    for (const savedRoot of params.recentRoots ?? []) {
+      pushSpec(savedRoot, 5);
+    }
+    if (params.includeFallbackRoots !== false) {
+      for (const fallback of getDefaultFallbackRoots()) {
+        pushSpec(fallback.dir, fallback.maxDepth);
+      }
+    }
+
+    for (const spec of scanSpecs) {
+      if (Date.now() >= fallbackDeadline) break;
+      const hits = scanMatchingMediaInDir(spec.dir, targetName, 'roots', spec.maxDepth, fallbackDeadline);
+      for (const hit of hits) {
+        addCandidate(hit);
+      }
     }
   }
 

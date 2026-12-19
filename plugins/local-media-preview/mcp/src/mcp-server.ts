@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP Server (v1.0.0)
+ * Local Media Preview MCP Server (v1.0.1)
  * - 通过 stdio 提供 MCP 工具与 ui://local-media-preview/app.html MCP App 视图资源
  * - 内置只监听 127.0.0.1 的 HTTP Range 流媒体服务（/media/<fileId>，含 CORS），绕过宿主 200MB 限制
  * - 支持音视频全格式预览、按项目记忆声音/音量/倍速、ffprobe 规格探测、截帧落盘与系统剪贴板复制
@@ -47,7 +47,7 @@ import {
 } from './media-http.ts';
 
 const SERVER_NAME = 'local-media-preview';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.0.1';
 const APP_URI = 'ui://local-media-preview/app.html';
 const ALL_MEDIA_EXTENSIONS = [...VIDEO_EXTS, ...AUDIO_EXTS];
 

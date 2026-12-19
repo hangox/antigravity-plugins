@@ -35728,7 +35728,7 @@ function getDefaultFallbackRoots() {
   }
   return result;
 }
-function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH) {
+function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH, deadlineMs) {
   const hits = [];
   const rootAbs = resolve(rootDir);
   if (!isPathAllowed(rootAbs) || !existsSync2(rootAbs)) {
@@ -35736,6 +35736,9 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
   }
   const stack = [{ dir: rootAbs, depth: 0 }];
   while (stack.length > 0 && hits.length < MAX_CANDIDATES) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      break;
+    }
     const current = stack.pop();
     if (!current)
       continue;
@@ -35747,6 +35750,8 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
     }
     for (const entry of entries) {
       if (hits.length >= MAX_CANDIDATES)
+        break;
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs)
         break;
       const fullPath = join2(current.dir, entry.name);
       if (entry.isDirectory()) {
@@ -35843,42 +35848,62 @@ async function resolveMediaCandidates(params) {
       addCandidate(toMediaCandidate(join2(dir, targetName), "recent"));
     }
   }
-  const scanSpecs = [];
-  const seenRoots = new Set;
-  const pushSpec = (dir, maxDepth) => {
-    const real = resolveRealPathSafely(dir);
-    if (!seenRoots.has(real) && isPathAllowed(real) && existsSync2(real)) {
-      seenRoots.add(real);
-      scanSpecs.push({ dir: real, maxDepth });
-    }
-  };
-  for (const rootDir of params.roots ?? []) {
-    pushSpec(rootDir, MAX_SCAN_DEPTH);
-  }
-  for (const savedRoot of params.recentRoots ?? []) {
-    pushSpec(savedRoot, 5);
-  }
-  if (params.includeFallbackRoots !== false) {
-    for (const fallback of getDefaultFallbackRoots()) {
-      pushSpec(fallback.dir, fallback.maxDepth);
-    }
-  }
-  for (const spec of scanSpecs) {
-    const hits = scanMatchingMediaInDir(spec.dir, targetName, "roots", spec.maxDepth);
-    for (const hit of hits) {
-      addCandidate(hit);
-    }
-  }
-  if (params.brainDir && existsSync2(params.brainDir)) {
-    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, "brain");
-    for (const hit of brainHits) {
-      addCandidate(hit);
-    }
-  }
   if (params.enableSpotlight !== false && process.platform === "darwin") {
     const spotlightHits = await findViaSpotlight(targetName);
     for (const hit of spotlightHits) {
       addCandidate(hit);
+    }
+  }
+  const explicitRoots = params.roots ?? [];
+  if (explicitRoots.length > 0) {
+    const rootsDeadline = Date.now() + 200;
+    const seenExplicit = new Set;
+    for (const rootDir of explicitRoots) {
+      if (Date.now() >= rootsDeadline)
+        break;
+      const real = resolveRealPathSafely(rootDir);
+      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync2(real))
+        continue;
+      seenExplicit.add(real);
+      const hits = scanMatchingMediaInDir(real, targetName, "roots", MAX_SCAN_DEPTH, rootsDeadline);
+      for (const hit of hits) {
+        addCandidate(hit);
+      }
+    }
+  }
+  if (params.brainDir && existsSync2(params.brainDir)) {
+    const brainDeadline = Date.now() + 200;
+    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, "brain", MAX_SCAN_DEPTH, brainDeadline);
+    for (const hit of brainHits) {
+      addCandidate(hit);
+    }
+  }
+  if (deduped.size === 0) {
+    const fallbackDeadline = Date.now() + 300;
+    const scanSpecs = [];
+    const seenRoots = new Set;
+    const pushSpec = (dir, maxDepth) => {
+      const real = resolveRealPathSafely(dir);
+      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync2(real)) {
+        seenRoots.add(real);
+        scanSpecs.push({ dir: real, maxDepth });
+      }
+    };
+    for (const savedRoot of params.recentRoots ?? []) {
+      pushSpec(savedRoot, 5);
+    }
+    if (params.includeFallbackRoots !== false) {
+      for (const fallback of getDefaultFallbackRoots()) {
+        pushSpec(fallback.dir, fallback.maxDepth);
+      }
+    }
+    for (const spec of scanSpecs) {
+      if (Date.now() >= fallbackDeadline)
+        break;
+      const hits = scanMatchingMediaInDir(spec.dir, targetName, "roots", spec.maxDepth, fallbackDeadline);
+      for (const hit of hits) {
+        addCandidate(hit);
+      }
     }
   }
   const sorted = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
@@ -35999,7 +36024,7 @@ async function openInExternalPlayer(absFilePath, options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-media-preview";
-var SERVER_VERSION = "1.0.0";
+var SERVER_VERSION = "1.0.1";
 var APP_URI = "ui://local-media-preview/app.html";
 var ALL_MEDIA_EXTENSIONS = [...VIDEO_EXTS, ...AUDIO_EXTS];
 function parseDataDirArg(argv) {
