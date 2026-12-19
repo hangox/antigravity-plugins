@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parsePngBase64, saveFramePng } from './frame-capture.ts';
 import {
   AUDIO_EXTS,
+  FILE_VIEWER_EXTENSIONS,
   VIDEO_EXTS,
   detectProjectForFile,
   isPathAllowed,
@@ -231,6 +232,22 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
         headers: { Range: `bytes=${expectedSize + 100}-${expectedSize + 200}` },
       });
       expect(oobRes.status).toBe(416);
+
+      // .mov 与 .MOV 均返回 video/mp4 且支持 Range 206
+      const lowerMov = join(tempDir, 'clip-lower.mov');
+      const upperMov = join(tempDir, 'clip-upper.MOV');
+      writeFileSync(lowerMov, Buffer.alloc(2048, 0x33));
+      writeFileSync(upperMov, Buffer.alloc(2048, 0x44));
+      for (const movFile of [lowerMov, upperMov]) {
+        const movInfo = mediaHttp.registry.register(movFile);
+        expect(movInfo.kind).toBe('video');
+        expect(movInfo.contentType).toBe('video/mp4');
+        const movUrl = `${mediaHttp.origin}${movInfo.streamUrl}?token=${encodeURIComponent(mediaHttp.token)}`;
+        const movRes = await rawHttpRequest(movUrl, { headers: { Range: 'bytes=0-255' } });
+        expect(movRes.status).toBe(206);
+        expect(movRes.headers['content-type']).toBe('video/mp4');
+        expect(movRes.body.byteLength).toBe(256);
+      }
     } finally {
       await mediaHttp.close();
     }
@@ -300,6 +317,47 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
     expect(recentHit.bestPath).toBe(realpathSync(newRootFile));
     expect(recentHit.strategy).toBe('recent');
     expect(recentHit.candidates.length).toBe(1);
+
+    // 4. 文件名大小写差异（磁盘 IMG_001.MOV、传入 img_001.mov）可命中
+    const upperMovPath = join(workspaceDir, 'IMG_001.MOV');
+    writeFileSync(upperMovPath, Buffer.alloc(512, 0x31));
+    const caseInsensitiveHit = await resolveMediaCandidates({
+      fileName: 'img_001.mov',
+      resourceUri: 'antigravity-file://uuid/img_001.mov',
+      roots: [workspaceDir],
+      brainDir,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(caseInsensitiveHit.bestPath).toBe(realpathSync(upperMovPath));
+    expect(caseInsensitiveHit.strategy).toBe('roots');
+
+    // 5. brainDir 存在多个旧会话目录时，最新会话下 .user_uploaded/media_test.mov 被 brain 策略准确命中
+    const brainMulti = join(sandbox, 'brain-multi');
+    const oldTs = new Date(Date.now() - 120_000);
+    for (let i = 0; i < 8; i += 1) {
+      const oldConv = join(brainMulti, `old-conv-${i}`);
+      mkdirSync(join(oldConv, '.user_uploaded'), { recursive: true });
+      utimesSync(oldConv, oldTs, oldTs);
+    }
+    const latestConv = join(brainMulti, 'latest-conv');
+    const uploadedMov = join(latestConv, '.user_uploaded', 'media_test.mov');
+    mkdirSync(dirname(uploadedMov), { recursive: true });
+    writeFileSync(uploadedMov, Buffer.alloc(512, 0x52));
+    const latestTs = new Date();
+    utimesSync(uploadedMov, latestTs, latestTs);
+    utimesSync(latestConv, latestTs, latestTs);
+
+    const brainHit = await resolveMediaCandidates({
+      fileName: 'media_test.mov',
+      resourceUri: 'antigravity-file://uuid/media_test.mov',
+      roots: [],
+      brainDir: brainMulti,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(brainHit.bestPath).toBe(realpathSync(uploadedMov));
+    expect(brainHit.strategy).toBe('brain');
   });
 
   test('frame-capture PNG 校验与落盘', () => {
@@ -352,7 +410,7 @@ describe('MCP stdio 端到端测试 (v1.0.1)', () => {
 
     const client = await connectClient();
     try {
-      // 1. 校验 tools/list 与 11 种音视频扩展名
+      // 1. 校验 tools/list 与大小写音视频扩展名清单
       const toolsList = await client.listTools();
       const viewerTool = toolsList.tools.find((t) => t.name === 'view_media_file');
       const viewerMeta = viewerTool?._meta as Record<string, unknown> | undefined;
@@ -364,8 +422,16 @@ describe('MCP stdio 端到端测试 (v1.0.1)', () => {
       expect(viewerEntry).toEqual({
         type: 'file',
         title: 'Local Media Preview',
-        extensions: [...VIDEO_EXTS, ...AUDIO_EXTS],
+        extensions: FILE_VIEWER_EXTENSIONS,
       });
+      expect(viewerEntry?.extensions).toContain('.mov');
+      expect(viewerEntry?.extensions).toContain('.MOV');
+      expect(viewerEntry?.extensions).toEqual([
+        ...VIDEO_EXTS,
+        ...AUDIO_EXTS,
+        ...VIDEO_EXTS.map((ext) => ext.toUpperCase()),
+        ...AUDIO_EXTS.map((ext) => ext.toUpperCase()),
+      ]);
 
       // 校验所有 app-only 工具存在
       for (const toolName of [

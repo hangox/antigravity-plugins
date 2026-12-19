@@ -35102,11 +35102,17 @@ var GENERIC_ARTIFACT_DIRS = new Set([
 var VIDEO_EXTS = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
 var AUDIO_EXTS = [".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"];
 var SUPPORTED_MEDIA_EXTS = new Set([...VIDEO_EXTS, ...AUDIO_EXTS]);
+var FILE_VIEWER_EXTENSIONS = [
+  ...VIDEO_EXTS,
+  ...AUDIO_EXTS,
+  ...VIDEO_EXTS.map((ext) => ext.toUpperCase()),
+  ...AUDIO_EXTS.map((ext) => ext.toUpperCase())
+];
 var VIDEO_EXT_SET = new Set(VIDEO_EXTS);
 var MEDIA_MIME_TYPES = {
   ".mp4": "video/mp4",
   ".m4v": "video/mp4",
-  ".mov": "video/quicktime",
+  ".mov": "video/mp4",
   ".webm": "video/webm",
   ".mkv": "video/x-matroska",
   ".mp3": "audio/mpeg",
@@ -35728,6 +35734,9 @@ function getDefaultFallbackRoots() {
   }
   return result;
 }
+function isSameFilename(a, b) {
+  return a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
+}
 function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH, deadlineMs) {
   const hits = [];
   const rootAbs = resolve(rootDir);
@@ -35760,7 +35769,7 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
         }
         continue;
       }
-      if (entry.isFile() && entry.name === targetName) {
+      if (entry.isFile() && isSameFilename(entry.name, targetName)) {
         const candidate = toMediaCandidate(fullPath, source);
         if (candidate) {
           hits.push(candidate);
@@ -35770,12 +35779,62 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
   }
   return hits;
 }
+function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
+  const hits = [];
+  const rootAbs = resolve(brainDir);
+  if (!isPathAllowed(rootAbs) || !existsSync2(rootAbs)) {
+    return hits;
+  }
+  let entries;
+  try {
+    entries = readdirSync2(rootAbs, { withFileTypes: true });
+  } catch {
+    return hits;
+  }
+  const convDirs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory())
+      continue;
+    if (SKIP_DIRS.has(entry.name) || entry.name === "tempmediaStorage")
+      continue;
+    const convDir = join2(rootAbs, entry.name);
+    if (!isPathAllowed(convDir))
+      continue;
+    try {
+      convDirs.push({ dir: convDir, mtimeMs: statSync2(convDir).mtimeMs });
+    } catch {}
+  }
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const seenPaths = new Set;
+  const pushHit = (candidate) => {
+    if (candidate && !seenPaths.has(candidate.path)) {
+      seenPaths.add(candidate.path);
+      hits.push(candidate);
+    }
+  };
+  for (const { dir: convDir } of convDirs) {
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
+      break;
+    }
+    pushHit(toMediaCandidate(join2(convDir, ".user_uploaded", targetName), "brain"));
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
+      break;
+    }
+    const subHits = scanMatchingMediaInDir(convDir, targetName, "brain", 4, deadlineMs);
+    for (const subHit of subHits) {
+      pushHit(subHit);
+      if (hits.length >= MAX_CANDIDATES)
+        break;
+    }
+  }
+  return hits;
+}
 async function findViaSpotlight(targetName) {
   if (process.platform !== "darwin" || !isSafeFilename(targetName)) {
     return [];
   }
   const escaped = targetName.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-  const query = `kMDItemFSName == "${escaped}"`;
+  const query = `kMDItemFSName == "${escaped}"c`;
   try {
     const { stdout } = await execFileAsync2("mdfind", [query], {
       encoding: "utf-8",
@@ -35839,7 +35898,7 @@ async function resolveMediaCandidates(params) {
   const recentFiles = params.recentFiles ?? [];
   const checkedDirs = new Set;
   for (const recent of recentFiles) {
-    if (basename2(recent) === targetName) {
+    if (isSameFilename(basename2(recent), targetName)) {
       addCandidate(toMediaCandidate(recent, "recent"));
     }
     const dir = dirname(recent);
@@ -35872,8 +35931,8 @@ async function resolveMediaCandidates(params) {
     }
   }
   if (params.brainDir && existsSync2(params.brainDir)) {
-    const brainDeadline = Date.now() + 200;
-    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, "brain", MAX_SCAN_DEPTH, brainDeadline);
+    const brainDeadline = Date.now() + 400;
+    const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, brainDeadline);
     for (const hit of brainHits) {
       addCandidate(hit);
     }
@@ -36024,9 +36083,9 @@ async function openInExternalPlayer(absFilePath, options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-media-preview";
-var SERVER_VERSION = "1.0.1";
+var SERVER_VERSION = "1.0.2";
 var APP_URI = "ui://local-media-preview/app.html";
-var ALL_MEDIA_EXTENSIONS = [...VIDEO_EXTS, ...AUDIO_EXTS];
+var ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 function parseDataDirArg(argv) {
   for (let i = 0;i < argv.length; i += 1) {
     const arg = argv[i];

@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP App 前端脚本 (v1.0.1)
+ * Local Media Preview MCP App 前端脚本 (v1.0.2)
  * - IINA + Frame.io 审片级全自绘播放界面，支持视频与音频（Web Audio 动态频谱）
  * - 默认跳过 readServerResource，通过 127.0.0.1 HTTP Range 服务秒开 >200MB 文件
  * - 支持按项目记忆静音/音量/倍速、逐帧进退、截帧落盘/复制以及时间码批注 pill 同步
@@ -1402,6 +1402,13 @@ async function tryFallbackReadSmallFile(): Promise<void> {
 
     const name = state.incomingName || 'media.mp4';
     const isAudio = /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(name);
+    // QuickTime .mov 与 MP4 同属 ISO BMFF，宿主常标为 application/octet-stream 或 video/quicktime，统一规范为 video/mp4
+    if (
+      mime === 'video/quicktime' ||
+      (/\.mov$/i.test(name) && (!mime || mime === 'application/octet-stream'))
+    ) {
+      mime = 'video/mp4';
+    }
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
     applyLoadedMedia(
       {

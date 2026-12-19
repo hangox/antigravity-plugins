@@ -68,13 +68,21 @@ const GENERIC_ARTIFACT_DIRS = new Set([
 export const VIDEO_EXTS = ['.mp4', '.mov', '.webm', '.m4v', '.mkv'] as const;
 export const AUDIO_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'] as const;
 export const SUPPORTED_MEDIA_EXTS = new Set<string>([...VIDEO_EXTS, ...AUDIO_EXTS]);
+/** 暴露给宿主文件查看器注册的扩展名清单（同时覆盖小写与大写后缀） */
+export const FILE_VIEWER_EXTENSIONS: string[] = [
+  ...VIDEO_EXTS,
+  ...AUDIO_EXTS,
+  ...VIDEO_EXTS.map((ext) => ext.toUpperCase()),
+  ...AUDIO_EXTS.map((ext) => ext.toUpperCase()),
+];
 
 const VIDEO_EXT_SET = new Set<string>(VIDEO_EXTS);
 
 const MEDIA_MIME_TYPES: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.m4v': 'video/mp4',
-  '.mov': 'video/quicktime',
+  // QuickTime .mov 与 MP4 同属 ISO BMFF 容器，Chromium 对 video/quicktime 兼容性差，改为 video/mp4 可避免 <video> 拒播
+  '.mov': 'video/mp4',
   '.webm': 'video/webm',
   '.mkv': 'video/x-matroska',
   '.mp3': 'audio/mpeg',
@@ -936,6 +944,11 @@ export function getDefaultFallbackRoots(): RootScanSpec[] {
   return result;
 }
 
+/** 比较文件名是否相等（Unicode NFC 归一化 + 忽略大小写） */
+function isSameFilename(a: string, b: string): boolean {
+  return a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
+}
+
 /** 在指定根目录内有界深度扫描同名音视频文件（支持时间预算 deadlineMs，不跳过 .tmp 等临时工作目录） */
 function scanMatchingMediaInDir(
   rootDir: string,
@@ -973,7 +986,7 @@ function scanMatchingMediaInDir(
         }
         continue;
       }
-      if (entry.isFile() && entry.name === targetName) {
+      if (entry.isFile() && isSameFilename(entry.name, targetName)) {
         const candidate = toMediaCandidate(fullPath, source);
         if (candidate) {
           hits.push(candidate);
@@ -984,13 +997,75 @@ function scanMatchingMediaInDir(
   return hits;
 }
 
+/** 按会话目录最近修改时间降序扫描 brainDir，优先直查 .user_uploaded/<targetName> */
+function scanBrainMediaCandidates(
+  brainDir: string,
+  targetName: string,
+  deadlineMs: number
+): MediaCandidate[] {
+  const hits: MediaCandidate[] = [];
+  const rootAbs = resolve(brainDir);
+  if (!isPathAllowed(rootAbs) || !existsSync(rootAbs)) {
+    return hits;
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(rootAbs, { withFileTypes: true });
+  } catch {
+    return hits;
+  }
+
+  const convDirs: Array<{ dir: string; mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (SKIP_DIRS.has(entry.name) || entry.name === 'tempmediaStorage') continue;
+    const convDir = join(rootAbs, entry.name);
+    if (!isPathAllowed(convDir)) continue;
+    try {
+      convDirs.push({ dir: convDir, mtimeMs: statSync(convDir).mtimeMs });
+    } catch {
+      // 忽略不可访问会话目录
+    }
+  }
+
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const seenPaths = new Set<string>();
+  const pushHit = (candidate: MediaCandidate | null): void => {
+    if (candidate && !seenPaths.has(candidate.path)) {
+      seenPaths.add(candidate.path);
+      hits.push(candidate);
+    }
+  };
+
+  for (const { dir: convDir } of convDirs) {
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
+      break;
+    }
+    // 1. O(1) 直查活跃会话的 .user_uploaded 目录
+    pushHit(toMediaCandidate(join(convDir, '.user_uploaded', targetName), 'brain'));
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
+      break;
+    }
+    // 2. 兼顾文件名大小写/NFC 差异及子目录文件
+    const subHits = scanMatchingMediaInDir(convDir, targetName, 'brain', 4, deadlineMs);
+    for (const subHit of subHits) {
+      pushHit(subHit);
+      if (hits.length >= MAX_CANDIDATES) break;
+    }
+  }
+
+  return hits;
+}
+
 /** 通过 macOS Spotlight (mdfind) 按纯文件名快速查找本地同名音视频 */
 async function findViaSpotlight(targetName: string): Promise<MediaCandidate[]> {
   if (process.platform !== 'darwin' || !isSafeFilename(targetName)) {
     return [];
   }
   const escaped = targetName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const query = `kMDItemFSName == "${escaped}"`;
+  const query = `kMDItemFSName == "${escaped}"c`;
   try {
     const { stdout } = await execFileAsync('mdfind', [query], {
       encoding: 'utf-8',
@@ -1074,7 +1149,7 @@ export async function resolveMediaCandidates(params: {
   const recentFiles = params.recentFiles ?? [];
   const checkedDirs = new Set<string>();
   for (const recent of recentFiles) {
-    if (basename(recent) === targetName) {
+    if (isSameFilename(basename(recent), targetName)) {
       addCandidate(toMediaCandidate(recent, 'recent'));
     }
     const dir = dirname(recent);
@@ -1110,8 +1185,8 @@ export async function resolveMediaCandidates(params: {
   }
 
   if (params.brainDir && existsSync(params.brainDir)) {
-    const brainDeadline = Date.now() + 200;
-    const brainHits = scanMatchingMediaInDir(params.brainDir, targetName, 'brain', MAX_SCAN_DEPTH, brainDeadline);
+    const brainDeadline = Date.now() + 400;
+    const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, brainDeadline);
     for (const hit of brainHits) {
       addCandidate(hit);
     }

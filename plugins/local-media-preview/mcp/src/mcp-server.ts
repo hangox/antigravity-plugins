@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP Server (v1.0.1)
+ * Local Media Preview MCP Server (v1.0.2)
  * - 通过 stdio 提供 MCP 工具与 ui://local-media-preview/app.html MCP App 视图资源
  * - 内置只监听 127.0.0.1 的 HTTP Range 流媒体服务（/media/<fileId>，含 CORS），绕过宿主 200MB 限制
  * - 支持音视频全格式预览、按项目记忆声音/音量/倍速、ffprobe 规格探测、截帧落盘与系统剪贴板复制
@@ -20,10 +20,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { copyPngToClipboard, parsePngBase64, saveFramePng } from './frame-capture.ts';
 import {
-  AUDIO_EXTS,
+  FILE_VIEWER_EXTENSIONS,
   MAX_RECENT_FILES,
   MAX_RECENT_ROOTS,
-  VIDEO_EXTS,
   clampNumber,
   detectProjectForFile,
   isPathAllowed,
@@ -47,9 +46,9 @@ import {
 } from './media-http.ts';
 
 const SERVER_NAME = 'local-media-preview';
-const SERVER_VERSION = '1.0.1';
+const SERVER_VERSION = '1.0.2';
 const APP_URI = 'ui://local-media-preview/app.html';
-const ALL_MEDIA_EXTENSIONS = [...VIDEO_EXTS, ...AUDIO_EXTS];
+const ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 
 /** 解析命令行 --data-dir 参数 */
 function parseDataDirArg(argv: string[]): string {
