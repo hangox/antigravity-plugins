@@ -8,6 +8,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **反重力网页预览** | [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.3.2` | `.html` / `.htm`、多文件静态站点、设计稿与 QA HTML 报告 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
 | **反重力影音预览** | [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.1` | `.mp4` / `.mov` / `.webm` / `.m4v` / `.mkv` / `.mp3` / `.wav` / `.m4a` / `.aac` / `.flac` / `.ogg`（突破 200 MB） | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
+| **反重力 Ego 浏览器预览** | [`plugins/ego-browser-preview`](plugins/ego-browser-preview/plugin.json)<br>`ego-browser-preview` | `1.2.0` | `ego-browser` 实时直播、多 Space 切换、面板内鼠标/键盘/导航操作、右下角置顶浮窗（PiP）与精准接管 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/ego-browser-preview` |
 
 ---
 
@@ -30,6 +31,15 @@
 - **时间码批注 + 截帧 Pill 联动**：按 `C` 自动暂停并截取高清 PNG 落盘（抽屉缩略图用轻量 JPEG），通过 `updateModelContext` 挂起为输入框 pill，时间轴渲染琥珀色批注钉；
 - **外部打开 Split Button**：左半一键用默认应用打开，右半 `▾` 枚举本机支持该格式的播放器并支持「在访达中显示」。
 
+### 3. 反重力 Ego 浏览器预览 (`ego-browser-preview`)
+
+在 Antigravity 右侧辅助面板（Sidecar `sidecar://ego-browser-preview/ego_ui/` 或 MCP App）实时直播并直接远程操作 `ego-browser` 的 Agent 任务空间。
+
+- **低延迟变化推流 + 多 Space 可视标签栏**：通过 `Page.startScreencast` 变化推帧与双缓冲零闪烁渲染，顶部一排可点击标签直观切换多个并行 Space 与 Tab；
+- **面板内直接远程操作**：支持左键单击/双击/右键/拖拽、双指/滚轮滑动、键盘与中文 IME/剪贴板粘贴输入，以及可编辑地址栏与后退/前进/刷新导航；
+- **一键右下角置顶悬浮小窗（PiP）**：内置 macOS 原生 Swift `NSPanel` 浮窗，全桌面置顶不抢焦点，记住位置并支持右下角锚点缩放、半透明切换与可选互动开关；
+- **精准接管与画面批注纠偏**：点「接管」自动将 `ego lite` 切到目标 Space/Tab 后再交还控制权；批注模式打红点落盘 PNG 并通过 `updateModelContext` 挂为输入框 pill。
+
 ---
 
 ## 目录结构
@@ -41,6 +51,7 @@ antigravity-plugins/
 ├── scripts/monorepo-cli.ts        # 自动发现 plugins/* 批量构建、测试、校验与打包脚本
 ├── AGENTS.md                      # 仓库开发与发版约定
 └── plugins/
+    ├── ego-browser-preview/       # 反重力 Ego 浏览器预览
     ├── local-html-preview/        # 反重力网页预览
     └── local-media-preview/       # 反重力影音预览
 ```

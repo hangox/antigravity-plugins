@@ -7,6 +7,7 @@
 - `plugins/<plugin-dir>/`：每个子目录是一个完整的独立 Antigravity 插件（含 `plugin.json`、`mcp_config.json`、`assets/`、`rules/`、`mcp/` 等）
   - `plugins/local-html-preview/`：**反重力网页预览**（`local-html-preview`）
   - `plugins/local-media-preview/`：**反重力影音预览**（`local-media-preview`）
+  - `plugins/ego-browser-preview/`：**反重力 Ego 浏览器预览**（`ego-browser-preview`）
 - `scripts/monorepo-cli.ts`：统一自动发现、批量构建、测试、严格校验与 Marketplace zip 打包脚本
 - `marketplace.json`：面向 Antigravity 的标准插件目录清单（指向 GitHub Release zip 与 sha256）
 

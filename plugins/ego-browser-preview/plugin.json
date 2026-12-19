@@ -1,0 +1,18 @@
+{
+  "name": "ego-browser-preview",
+  "displayName": "反重力 Ego 浏览器预览",
+  "version": "1.2.0",
+  "description": "在 Antigravity 右侧辅助面板实时预览并直接远程操作 ego-browser 的 Agent 任务空间（鼠标点击/拖拽/滚轮、键盘与中文 IME 输入、地址栏导航），支持一键弹出屏幕右下角置顶悬浮小窗（PiP）、精准接管与画面批注纠偏 pill 同步。",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "homepage": "https://github.com/hangox/antigravity-plugins",
+  "repository": "https://github.com/hangox/antigravity-plugins",
+  "suggestedPrompts": [
+    "打开反重力 Ego 浏览器预览面板，实时观看 ego-browser 任务画面",
+    "弹出右下角置顶悬浮小窗盯着 ego-browser 干活",
+    "在 Ego 浏览器预览画面上批注并纠偏当前操作"
+  ]
+}

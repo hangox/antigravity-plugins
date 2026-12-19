@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["dist/server.mjs"],
+  "restart_policy": "always",
+  "display_name": "Ego Browser Preview",
+  "description": "在 Antigravity 右侧辅助面板实时预览 ego-browser 的 Agent 任务空间画面与状态，支持多 Space 切换、一键弹出右下角置顶悬浮小窗与精准接管。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Ego Browser Preview",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Ego Browser Preview"
+      }
+    ]
+  }
+}
