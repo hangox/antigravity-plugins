@@ -35,6 +35,11 @@ export const MAX_RECENT_FILES = 20;
 
 export type ViewportMode = 'fill' | 'desktop' | 'mobile';
 
+export interface FindBarPosition {
+  right: number;
+  top: number;
+}
+
 export interface PersistedState {
   recentRoots: string[];
   recentFiles: string[];
@@ -42,6 +47,7 @@ export interface PersistedState {
   autoReload: boolean;
   viewportMode: ViewportMode;
   fitScale: boolean;
+  findBarPos: FindBarPosition | null;
 }
 
 export interface MountEntry {
@@ -89,6 +95,7 @@ export function createDefaultState(): PersistedState {
     autoReload: true,
     viewportMode: 'fill',
     fitScale: true,
+    findBarPos: null,
   };
 }
 
@@ -114,6 +121,20 @@ export function loadPersistedState(statePath: string): PersistedState {
           ? parsed.viewportMode
           : 'fill',
       fitScale: typeof parsed.fitScale === 'boolean' ? parsed.fitScale : true,
+      findBarPos:
+        parsed.findBarPos &&
+        typeof parsed.findBarPos === 'object' &&
+        typeof parsed.findBarPos.right === 'number' &&
+        Number.isFinite(parsed.findBarPos.right) &&
+        parsed.findBarPos.right >= 0 &&
+        typeof parsed.findBarPos.top === 'number' &&
+        Number.isFinite(parsed.findBarPos.top) &&
+        parsed.findBarPos.top >= 0
+          ? {
+              right: Math.round(parsed.findBarPos.right),
+              top: Math.round(parsed.findBarPos.top),
+            }
+          : null,
     };
   } catch (err) {
     console.error('[local-html-preview] 读取状态文件失败，使用默认状态:', err);

@@ -57,7 +57,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.4.2';
+const SERVER_VERSION = '2.4.3';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -847,6 +847,13 @@ export async function createPreviewMcpRuntime(
         viewportMode: z.enum(['fill', 'desktop', 'mobile']).optional(),
         fitScale: z.boolean().optional(),
         clearRecentFiles: z.boolean().optional(),
+        findBarPos: z
+          .object({
+            right: z.number().min(0).max(10000),
+            top: z.number().min(0).max(10000),
+          })
+          .nullable()
+          .optional(),
       }),
       _meta: APP_ONLY_META,
     },
@@ -866,6 +873,14 @@ export async function createPreviewMcpRuntime(
       }
       if (args?.clearRecentFiles === true) {
         state.recentFiles = [];
+      }
+      if (args?.findBarPos !== undefined) {
+        state.findBarPos = args.findBarPos
+          ? {
+              right: Math.round(args.findBarPos.right),
+              top: Math.round(args.findBarPos.top),
+            }
+          : null;
       }
       savePersistedState(statePath, state);
       return {

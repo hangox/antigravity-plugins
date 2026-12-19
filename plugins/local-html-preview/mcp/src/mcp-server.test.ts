@@ -427,6 +427,7 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(uiText).toContain('lhp:lightbox-open');
       expect(uiText).toContain('find-toggle-btn');
       expect(uiText).toContain('find-bar');
+      expect(uiText).toContain('find-drag-handle');
       expect(uiText).toContain('find-input');
       expect(uiText).toContain('find-count');
       expect(uiText).toContain('find-case-btn');
@@ -529,6 +530,27 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const statCall = await client.callTool({ name: 'app_stat_html', arguments: { filePath: targetHtml } });
       expect(statCall.isError).not.toBe(true);
       expect((statCall.structuredContent as { exists: boolean; fingerprint: string }).exists).toBe(true);
+
+      // 验证 app_update_state 持久化与复位 findBarPos
+      const posSetCall = await client.callTool({
+        name: 'app_update_state',
+        arguments: { findBarPos: { right: 120, top: 88 } },
+      });
+      expect(posSetCall.isError).not.toBe(true);
+      expect(
+        (posSetCall.structuredContent as { state?: { findBarPos?: { right: number; top: number } | null } }).state
+          ?.findBarPos
+      ).toEqual({ right: 120, top: 88 });
+
+      const posResetCall = await client.callTool({
+        name: 'app_update_state',
+        arguments: { findBarPos: null },
+      });
+      expect(posResetCall.isError).not.toBe(true);
+      expect(
+        (posResetCall.structuredContent as { state?: { findBarPos?: { right: number; top: number } | null } }).state
+          ?.findBarPos
+      ).toBeNull();
 
       const forbiddenCall = await client.callTool({
         name: 'app_get_source',

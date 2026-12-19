@@ -10,17 +10,17 @@
       "version": "1.2.0",
       "description": "在 Antigravity 右侧辅助面板实时预览并直接远程操作 ego-browser 的 Agent 任务空间（鼠标点击/拖拽/滚轮、键盘与中文 IME 输入、地址栏导航），支持一键弹出屏幕右下角置顶悬浮小窗（PiP）、精准接管与画面批注纠偏 pill 同步。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.4/ego-browser-preview-1.2.0.zip",
-        "sha256": "a7d08b337fef3fb43eead53957b871eefa38b3e9a193170f1e1454f09ee19a87"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/ego-browser-preview-1.2.0.zip",
+        "sha256": "20b4f966b57227ad4364235564afbd2500c89b9dfa452ce79c922d5b3f41eda9"
       }
     },
     {
       "name": "local-html-preview",
-      "version": "2.4.2",
+      "version": "2.4.3",
       "description": "在 Antigravity 右侧辅助面板以 MCP App 预览本地 HTML 页面，支持划词 Comment (C) / Quote (⌘L) 与元素点选，并直接将批注作为 pill 挂起到聊天输入框上方。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.4/local-html-preview-2.4.2.zip",
-        "sha256": "a4ce7338f482dbef4c6bc4a6b61b8b9c47b1e19e3f0a640925b7eb581b6384d5"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/local-html-preview-2.4.3.zip",
+        "sha256": "55c5c1111f087dc00bee1782859760d7c4524c49cd3fe684550dcb534cd5fb24"
       }
     },
     {
@@ -28,8 +28,8 @@
       "version": "1.0.1",
       "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.4/local-media-preview-1.0.1.zip",
-        "sha256": "e55880c09a2c69b78378f06cc9d6ef29fb6f6e8b1bbefd38e71fedcb5a85dce9"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/local-media-preview-1.0.1.zip",
+        "sha256": "f826e241dc7a80e2a6cc6cdcab0e20a5898a4f34e263a265eddbd8754dd3d404"
       }
     }
   ]

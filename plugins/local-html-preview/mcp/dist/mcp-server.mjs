@@ -38024,7 +38024,8 @@ function createDefaultState() {
     lastFile: "",
     autoReload: true,
     viewportMode: "fill",
-    fitScale: true
+    fitScale: true,
+    findBarPos: null
   };
 }
 function loadPersistedState(statePath) {
@@ -38040,7 +38041,11 @@ function loadPersistedState(statePath) {
       lastFile: typeof parsed.lastFile === "string" ? parsed.lastFile : "",
       autoReload: typeof parsed.autoReload === "boolean" ? parsed.autoReload : true,
       viewportMode: parsed.viewportMode === "desktop" || parsed.viewportMode === "mobile" || parsed.viewportMode === "fill" ? parsed.viewportMode : "fill",
-      fitScale: typeof parsed.fitScale === "boolean" ? parsed.fitScale : true
+      fitScale: typeof parsed.fitScale === "boolean" ? parsed.fitScale : true,
+      findBarPos: parsed.findBarPos && typeof parsed.findBarPos === "object" && typeof parsed.findBarPos.right === "number" && Number.isFinite(parsed.findBarPos.right) && parsed.findBarPos.right >= 0 && typeof parsed.findBarPos.top === "number" && Number.isFinite(parsed.findBarPos.top) && parsed.findBarPos.top >= 0 ? {
+        right: Math.round(parsed.findBarPos.right),
+        top: Math.round(parsed.findBarPos.top)
+      } : null
     };
   } catch (err) {
     console.error("[local-html-preview] 读取状态文件失败，使用默认状态:", err);
@@ -38435,7 +38440,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.2";
+var SERVER_VERSION = "2.4.3";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -39034,7 +39039,11 @@ async function createPreviewMcpRuntime(options = {}) {
       autoReload: exports_external.boolean().optional(),
       viewportMode: exports_external.enum(["fill", "desktop", "mobile"]).optional(),
       fitScale: exports_external.boolean().optional(),
-      clearRecentFiles: exports_external.boolean().optional()
+      clearRecentFiles: exports_external.boolean().optional(),
+      findBarPos: exports_external.object({
+        right: exports_external.number().min(0).max(1e4),
+        top: exports_external.number().min(0).max(1e4)
+      }).nullable().optional()
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
@@ -39053,6 +39062,12 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     if (args?.clearRecentFiles === true) {
       state.recentFiles = [];
+    }
+    if (args?.findBarPos !== undefined) {
+      state.findBarPos = args.findBarPos ? {
+        right: Math.round(args.findBarPos.right),
+        top: Math.round(args.findBarPos.top)
+      } : null;
     }
     savePersistedState(statePath, state);
     return {

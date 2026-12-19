@@ -1192,17 +1192,18 @@
       display: none !important;
     }
 
-    /* 网页模式浮动毛玻璃页内查找条（自动锚定在「查找」按钮正下方） */
+    /* 网页模式浮动毛玻璃页内查找条（默认停靠最右边，支持自由拖拽并记忆位置） */
     .find-bar {
       position: absolute;
       top: 10px;
-      left: 12px;
+      right: 12px;
+      left: auto;
       z-index: 22;
       display: inline-flex;
       align-items: center;
       gap: 4px;
       flex-wrap: nowrap;
-      padding: 5px 7px;
+      padding: 5px 7px 5px 4px;
       max-width: calc(100% - 24px);
       border-radius: 10px;
       border: 1px solid var(--lhp-border);
@@ -1210,6 +1211,41 @@
       backdrop-filter: blur(10px);
       color: var(--lhp-fg);
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+      cursor: grab;
+      user-select: none;
+    }
+
+    .find-bar.dragging {
+      cursor: grabbing;
+      user-select: none;
+      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
+    }
+
+    .find-drag-handle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 24px;
+      border-radius: 4px;
+      color: var(--lhp-muted);
+      font-size: 11px;
+      letter-spacing: -1px;
+      cursor: grab;
+      user-select: none;
+      flex-shrink: 0;
+      touch-action: none;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .find-drag-handle:hover {
+      background: var(--lhp-hover);
+      color: var(--lhp-fg);
+    }
+
+    .find-bar.dragging .find-drag-handle {
+      cursor: grabbing;
+      color: var(--lhp-fg);
     }
 
     .find-input {
@@ -1385,6 +1421,7 @@
 
       <section class="stage">
         <div id="find-bar" class="find-bar hidden" role="search" aria-label="页内查找">
+          <span id="find-drag-handle" class="find-drag-handle" title="按住拖拽移动位置（双击重置到右上角）" aria-label="拖拽移动查找条">⋮⋮</span>
           <input
             id="find-input"
             class="find-input"

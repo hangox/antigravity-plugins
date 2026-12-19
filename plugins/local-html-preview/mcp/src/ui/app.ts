@@ -23,6 +23,11 @@ interface HtmlFileRecord {
 
 type ViewportMode = 'fill' | 'desktop' | 'mobile';
 
+interface FindBarPosition {
+  right: number;
+  top: number;
+}
+
 interface PersistedState {
   recentRoots: string[];
   recentFiles: string[];
@@ -30,6 +35,7 @@ interface PersistedState {
   autoReload: boolean;
   viewportMode: ViewportMode;
   fitScale: boolean;
+  findBarPos?: FindBarPosition | null;
 }
 
 interface FileViewerInput {
@@ -120,6 +126,7 @@ const els = {
   annotationCountBadge: document.getElementById('annotation-count-badge') as HTMLSpanElement,
   findToggleBtn: document.getElementById('find-toggle-btn') as HTMLButtonElement,
   findBar: document.getElementById('find-bar') as HTMLDivElement,
+  findDragHandle: document.getElementById('find-drag-handle') as HTMLSpanElement,
   findInput: document.getElementById('find-input') as HTMLInputElement,
   findCount: document.getElementById('find-count') as HTMLSpanElement,
   findCaseBtn: document.getElementById('find-case-btn') as HTMLButtonElement,
@@ -223,6 +230,7 @@ const appState = {
     autoReload: true,
     viewportMode: 'fill' as ViewportMode,
     fitScale: true,
+    findBarPos: null,
   } as PersistedState,
   currentFile: null as HtmlFileRecord | null,
   currentPreviewUrl: '',
@@ -280,7 +288,47 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.4.2' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.4.3' }, {});
+
+const FIND_BAR_POS_STORAGE_KEY = 'lhp:find-bar-pos:v1';
+
+function isValidFindBarPos(val: unknown): val is FindBarPosition {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Partial<FindBarPosition>;
+  return (
+    typeof obj.right === 'number' &&
+    Number.isFinite(obj.right) &&
+    obj.right >= 0 &&
+    typeof obj.top === 'number' &&
+    Number.isFinite(obj.top) &&
+    obj.top >= 0
+  );
+}
+
+function readLocalFindBarPos(): FindBarPosition | null {
+  try {
+    const raw = window.localStorage.getItem(FIND_BAR_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return isValidFindBarPos(parsed)
+      ? { right: Math.round(parsed.right), top: Math.round(parsed.top) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalFindBarPos(pos: FindBarPosition | null): void {
+  try {
+    if (pos) {
+      window.localStorage.setItem(FIND_BAR_POS_STORAGE_KEY, JSON.stringify(pos));
+    } else {
+      window.localStorage.removeItem(FIND_BAR_POS_STORAGE_KEY);
+    }
+  } catch {
+    // 忽略本地存储不可用异常
+  }
+}
 
 const findState = {
   open: false,
@@ -293,6 +341,14 @@ const findState = {
   composing: false,
   debounceTimer: 0,
   preserveScrollOnNextLoad: false,
+  customPos: readLocalFindBarPos() as FindBarPosition | null,
+  dragging: false,
+  dragPointerId: -1,
+  dragStartX: 0,
+  dragStartY: 0,
+  dragOriginRight: 12,
+  dragOriginTop: 10,
+  movedDuringDrag: false,
 };
 
 const sourceViewer = new SourceViewer({
@@ -602,18 +658,48 @@ function scheduleWebFindQuery(): void {
   }, 60);
 }
 
-function positionFindBar(): void {
-  if (!findState.open) return;
+function syncFindBarPosFromState(state: PersistedState | undefined): void {
+  if (!state) return;
+  if (isValidFindBarPos(state.findBarPos)) {
+    const normalized = { right: Math.round(state.findBarPos.right), top: Math.round(state.findBarPos.top) };
+    findState.customPos = normalized;
+    writeLocalFindBarPos(normalized);
+  } else if (!findState.customPos) {
+    findState.customPos = readLocalFindBarPos();
+  }
+}
+
+function applyFindBarPosition(pos: FindBarPosition | null = null): FindBarPosition | null {
+  if (!findState.open) return null;
   const stage = els.findBar.parentElement;
-  if (!stage) return;
+  if (!stage) return null;
   const stageRect = stage.getBoundingClientRect();
-  const btnRect = els.findToggleBtn.getBoundingClientRect();
-  const rawLeft = btnRect.width > 0 ? btnRect.left - stageRect.left : 12;
   const barW = els.findBar.offsetWidth || 380;
-  const maxLeft = Math.max(10, stageRect.width - barW - 10);
-  const left = Math.min(maxLeft, Math.max(10, rawLeft));
-  els.findBar.style.left = `${Math.round(left)}px`;
-  els.findBar.style.top = '10px';
+  const barH = els.findBar.offsetHeight || 36;
+  const raw = pos ?? findState.customPos ?? { right: 12, top: 10 };
+  const margin = 10;
+  const maxRight = Math.max(margin, stageRect.width - barW - margin);
+  const maxTop = Math.max(margin, stageRect.height - barH - margin);
+  const right = Math.round(Math.min(maxRight, Math.max(margin, raw.right)));
+  const top = Math.round(Math.min(maxTop, Math.max(margin, raw.top)));
+  els.findBar.style.left = 'auto';
+  els.findBar.style.right = `${right}px`;
+  els.findBar.style.top = `${top}px`;
+  return { right, top };
+}
+
+function positionFindBar(): void {
+  applyFindBarPosition(null);
+}
+
+function persistFindBarPos(pos: FindBarPosition | null): void {
+  const normalized = pos ? { right: Math.round(pos.right), top: Math.round(pos.top) } : null;
+  findState.customPos = normalized;
+  appState.persistedState.findBarPos = normalized;
+  writeLocalFindBarPos(normalized);
+  void callAppTool('app_update_state', { findBarPos: normalized }).catch(() => {
+    // 忽略状态写入失败
+  });
 }
 
 function openWebFindBar(initialSelection?: string): void {
@@ -1582,7 +1668,10 @@ async function loadFileViewerResource(
     if (resolved.matched && resolved.file && resolved.previewUrl) {
       if (resolved.previewOrigin) appState.previewOrigin = resolved.previewOrigin;
       if (resolved.token) appState.token = resolved.token;
-      if (resolved.state) appState.persistedState = resolved.state;
+      if (resolved.state) {
+        appState.persistedState = resolved.state;
+        syncFindBarPosFromState(resolved.state);
+      }
 
       appState.fileViewerMeta.resolvedPath = resolved.file.path;
       appState.currentFile = resolved.file;
@@ -1699,7 +1788,10 @@ async function openHtmlFile(filePath: string, preserveScroll = false): Promise<v
     const res = await callAppTool<ToolPayload>('app_open_html', { filePath });
     if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
     if (res.token) appState.token = res.token;
-    if (res.state) appState.persistedState = res.state;
+    if (res.state) {
+      appState.persistedState = res.state;
+      syncFindBarPosFromState(res.state);
+    }
 
     appState.currentFile = res.file ?? {
       path: filePath,
@@ -1747,6 +1839,7 @@ function applyPayloadFromServer(data: ToolPayload): void {
   if (data.token) appState.token = data.token;
   if (data.state) {
     appState.persistedState = data.state;
+    syncFindBarPosFromState(data.state);
   }
   els.autoReloadCheckbox.checked = Boolean(appState.persistedState.autoReload);
   els.autoReloadLabel.classList.toggle('on', Boolean(appState.persistedState.autoReload));
@@ -2047,6 +2140,84 @@ els.findNextBtn.addEventListener('click', () => {
   els.findInput.focus();
 });
 els.findCloseBtn.addEventListener('click', () => closeWebFindBar());
+
+function finishFindBarDrag(e: PointerEvent): void {
+  if (!findState.dragging || (findState.dragPointerId >= 0 && e.pointerId !== findState.dragPointerId)) {
+    return;
+  }
+  const moved = findState.movedDuringDrag;
+  findState.dragging = false;
+  findState.dragPointerId = -1;
+  findState.movedDuringDrag = false;
+  els.findBar.classList.remove('dragging');
+  els.iframe.style.pointerEvents = '';
+  document.body.style.userSelect = '';
+  window.removeEventListener('pointermove', onFindBarPointerMove);
+  window.removeEventListener('pointerup', finishFindBarDrag);
+  window.removeEventListener('pointercancel', finishFindBarDrag);
+  if (moved) {
+    const stage = els.findBar.parentElement;
+    if (stage) {
+      const stageRect = stage.getBoundingClientRect();
+      const barRect = els.findBar.getBoundingClientRect();
+      const finalPos = applyFindBarPosition({
+        right: stageRect.right - barRect.right,
+        top: barRect.top - stageRect.top,
+      });
+      if (finalPos) {
+        persistFindBarPos(finalPos);
+      }
+    }
+  }
+  if (findState.open) {
+    els.findInput.focus();
+  }
+}
+
+function onFindBarPointerMove(e: PointerEvent): void {
+  if (!findState.dragging || e.pointerId !== findState.dragPointerId) return;
+  const dx = e.clientX - findState.dragStartX;
+  const dy = e.clientY - findState.dragStartY;
+  if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+    findState.movedDuringDrag = true;
+  }
+  applyFindBarPosition({
+    right: findState.dragOriginRight - dx,
+    top: findState.dragOriginTop + dy,
+  });
+}
+
+els.findBar.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !findState.open) return;
+  const target = e.target as HTMLElement | null;
+  if (target && target.closest('input, button')) return;
+  const stage = els.findBar.parentElement;
+  if (!stage) return;
+  e.preventDefault();
+  const stageRect = stage.getBoundingClientRect();
+  const barRect = els.findBar.getBoundingClientRect();
+  findState.dragging = true;
+  findState.dragPointerId = e.pointerId;
+  findState.dragStartX = e.clientX;
+  findState.dragStartY = e.clientY;
+  findState.dragOriginRight = stageRect.right - barRect.right;
+  findState.dragOriginTop = barRect.top - stageRect.top;
+  findState.movedDuringDrag = false;
+  els.findBar.classList.add('dragging');
+  els.iframe.style.pointerEvents = 'none';
+  document.body.style.userSelect = 'none';
+  window.addEventListener('pointermove', onFindBarPointerMove);
+  window.addEventListener('pointerup', finishFindBarDrag);
+  window.addEventListener('pointercancel', finishFindBarDrag);
+});
+
+els.findDragHandle.addEventListener('dblclick', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  persistFindBarPos(null);
+  positionFindBar();
+  els.findInput.focus();
+});
 els.annotationDrawerCloseBtn.addEventListener('click', () => toggleAnnotationDrawer(false));
 els.annScopeCurrentBtn.addEventListener('click', () => {
   appState.annotationDrawerScope = 'current';
