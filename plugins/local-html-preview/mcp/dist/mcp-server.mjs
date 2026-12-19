@@ -37566,30 +37566,58 @@ function isPathAllowed(absPath) {
   }
   return true;
 }
+function stripOuterQuotes(input2) {
+  if (input2.length >= 2) {
+    const first = input2[0];
+    const last = input2[input2.length - 1];
+    if (first === '"' && last === '"' || first === "'" && last === "'") {
+      return input2.slice(1, -1).trim();
+    }
+  }
+  return input2;
+}
 function resolveInputPath(rawInput) {
   if (typeof rawInput !== "string") {
     return null;
   }
-  const trimmed = rawInput.trim();
+  const trimmed = stripOuterQuotes(rawInput.trim());
   if (!trimmed || trimmed.includes("\x00")) {
     return null;
   }
-  let fsPath = trimmed;
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      fsPath = fileURLToPath(trimmed);
+      const fsPath = fileURLToPath(trimmed);
+      return isAbsolute(fsPath) ? resolve(fsPath) : null;
     } catch {
       return null;
     }
-  } else if (trimmed === "~") {
-    fsPath = homedir();
-  } else if (trimmed.startsWith("~/")) {
-    fsPath = join2(homedir(), trimmed.slice(2));
   }
-  if (!isAbsolute(fsPath)) {
+  const expandHome = (p) => {
+    if (p === "~")
+      return homedir();
+    if (p.startsWith("~/"))
+      return join2(homedir(), p.slice(2));
+    return p;
+  };
+  const expanded = expandHome(trimmed);
+  if (!isAbsolute(expanded)) {
     return null;
   }
-  return resolve(fsPath);
+  const resolved = resolve(expanded);
+  if (!existsSync(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
+    const unescaped = expandHome(trimmed.replace(/\\([ \t'"()&;])/g, "$1"));
+    if (isAbsolute(unescaped)) {
+      const resolvedUnescaped = resolve(unescaped);
+      if (existsSync(resolvedUnescaped)) {
+        return resolvedUnescaped;
+      }
+    }
+  }
+  return resolved;
+}
+var HTML_FILE_VIEWER_EXTENSIONS = [".html", ".htm", ".HTML", ".HTM"];
+function isSameFilename(a, b) {
+  return a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
 }
 function isHtmlFilename(filePath) {
   const ext = extname(filePath).toLowerCase();
@@ -37837,9 +37865,11 @@ function computePreviewFingerprint(htmlPath) {
 }
 function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth = 5) {
   const MAX_HITS = 200;
-  if (!brainDir || !targetName || targetSize < 0) {
+  if (!brainDir || !targetName || targetSize !== undefined && targetSize < 0) {
     return [];
   }
+  const hasTargetSize = typeof targetSize === "number" && Number.isFinite(targetSize) && targetSize >= 0;
+  const isIgnoredInBrain = (dirName) => dirName !== ".user_uploaded" && IGNORED_DIR_NAMES.has(dirName);
   const absBrainDir = resolve(brainDir);
   if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
     return [];
@@ -37885,6 +37915,22 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
   const hits = [];
   const seenFiles = new Set;
   const visitedDirs = new Set;
+  const pushMatchedFile = (filePath) => {
+    if (hits.length >= MAX_HITS || !isPathAllowed(filePath)) {
+      return;
+    }
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile() || hasTargetSize && st.size !== targetSize) {
+        return;
+      }
+      const realFile = resolveRealPathSafely(filePath);
+      if (!seenFiles.has(realFile)) {
+        seenFiles.add(realFile);
+        hits.push(filePath);
+      }
+    } catch {}
+  };
   const walkConvDir = (dirPath, convRoot, depth) => {
     if (depth > maxDepth || hits.length >= MAX_HITS) {
       return;
@@ -37915,43 +37961,37 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
           }
           const st = statSync(entryPath);
           if (st.isDirectory()) {
-            if (!IGNORED_DIR_NAMES.has(entry.name)) {
+            if (!isIgnoredInBrain(entry.name)) {
               walkConvDir(entryPath, convRoot, depth + 1);
             }
-          } else if (st.isFile() && entry.name === targetName && st.size === targetSize) {
-            const realFile = resolveRealPathSafely(entryPath);
-            if (!seenFiles.has(realFile)) {
-              seenFiles.add(realFile);
-              hits.push(entryPath);
-            }
+          } else if (st.isFile() && isSameFilename(entry.name, targetName)) {
+            pushMatchedFile(entryPath);
           }
         } catch {}
         continue;
       }
       if (entry.isDirectory()) {
-        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+        if (!isIgnoredInBrain(entry.name)) {
           walkConvDir(entryPath, convRoot, depth + 1);
         }
-      } else if (entry.isFile() && entry.name === targetName) {
-        try {
-          if (!isPathAllowed(entryPath)) {
-            continue;
-          }
-          const st = statSync(entryPath);
-          if (st.isFile() && st.size === targetSize) {
-            const realFile = resolveRealPathSafely(entryPath);
-            if (!seenFiles.has(realFile)) {
-              seenFiles.add(realFile);
-              hits.push(entryPath);
-            }
-          }
-        } catch {}
+      } else if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+        pushMatchedFile(entryPath);
       }
     }
   };
   for (const conv of convDirs) {
     if (hits.length >= MAX_HITS) {
       break;
+    }
+    const uploadedDir = join2(conv.path, ".user_uploaded");
+    if (existsSync(uploadedDir)) {
+      try {
+        for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
+          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+            pushMatchedFile(join2(uploadedDir, entry.name));
+          }
+        }
+      } catch {}
     }
     walkConvDir(conv.path, conv.path, 0);
   }
@@ -37962,7 +38002,7 @@ async function findHtmlCandidatesViaSpotlight(targetName, targetSize) {
     return [];
   }
   const escaped = targetName.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-  const query = `kMDItemFSName == "${escaped}"`;
+  const query = `kMDItemFSName == "${escaped}"c`;
   try {
     const { stdout } = await execFileAsync2("mdfind", [query], {
       encoding: "utf-8",
@@ -37977,7 +38017,7 @@ async function findHtmlCandidatesViaSpotlight(targetName, targetSize) {
       if (!candidate || !isHtmlFilename(candidate) || !isPathAllowed(candidate)) {
         continue;
       }
-      if (basename(candidate) !== targetName) {
+      if (!isSameFilename(basename(candidate), targetName)) {
         continue;
       }
       try {
@@ -38057,13 +38097,26 @@ var MIME_TYPES = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
+  ".avif": "image/avif",
   ".gif": "image/gif",
   ".ico": "image/x-icon",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
+  ".otf": "font/otf",
   ".mp4": "video/mp4",
+  ".mov": "video/mp4",
+  ".m4v": "video/mp4",
   ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg",
   ".pdf": "application/pdf",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8"
@@ -38491,7 +38544,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.4";
+var SERVER_VERSION = "2.4.5";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -38841,7 +38894,7 @@ async function createPreviewMcpRuntime(options = {}) {
           {
             type: "file",
             title: "Local HTML Preview",
-            extensions: [".html", ".htm"]
+            extensions: HTML_FILE_VIEWER_EXTENSIONS
           }
         ]
       }
@@ -38931,7 +38984,7 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     const recentCandidates = [state.lastFile, ...state.recentFiles].filter((item) => typeof item === "string" && item.trim().length > 0);
     for (const recentFile of recentCandidates) {
-      if (basename3(recentFile) === targetName) {
+      if (isSameFilename(basename3(recentFile), targetName)) {
         const hit = await tryMatchAndOpen(recentFile);
         if (hit)
           return hit;
@@ -38950,7 +39003,7 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     const knownRoots = await getKnownRoots();
     const scanned = scanHtmlFiles(knownRoots);
-    const workspaceCandidates = scanned.filter((item) => item.name === targetName && item.size === targetSize);
+    const workspaceCandidates = scanned.filter((item) => isSameFilename(item.name, targetName) && item.size === targetSize);
     for (const item of workspaceCandidates) {
       const hit = await tryMatchAndOpen(item.path, knownRoots);
       if (hit)
@@ -39048,7 +39101,7 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     const recentCandidates = [state.lastFile, ...state.recentFiles].filter((item) => typeof item === "string" && item.trim().length > 0);
     for (const recentFile of recentCandidates) {
-      if (basename3(recentFile) === targetName) {
+      if (isSameFilename(basename3(recentFile), targetName)) {
         const hit = await tryOpenByStat(recentFile);
         if (hit)
           return hit;
@@ -39067,13 +39120,13 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     const knownRoots = await getKnownRoots();
     const scanned = scanHtmlFiles(knownRoots);
-    const workspaceCandidates = scanned.filter((item) => item.name === targetName && (targetSize === undefined || item.size === targetSize));
+    const workspaceCandidates = scanned.filter((item) => isSameFilename(item.name, targetName) && (targetSize === undefined || item.size === targetSize));
     for (const item of workspaceCandidates) {
       const hit = await tryOpenByStat(item.path, knownRoots);
       if (hit)
         return hit;
     }
-    if (brainDir && targetSize !== undefined) {
+    if (brainDir) {
       const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
       for (const candidate of brainCandidates) {
         const hit = await tryOpenByStat(candidate, []);

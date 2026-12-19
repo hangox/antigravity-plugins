@@ -1668,7 +1668,14 @@ async function loadFileViewerResource(
     return;
   }
 
-  const displayName = name || resourceUri.split('/').pop() || 'preview.html';
+  const rawTail = resourceUri.split(/[?#]/)[0]?.split('/').pop() || '';
+  let decodedTail = rawTail;
+  try {
+    decodedTail = decodeURIComponent(rawTail);
+  } catch {
+    decodedTail = rawTail;
+  }
+  const displayName = name || decodedTail || 'preview.html';
 
   try {
     setStatus(`正在读取 ${displayName}...`);

@@ -1,6 +1,6 @@
 {
   "name": "local-media-preview-mcp",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "type": "module",
   "scripts": {
     "build": "bun run scripts/build.ts",

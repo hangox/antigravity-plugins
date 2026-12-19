@@ -144,12 +144,19 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
     expect(parseByteRange('bytes=0-1,2-3', 1000)).toEqual({ ok: false });
   });
 
-  test('支持含中文路径的 file:// URI 解码与敏感路径拦截', () => {
+  test('支持含中文路径、引号与转义空格解析以及敏感路径拦截', () => {
     const chinesePath = join(tmpdir(), '测试目录', '演示视频.mp4');
     const uri = pathToFileURL(chinesePath).href;
     expect(resolveInputPath(uri)).toBe(resolve(chinesePath));
     expect(isPathAllowed(join(homedir(), '.ssh', 'id_rsa'))).toBe(false);
     expect(isPathAllowed('/etc/passwd')).toBe(false);
+
+    const spacedDir = createTempDir('lmp-quote-');
+    const spacedFile = join(spacedDir, 'my clip.mov');
+    writeFileSync(spacedFile, Buffer.alloc(64));
+    expect(resolveInputPath(`"${spacedFile}"`)).toBe(resolve(spacedFile));
+    expect(resolveInputPath(`'${spacedFile}'`)).toBe(resolve(spacedFile));
+    expect(resolveInputPath(spacedFile.replace(/ /g, '\\ '))).toBe(resolve(spacedFile));
   });
 
   test('detectProjectForFile 正确识别 .git 仓库根与通用产物目录向上归属', () => {
@@ -247,6 +254,22 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
         expect(movRes.status).toBe(206);
         expect(movRes.headers['content-type']).toBe('video/mp4');
         expect(movRes.body.byteLength).toBe(256);
+      }
+
+      // .opus/.OPUS -> audio/ogg；.ogv/.OGV -> video/ogg
+      for (const opusName of ['note.opus', 'NOTE.OPUS']) {
+        const opusFile = join(tempDir, opusName);
+        writeFileSync(opusFile, Buffer.alloc(512, 0x61));
+        const info = mediaHttp.registry.register(opusFile);
+        expect(info.kind).toBe('audio');
+        expect(info.contentType).toBe('audio/ogg');
+      }
+      for (const ogvName of ['clip.ogv', 'CLIP.OGV']) {
+        const ogvFile = join(tempDir, ogvName);
+        writeFileSync(ogvFile, Buffer.alloc(512, 0x62));
+        const info = mediaHttp.registry.register(ogvFile);
+        expect(info.kind).toBe('video');
+        expect(info.contentType).toBe('video/ogg');
       }
     } finally {
       await mediaHttp.close();
@@ -358,6 +381,17 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
     });
     expect(brainHit.bestPath).toBe(realpathSync(uploadedMov));
     expect(brainHit.strategy).toBe('brain');
+
+    // 6. resourceUri 带 ?token=1#t=2 查询参数与锚点时仍能正确提取文件名并命中
+    const queryHit = await resolveMediaCandidates({
+      resourceUri: 'antigravity-file://uuid/IMG_001.MOV?token=1#t=2',
+      roots: [workspaceDir],
+      brainDir,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(queryHit.bestPath).toBe(realpathSync(upperMovPath));
+    expect(queryHit.strategy).toBe('roots');
   });
 
   test('frame-capture PNG 校验与落盘', () => {

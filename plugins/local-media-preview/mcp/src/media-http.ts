@@ -65,8 +65,8 @@ const GENERIC_ARTIFACT_DIRS = new Set([
   'renders',
 ]);
 
-export const VIDEO_EXTS = ['.mp4', '.mov', '.webm', '.m4v', '.mkv'] as const;
-export const AUDIO_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'] as const;
+export const VIDEO_EXTS = ['.mp4', '.mov', '.webm', '.m4v', '.mkv', '.ogv'] as const;
+export const AUDIO_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.opus'] as const;
 export const SUPPORTED_MEDIA_EXTS = new Set<string>([...VIDEO_EXTS, ...AUDIO_EXTS]);
 /** 暴露给宿主文件查看器注册的扩展名清单（同时覆盖小写与大写后缀） */
 export const FILE_VIEWER_EXTENSIONS: string[] = [
@@ -85,12 +85,15 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
   '.mov': 'video/mp4',
   '.webm': 'video/webm',
   '.mkv': 'video/x-matroska',
+  '.ogv': 'video/ogg',
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.m4a': 'audio/mp4',
   '.aac': 'audio/aac',
   '.flac': 'audio/flac',
   '.ogg': 'audio/ogg',
+  // Chromium canPlayType('audio/opus') 返回空字符串，映射为 audio/ogg 可正常播放
+  '.opus': 'audio/ogg',
 };
 
 const CORS_HEADERS: Record<string, string> = {
@@ -302,29 +305,51 @@ export function resolveRealPathSafely(targetPath: string): string {
   }
 }
 
-/** 将 file:// URI 或本地绝对路径（支持 ~ 展开）解析为规范绝对路径 */
+/** 剥离成对首尾单引号或双引号 */
+function stripOuterQuotes(input: string): string {
+  if (input.length >= 2) {
+    const first = input[0];
+    const last = input[input.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return input.slice(1, -1).trim();
+    }
+  }
+  return input;
+}
+
+/** 将 file:// URI 或本地绝对路径（支持 ~ 展开、首尾引号与 shell 转义空格）解析为规范绝对路径 */
 export function resolveInputPath(rawInput: string): string | null {
-  const trimmed = rawInput.trim();
+  const trimmed = stripOuterQuotes(rawInput.trim());
   if (!trimmed) {
     return null;
   }
-  if (trimmed.toLowerCase().startsWith('file://')) {
+  if (/^file:\/\//i.test(trimmed)) {
     try {
       return resolve(fileURLToPath(trimmed));
     } catch {
       return null;
     }
   }
-  if (trimmed === '~') {
-    return homedir();
+  const expandHome = (p: string): string => {
+    if (p === '~') return homedir();
+    if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+    return p;
+  };
+  const expanded = expandHome(trimmed);
+  if (!isAbsolute(expanded)) {
+    return null;
   }
-  if (trimmed.startsWith('~/')) {
-    return resolve(join(homedir(), trimmed.slice(2)));
+  const resolved = resolve(expanded);
+  if (!existsSync(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
+    const unescaped = expandHome(trimmed.replace(/\\([ \t'"()&;])/g, '$1'));
+    if (isAbsolute(unescaped)) {
+      const resolvedUnescaped = resolve(unescaped);
+      if (existsSync(resolvedUnescaped)) {
+        return resolvedUnescaped;
+      }
+    }
   }
-  if (isAbsolute(trimmed)) {
-    return resolve(trimmed);
-  }
-  return null;
+  return resolved;
 }
 
 /** 判断路径是否位于目标目录内部 */
@@ -1043,8 +1068,19 @@ function scanBrainMediaCandidates(
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    // 1. O(1) 直查活跃会话的 .user_uploaded 目录
-    pushHit(toMediaCandidate(join(convDir, '.user_uploaded', targetName), 'brain'));
+    // 1. 优先直查活跃会话的 .user_uploaded 目录（读取目录项以保留磁盘真实大小写文件名）
+    const uploadedDir = join(convDir, '.user_uploaded');
+    if (existsSync(uploadedDir)) {
+      try {
+        for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
+          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+            pushHit(toMediaCandidate(join(uploadedDir, entry.name), 'brain'));
+          }
+        }
+      } catch {
+        // 忽略无权访问的 .user_uploaded 目录
+      }
+    }
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
@@ -1130,10 +1166,11 @@ export async function resolveMediaCandidates(params: {
     }
   }
 
-  // 从 fileName 或 resourceUri 末尾提取安全纯文件名
+  // 从 fileName 或 resourceUri 末尾提取安全纯文件名（先剥离查询参数与锚点）
   let targetName = rawName ? basename(rawName) : '';
   if (!targetName && rawUri) {
-    const tail = rawUri.split('/').pop() || '';
+    const cleanUri = rawUri.split(/[?#]/)[0] || '';
+    const tail = cleanUri.split('/').pop() || '';
     try {
       targetName = decodeURIComponent(tail);
     } catch {

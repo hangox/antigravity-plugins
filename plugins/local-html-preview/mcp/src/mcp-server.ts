@@ -41,6 +41,7 @@ import {
   type PreviewHttpHandle,
 } from './preview-http.ts';
 import {
+  HTML_FILE_VIEWER_EXTENSIONS,
   buildHtmlFileRecord,
   computePreviewFingerprint,
   findHtmlCandidatesInBrainDir,
@@ -50,6 +51,7 @@ import {
   isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
+  isSameFilename,
   readHtmlSourceSafely,
   resolveInputPath,
   resolveRealPathSafely,
@@ -58,7 +60,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.4.4';
+const SERVER_VERSION = '2.4.5';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -544,7 +546,7 @@ export async function createPreviewMcpRuntime(
             {
               type: 'file',
               title: 'Local HTML Preview',
-              extensions: ['.html', '.htm'],
+              extensions: HTML_FILE_VIEWER_EXTENSIONS,
             },
           ],
         },
@@ -653,7 +655,7 @@ export async function createPreviewMcpRuntime(
         (item): item is string => typeof item === 'string' && item.trim().length > 0
       );
       for (const recentFile of recentCandidates) {
-        if (basename(recentFile) === targetName) {
+        if (isSameFilename(basename(recentFile), targetName)) {
           const hit = await tryMatchAndOpen(recentFile);
           if (hit) return hit;
         }
@@ -672,7 +674,7 @@ export async function createPreviewMcpRuntime(
       const knownRoots = await getKnownRoots();
       const scanned = scanHtmlFiles(knownRoots);
       const workspaceCandidates = scanned.filter(
-        (item) => item.name === targetName && item.size === targetSize
+        (item) => isSameFilename(item.name, targetName) && item.size === targetSize
       );
       for (const item of workspaceCandidates) {
         const hit = await tryMatchAndOpen(item.path, knownRoots);
@@ -791,7 +793,7 @@ export async function createPreviewMcpRuntime(
         (item): item is string => typeof item === 'string' && item.trim().length > 0
       );
       for (const recentFile of recentCandidates) {
-        if (basename(recentFile) === targetName) {
+        if (isSameFilename(basename(recentFile), targetName)) {
           const hit = await tryOpenByStat(recentFile);
           if (hit) return hit;
         }
@@ -810,15 +812,15 @@ export async function createPreviewMcpRuntime(
       const knownRoots = await getKnownRoots();
       const scanned = scanHtmlFiles(knownRoots);
       const workspaceCandidates = scanned.filter(
-        (item) => item.name === targetName && (targetSize === undefined || item.size === targetSize)
+        (item) => isSameFilename(item.name, targetName) && (targetSize === undefined || item.size === targetSize)
       );
       for (const item of workspaceCandidates) {
         const hit = await tryOpenByStat(item.path, knownRoots);
         if (hit) return hit;
       }
 
-      // 第 3 层：兜底扫描 Antigravity 对话产物目录（brain）
-      if (brainDir && targetSize !== undefined) {
+      // 第 3 层：兜底扫描 Antigravity 对话产物目录（brain，支持无 targetSize）
+      if (brainDir) {
         const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
         for (const candidate of brainCandidates) {
           const hit = await tryOpenByStat(candidate, []);

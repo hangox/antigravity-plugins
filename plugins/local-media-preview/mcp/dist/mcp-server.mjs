@@ -35099,8 +35099,8 @@ var GENERIC_ARTIFACT_DIRS = new Set([
   "exports",
   "renders"
 ]);
-var VIDEO_EXTS = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
-var AUDIO_EXTS = [".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"];
+var VIDEO_EXTS = [".mp4", ".mov", ".webm", ".m4v", ".mkv", ".ogv"];
+var AUDIO_EXTS = [".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"];
 var SUPPORTED_MEDIA_EXTS = new Set([...VIDEO_EXTS, ...AUDIO_EXTS]);
 var FILE_VIEWER_EXTENSIONS = [
   ...VIDEO_EXTS,
@@ -35115,12 +35115,14 @@ var MEDIA_MIME_TYPES = {
   ".mov": "video/mp4",
   ".webm": "video/webm",
   ".mkv": "video/x-matroska",
+  ".ogv": "video/ogg",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".m4a": "audio/mp4",
   ".aac": "audio/aac",
   ".flac": "audio/flac",
-  ".ogg": "audio/ogg"
+  ".ogg": "audio/ogg",
+  ".opus": "audio/ogg"
 };
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -35220,28 +35222,50 @@ function resolveRealPathSafely(targetPath) {
     return resolve(targetPath);
   }
 }
+function stripOuterQuotes(input2) {
+  if (input2.length >= 2) {
+    const first = input2[0];
+    const last = input2[input2.length - 1];
+    if (first === '"' && last === '"' || first === "'" && last === "'") {
+      return input2.slice(1, -1).trim();
+    }
+  }
+  return input2;
+}
 function resolveInputPath(rawInput) {
-  const trimmed = rawInput.trim();
+  const trimmed = stripOuterQuotes(rawInput.trim());
   if (!trimmed) {
     return null;
   }
-  if (trimmed.toLowerCase().startsWith("file://")) {
+  if (/^file:\/\//i.test(trimmed)) {
     try {
       return resolve(fileURLToPath(trimmed));
     } catch {
       return null;
     }
   }
-  if (trimmed === "~") {
-    return homedir();
+  const expandHome = (p) => {
+    if (p === "~")
+      return homedir();
+    if (p.startsWith("~/"))
+      return join2(homedir(), p.slice(2));
+    return p;
+  };
+  const expanded = expandHome(trimmed);
+  if (!isAbsolute(expanded)) {
+    return null;
   }
-  if (trimmed.startsWith("~/")) {
-    return resolve(join2(homedir(), trimmed.slice(2)));
+  const resolved = resolve(expanded);
+  if (!existsSync2(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
+    const unescaped = expandHome(trimmed.replace(/\\([ \t'"()&;])/g, "$1"));
+    if (isAbsolute(unescaped)) {
+      const resolvedUnescaped = resolve(unescaped);
+      if (existsSync2(resolvedUnescaped)) {
+        return resolvedUnescaped;
+      }
+    }
   }
-  if (isAbsolute(trimmed)) {
-    return resolve(trimmed);
-  }
-  return null;
+  return resolved;
 }
 function isPathInsideRoot(candidatePath, rootDir) {
   const absCandidate = resolve(candidatePath);
@@ -35816,7 +35840,16 @@ function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    pushHit(toMediaCandidate(join2(convDir, ".user_uploaded", targetName), "brain"));
+    const uploadedDir = join2(convDir, ".user_uploaded");
+    if (existsSync2(uploadedDir)) {
+      try {
+        for (const entry of readdirSync2(uploadedDir, { withFileTypes: true })) {
+          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+            pushHit(toMediaCandidate(join2(uploadedDir, entry.name), "brain"));
+          }
+        }
+      } catch {}
+    }
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
@@ -35885,7 +35918,8 @@ async function resolveMediaCandidates(params) {
   }
   let targetName = rawName ? basename2(rawName) : "";
   if (!targetName && rawUri) {
-    const tail = rawUri.split("/").pop() || "";
+    const cleanUri = rawUri.split(/[?#]/)[0] || "";
+    const tail = cleanUri.split("/").pop() || "";
     try {
       targetName = decodeURIComponent(tail);
     } catch {
@@ -36083,7 +36117,7 @@ async function openInExternalPlayer(absFilePath, options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-media-preview";
-var SERVER_VERSION = "1.0.2";
+var SERVER_VERSION = "1.0.3";
 var APP_URI = "ui://local-media-preview/app.html";
 var ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 function parseDataDirArg(argv) {

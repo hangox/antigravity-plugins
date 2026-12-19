@@ -296,33 +296,66 @@ export function isPathAllowed(absPath: string): boolean {
   return true;
 }
 
-/** 将普通路径、~ 路径或 file:// URI 统一规范化为本地绝对路径 */
+/** 归一化单引号/双引号包裹的本地路径（剥离成对首尾引号） */
+function stripOuterQuotes(input: string): string {
+  if (input.length >= 2) {
+    const first = input[0];
+    const last = input[input.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return input.slice(1, -1).trim();
+    }
+  }
+  return input;
+}
+
+/** 将普通路径、~ 路径、带引号/转义空格路径或 file:// URI 统一规范化为本地绝对路径 */
 export function resolveInputPath(rawInput: string): string | null {
   if (typeof rawInput !== 'string') {
     return null;
   }
-  const trimmed = rawInput.trim();
+  const trimmed = stripOuterQuotes(rawInput.trim());
   if (!trimmed || trimmed.includes('\0')) {
     return null;
   }
 
-  let fsPath = trimmed;
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      fsPath = fileURLToPath(trimmed);
+      const fsPath = fileURLToPath(trimmed);
+      return isAbsolute(fsPath) ? resolve(fsPath) : null;
     } catch {
       return null;
     }
-  } else if (trimmed === '~') {
-    fsPath = homedir();
-  } else if (trimmed.startsWith('~/')) {
-    fsPath = join(homedir(), trimmed.slice(2));
   }
 
-  if (!isAbsolute(fsPath)) {
+  const expandHome = (p: string): string => {
+    if (p === '~') return homedir();
+    if (p.startsWith('~/')) return join(homedir(), p.slice(2));
+    return p;
+  };
+
+  const expanded = expandHome(trimmed);
+  if (!isAbsolute(expanded)) {
     return null;
   }
-  return resolve(fsPath);
+  const resolved = resolve(expanded);
+  if (!existsSync(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
+    const unescaped = expandHome(trimmed.replace(/\\([ \t'"()&;])/g, '$1'));
+    if (isAbsolute(unescaped)) {
+      const resolvedUnescaped = resolve(unescaped);
+      if (existsSync(resolvedUnescaped)) {
+        return resolvedUnescaped;
+      }
+    }
+  }
+  return resolved;
+}
+
+/** 暴露给宿主文件查看器注册的 HTML 扩展名清单（同时覆盖小写与大写） */
+export const HTML_FILE_VIEWER_EXTENSIONS: string[] = ['.html', '.htm', '.HTML', '.HTM'];
+
+/** 比较文件名是否相等（Unicode NFC 归一化 + 忽略大小写） */
+export function isSameFilename(a: string, b: string): boolean {
+  return a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 }
 
 /** 判断文件名是否为 HTML 文件 */
@@ -648,19 +681,23 @@ export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint 
 }
 
 /**
- * 在 Antigravity 对话产物目录（brain）中按文件名与字节大小快速查找候选 HTML 文件。
- * 一级会话目录按 mtime 降序排列，确保最近活跃对话优先命中。
+ * 在 Antigravity 对话产物目录（brain）中按文件名与可选字节大小快速查找候选 HTML 文件。
+ * 一级会话目录按 mtime 降序排列，并优先直查每个会话的 .user_uploaded 目录。
  */
 export function findHtmlCandidatesInBrainDir(
   brainDir: string,
   targetName: string,
-  targetSize: number,
+  targetSize?: number,
   maxDepth = 5
 ): string[] {
   const MAX_HITS = 200;
-  if (!brainDir || !targetName || targetSize < 0) {
+  if (!brainDir || !targetName || (targetSize !== undefined && targetSize < 0)) {
     return [];
   }
+  const hasTargetSize = typeof targetSize === 'number' && Number.isFinite(targetSize) && targetSize >= 0;
+  const isIgnoredInBrain = (dirName: string): boolean =>
+    dirName !== '.user_uploaded' && IGNORED_DIR_NAMES.has(dirName);
+
   const absBrainDir = resolve(brainDir);
   if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
     return [];
@@ -713,6 +750,25 @@ export function findHtmlCandidatesInBrainDir(
   const seenFiles = new Set<string>();
   const visitedDirs = new Set<string>();
 
+  const pushMatchedFile = (filePath: string): void => {
+    if (hits.length >= MAX_HITS || !isPathAllowed(filePath)) {
+      return;
+    }
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile() || (hasTargetSize && st.size !== targetSize)) {
+        return;
+      }
+      const realFile = resolveRealPathSafely(filePath);
+      if (!seenFiles.has(realFile)) {
+        seenFiles.add(realFile);
+        hits.push(filePath);
+      }
+    } catch {
+      // 忽略无法 stat 的文件
+    }
+  };
+
   const walkConvDir = (dirPath: string, convRoot: string, depth: number): void => {
     if (depth > maxDepth || hits.length >= MAX_HITS) {
       return;
@@ -745,15 +801,11 @@ export function findHtmlCandidatesInBrainDir(
           }
           const st = statSync(entryPath);
           if (st.isDirectory()) {
-            if (!IGNORED_DIR_NAMES.has(entry.name)) {
+            if (!isIgnoredInBrain(entry.name)) {
               walkConvDir(entryPath, convRoot, depth + 1);
             }
-          } else if (st.isFile() && entry.name === targetName && st.size === targetSize) {
-            const realFile = resolveRealPathSafely(entryPath);
-            if (!seenFiles.has(realFile)) {
-              seenFiles.add(realFile);
-              hits.push(entryPath);
-            }
+          } else if (st.isFile() && isSameFilename(entry.name, targetName)) {
+            pushMatchedFile(entryPath);
           }
         } catch {
           // 忽略损坏的符号链接
@@ -762,25 +814,11 @@ export function findHtmlCandidatesInBrainDir(
       }
 
       if (entry.isDirectory()) {
-        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+        if (!isIgnoredInBrain(entry.name)) {
           walkConvDir(entryPath, convRoot, depth + 1);
         }
-      } else if (entry.isFile() && entry.name === targetName) {
-        try {
-          if (!isPathAllowed(entryPath)) {
-            continue;
-          }
-          const st = statSync(entryPath);
-          if (st.isFile() && st.size === targetSize) {
-            const realFile = resolveRealPathSafely(entryPath);
-            if (!seenFiles.has(realFile)) {
-              seenFiles.add(realFile);
-              hits.push(entryPath);
-            }
-          }
-        } catch {
-          // 忽略无法 stat 的文件
-        }
+      } else if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+        pushMatchedFile(entryPath);
       }
     }
   };
@@ -788,6 +826,19 @@ export function findHtmlCandidatesInBrainDir(
   for (const conv of convDirs) {
     if (hits.length >= MAX_HITS) {
       break;
+    }
+    // 优先直查该会话的 .user_uploaded 目录（读取目录项以保留磁盘真实大小写文件名）
+    const uploadedDir = join(conv.path, '.user_uploaded');
+    if (existsSync(uploadedDir)) {
+      try {
+        for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
+          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+            pushMatchedFile(join(uploadedDir, entry.name));
+          }
+        }
+      } catch {
+        // 忽略无权访问的 .user_uploaded 目录
+      }
     }
     walkConvDir(conv.path, conv.path, 0);
   }
@@ -811,7 +862,7 @@ export async function findHtmlCandidatesViaSpotlight(
     return [];
   }
   const escaped = targetName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const query = `kMDItemFSName == "${escaped}"`;
+  const query = `kMDItemFSName == "${escaped}"c`;
   try {
     const { stdout } = await execFileAsync('mdfind', [query], {
       encoding: 'utf-8',
@@ -825,7 +876,7 @@ export async function findHtmlCandidatesViaSpotlight(
       if (!candidate || !isHtmlFilename(candidate) || !isPathAllowed(candidate)) {
         continue;
       }
-      if (basename(candidate) !== targetName) {
+      if (!isSameFilename(basename(candidate), targetName)) {
         continue;
       }
       try {

@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP App 前端脚本 (v1.0.2)
+ * Local Media Preview MCP App 前端脚本 (v1.0.3)
  * - IINA + Frame.io 审片级全自绘播放界面，支持视频与音频（Web Audio 动态频谱）
  * - 默认跳过 readServerResource，通过 127.0.0.1 HTTP Range 服务秒开 >200MB 文件
  * - 支持按项目记忆静音/音量/倍速、逐帧进退、截帧落盘/复制以及时间码批注 pill 同步
@@ -1401,13 +1401,32 @@ async function tryFallbackReadSmallFile(): Promise<void> {
     }
 
     const name = state.incomingName || 'media.mp4';
-    const isAudio = /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(name);
-    // QuickTime .mov 与 MP4 同属 ISO BMFF，宿主常标为 application/octet-stream 或 video/quicktime，统一规范为 video/mp4
+    const isAudio = /\.(mp3|wav|m4a|aac|flac|ogg|opus)$/i.test(name);
+    // 将宿主返回的空 MIME、application/octet-stream 或 Chromium 兼容性差的 MIME 按扩展名规范化
+    const fallbackMimeMap: Record<string, string> = {
+      '.mp4': 'video/mp4',
+      '.m4v': 'video/mp4',
+      '.mov': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mkv': 'video/x-matroska',
+      '.ogv': 'video/ogg',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.m4a': 'audio/mp4',
+      '.aac': 'audio/aac',
+      '.flac': 'audio/flac',
+      '.ogg': 'audio/ogg',
+      '.opus': 'audio/ogg',
+    };
     if (
+      !mime ||
+      mime === 'application/octet-stream' ||
       mime === 'video/quicktime' ||
-      (/\.mov$/i.test(name) && (!mime || mime === 'application/octet-stream'))
+      mime === 'audio/opus'
     ) {
-      mime = 'video/mp4';
+      const extMatch = /\.([a-z0-9]+)$/i.exec(name);
+      const extKey = extMatch ? `.${extMatch[1].toLowerCase()}` : '';
+      mime = fallbackMimeMap[extKey] ?? (mime === 'video/quicktime' ? 'video/mp4' : mime === 'audio/opus' ? 'audio/ogg' : 'video/mp4');
     }
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
     applyLoadedMedia(

@@ -3,7 +3,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterAll, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -21,13 +21,15 @@ import {
   computeHtmlPriority,
   computePreviewFingerprint,
   extractMaxParentRelativeDepth,
+  findHtmlCandidatesInBrainDir,
   inferProjectMountRoot,
   isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
+  resolveInputPath,
   scanHtmlFiles,
 } from './scanner.ts';
-import { MountRegistry } from './preview-http.ts';
+import { MountRegistry, resolveSiteAssetPath } from './preview-http.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_ROOT = resolve(__dirname, '..');
@@ -229,6 +231,59 @@ describe('HTML 重写与桥接注入单元测试', () => {
     expect(isOverlyBroadMountRoot(inferredDeep)).toBe(false);
     expect(inferredDeep).toBe(plainProj);
   });
+
+  test('resolveInputPath 支持首尾引号与转义空格', () => {
+    const dir = createTempDir('lhp-quote-');
+    const spacedFile = join(dir, 'my report file.html');
+    writeFileSync(spacedFile, '<title>Spaced</title>');
+
+    expect(resolveInputPath(`"${spacedFile}"`)).toBe(resolve(spacedFile));
+    expect(resolveInputPath(`'${spacedFile}'`)).toBe(resolve(spacedFile));
+    expect(resolveInputPath(spacedFile.replace(/ /g, '\\ '))).toBe(resolve(spacedFile));
+  });
+
+  test('findHtmlCandidatesInBrainDir 支持无 targetSize 且大小写不敏感命中最新 .user_uploaded', () => {
+    const brain = createTempDir('lhp-brain-');
+    const oldConv = join(brain, 'old-conv');
+    const newConv = join(brain, 'new-conv');
+    mkdirSync(join(oldConv, '.user_uploaded'), { recursive: true });
+    mkdirSync(join(newConv, '.user_uploaded'), { recursive: true });
+
+    const oldTime = new Date(Date.now() - 120_000);
+    const newTime = new Date();
+    const target = join(newConv, '.user_uploaded', 'REPORT.HTML');
+    writeFileSync(target, '<h1>uploaded</h1>');
+    utimesSync(oldConv, oldTime, oldTime);
+    utimesSync(target, newTime, newTime);
+    utimesSync(newConv, newTime, newTime);
+
+    const hits = findHtmlCandidatesInBrainDir(brain, 'report.html');
+    expect(hits).toEqual([target]);
+  });
+
+  test('resolveSiteAssetPath 为 .mov 返回 video/mp4、为 .opus 返回 audio/ogg', () => {
+    const root = createTempDir('lhp-mime-');
+    const movFile = join(root, 'clip.mov');
+    const opusFile = join(root, 'voice.opus');
+    writeFileSync(movFile, 'mov');
+    writeFileSync(opusFile, 'opus');
+
+    const registry = new MountRegistry();
+    const mounted = registry.mount(root);
+    expect(mounted).not.toBeNull();
+
+    const movRes = resolveSiteAssetPath(registry, `/site/${mounted!.mountId}/clip.mov`);
+    expect(movRes.ok).toBe(true);
+    if (movRes.ok) {
+      expect(movRes.contentType).toBe('video/mp4');
+    }
+
+    const opusRes = resolveSiteAssetPath(registry, `/site/${mounted!.mountId}/voice.opus`);
+    expect(opusRes.ok).toBe(true);
+    if (opusRes.ok) {
+      expect(opusRes.contentType).toBe('audio/ogg');
+    }
+  });
 });
 
 describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
@@ -390,7 +445,7 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(fvEntry).toEqual({
         type: 'file',
         title: 'Local HTML Preview',
-        extensions: ['.html', '.htm'],
+        extensions: ['.html', '.htm', '.HTML', '.HTM'],
       });
 
       // 3. 验证 resources/list 与 resources/read

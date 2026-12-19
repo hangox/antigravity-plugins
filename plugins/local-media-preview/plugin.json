@@ -1,7 +1,7 @@
 {
   "name": "local-media-preview",
   "displayName": "反重力影音预览",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
   "logo": "assets/logo.svg",
   "author": {
