@@ -26,6 +26,7 @@ import {
   detectProjectForFile,
   isPathAllowed,
   listOpenWithApps,
+  listSiblingMediaFiles,
   loadPersistedState,
   openInExternalPlayer,
   parseByteRange,
@@ -210,17 +211,22 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
       const unauthRes = await rawHttpRequest(baseUrl);
       expect(unauthRes.status).toBe(401);
 
-      // HEAD -> 200 + Accept-Ranges + 精确 Content-Length + CORS
+      // HEAD -> 200 + Accept-Ranges + 精确 Content-Length + CORS + 缓存头
       const headRes = await rawHttpRequest(authedUrl, { method: 'HEAD' });
       expect(headRes.status).toBe(200);
       expect(headRes.headers['accept-ranges']).toBe('bytes');
       expect(headRes.headers['content-length']).toBe(String(expectedSize));
       expect(headRes.headers['access-control-allow-origin']).toBe('*');
+      expect(headRes.headers['cache-control']).toBe('private, max-age=300');
+      expect(typeof headRes.headers['etag']).toBe('string');
+      expect(String(headRes.headers['etag'])).toContain(info.fileId);
       expect(headRes.body.byteLength).toBe(0);
 
       // 首段与中段 Range 206
       const firstRes = await rawHttpRequest(authedUrl, { headers: { Range: 'bytes=0-1023' } });
       expect(firstRes.status).toBe(206);
+      expect(firstRes.headers['cache-control']).toBe('private, max-age=300');
+      expect(String(firstRes.headers['etag'])).toContain(info.fileId);
       expect(firstRes.body.equals(readFileSlice(videoFile, 0, 1024))).toBe(true);
 
       const midOffset = 1024 * 1024;
@@ -299,13 +305,20 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
     utimesSync(newRootFile, newTime, newTime);
 
     if (isRealVideo && hasCommand('ffprobe')) {
+      const t0 = performance.now();
       const meta = await probeMediaMetadata(newRootFile);
+      const coldMs = performance.now() - t0;
+      const t1 = performance.now();
+      const cachedMeta = await probeMediaMetadata(newRootFile);
+      const warmMs = performance.now() - t1;
       expect(meta).not.toBeNull();
       expect(meta?.width).toBe(320);
       expect(meta?.height).toBe(180);
       expect(meta?.hasAudio).toBe(true);
       expect(meta?.fps).toBeGreaterThan(29);
       expect(meta?.fps).toBeLessThan(31);
+      expect(cachedMeta).toEqual(meta);
+      expect(warmMs).toBeLessThan(Math.max(5, coldMs));
     }
 
     // 1. 隐藏目录 .tmp 下同名文件可被命中
@@ -329,17 +342,36 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
       enableSpotlight: false,
       includeFallbackRoots: false,
     });
-    // 3. 命中 recentFiles 时跳过慢速回退扫描，直接返回 recent 策略
+    // 3. 命中 recentFiles（含同目录兄弟文件）时短路返回，不混入 brainDir 或 roots 同名旧文件
+    const recentSibling = join(dirname(newRootFile), 'sibling-sample.mp3');
+    writeFileSync(recentSibling, Buffer.alloc(256, 0x77));
     const recentHit = await resolveMediaCandidates({
       fileName: 'sample.mp4',
       resourceUri: 'antigravity-file://uuid/sample.mp4',
-      recentFiles: [newRootFile],
+      recentFiles: [recentSibling],
+      roots: [workspaceDir],
+      brainDir,
       enableSpotlight: false,
       includeFallbackRoots: true,
     });
     expect(recentHit.bestPath).toBe(realpathSync(newRootFile));
     expect(recentHit.strategy).toBe('recent');
     expect(recentHit.candidates.length).toBe(1);
+
+    // listSiblingMediaFiles 仅返回同目录音视频且按自然序排序
+    writeFileSync(join(dirname(newRootFile), 'notes.txt'), 'ignore me');
+    const track10 = join(dirname(newRootFile), 'track-10.mp3');
+    const track2 = join(dirname(newRootFile), 'track-2.mp3');
+    writeFileSync(track10, Buffer.alloc(128));
+    writeFileSync(track2, Buffer.alloc(128));
+    const siblings = listSiblingMediaFiles(newRootFile);
+    expect(siblings.map((s) => s.name)).toEqual([
+      'sample.mp4',
+      'sibling-sample.mp3',
+      'track-2.mp3',
+      'track-10.mp3',
+    ]);
+    expect(siblings.some((s) => s.name === 'notes.txt')).toBe(false);
 
     // 4. 文件名大小写差异（磁盘 IMG_001.MOV、传入 img_001.mov）可命中
     const upperMovPath = join(workspaceDir, 'IMG_001.MOV');
@@ -424,11 +456,13 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
   });
 });
 
-describe('MCP stdio 端到端测试 (v1.0.1)', () => {
-  test('工具元数据、音频记忆跨重启持久化、截帧落盘与 file:// 预览链路', async () => {
+describe('MCP stdio 端到端测试', () => {
+  test('工具元数据、视频进度与音频偏好跨重启恢复、截帧落盘与 file:// 预览链路', async () => {
     const dataDir = createTempDir('lmp-e2e-data-');
     const mediaDir = createTempDir('lmp-e2e-media-');
     const samplePath = join(mediaDir, 'demo-clip.mp4');
+    const siblingPath = join(mediaDir, 'demo-2.mp3');
+    writeFileSync(siblingPath, Buffer.alloc(256, 0x33));
     const { isRealVideo } = createSampleMp4(samplePath);
 
     const connectClient = async () => {
@@ -540,16 +574,40 @@ describe('MCP stdio 端到端测试 (v1.0.1)', () => {
         mode: string;
         mediaOrigin: string;
         token: string;
-        currentFile: { path: string; size: number } | null;
+        currentFile: { path: string; size: number; mtimeMs: number; resumeTimeSec: number } | null;
         mediaMeta: { width: number; height: number; hasAudio: boolean } | null;
+        siblings: Array<{ path: string; name: string; kind: string }>;
         streamUrl: string;
       };
       expect(sc.mode).toBe('file_viewer');
       expect(sc.currentFile?.path).toBe(realpathSync(samplePath));
+      expect(sc.currentFile?.resumeTimeSec).toBe(0);
+      const progress = new URL(sc.mediaOrigin + sc.streamUrl + '/progress');
+      progress.search = new URLSearchParams({
+        token: sc.token,
+        v: String(sc.currentFile!.mtimeMs),
+        size: String(sc.currentFile!.size),
+        seconds: '0.625',
+        updatedAt: String(Date.now()),
+      }).toString();
+      expect((await rawHttpRequest(progress.href, { method: 'POST' })).status).toBe(200);
+      expect(sc.siblings.map((s) => s.name)).toEqual(['demo-2.mp3', 'demo-clip.mp4']);
       if (isRealVideo && hasCommand('ffprobe')) {
         expect(sc.mediaMeta?.width).toBe(320);
         expect(sc.mediaMeta?.hasAudio).toBe(true);
       }
+
+      const openSiblingRes = await client.callTool({
+        name: 'app_open_media',
+        arguments: { filePath: siblingPath },
+      });
+      const openSiblingSc = openSiblingRes.structuredContent as {
+        fileInfo: { path: string };
+        siblings: Array<{ path: string; name: string; kind: string }>;
+      };
+      expect(openSiblingSc.fileInfo.path).toBe(realpathSync(siblingPath));
+      expect(openSiblingSc.fileInfo).not.toHaveProperty('resumeTimeSec');
+      expect(openSiblingSc.siblings.map((s) => s.name)).toEqual(['demo-2.mp3', 'demo-clip.mp4']);
 
       const streamRes = await rawHttpRequest(
         `${sc.mediaOrigin}${sc.streamUrl}?token=${encodeURIComponent(sc.token)}`,
@@ -571,7 +629,23 @@ describe('MCP stdio 端到端测试 (v1.0.1)', () => {
       await client.close();
     }
 
-    // 6. 重启校验 state.json 跨重启持久化恢复
+    // 6. 新进程和新流令牌下，辅助面板、手动切换和文件查看器都能恢复同一进度。
+    const restarted = await connectClient();
+    try {
+      const preview = await restarted.callTool({ name: 'preview_media', arguments: { filePath: samplePath } });
+      expect(preview.structuredContent?.currentFile).toMatchObject({ resumeTimeSec: 0.625 });
+      const manual = await restarted.callTool({ name: 'app_open_media', arguments: { filePath: samplePath } });
+      expect(manual.structuredContent?.fileInfo).toMatchObject({ resumeTimeSec: 0.625 });
+      const view = await restarted.callTool({
+        name: 'view_media_file',
+        arguments: { file: { name: 'demo-clip.mp4', resourceUri: pathToFileURL(samplePath).href } },
+      });
+      expect(view.structuredContent?.currentFile).toMatchObject({ resumeTimeSec: 0.625 });
+    } finally {
+      await restarted.close();
+    }
+
+    // 7. 校验 state.json 中原有的偏好仍然保留
     const state = loadPersistedState(join(dataDir, 'state.json'));
     const prefA = resolveEffectiveAudioPref(state, { projectKey: '/mock/proj-a', projectName: '项目A' });
     const prefB = resolveEffectiveAudioPref(state, { projectKey: '/mock/proj-b', projectName: '项目B' });
@@ -585,5 +659,5 @@ describe('MCP stdio 端到端测试 (v1.0.1)', () => {
     const prefGlobal = resolveEffectiveAudioPref(reloaded, { projectKey: '/mock/proj-b', projectName: '项目B' });
     expect(prefGlobal.inheritedFrom).toBe('global');
     expect(prefGlobal.muted).toBe(false);
-  });
+  }, 15_000);
 });

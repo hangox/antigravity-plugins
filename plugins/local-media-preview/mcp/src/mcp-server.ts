@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP Server (v1.0.3)
+ * Local Media Preview MCP Server
  * - 通过 stdio 提供 MCP 工具与 ui://local-media-preview/app.html MCP App 视图资源
  * - 内置只监听 127.0.0.1 的 HTTP Range 流媒体服务（/media/<fileId>，含 CORS），绕过宿主 200MB 限制
  * - 支持音视频全格式预览、按项目记忆声音/音量/倍速、ffprobe 规格探测、截帧落盘与系统剪贴板复制
@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { copyPngToClipboard, parsePngBase64, saveFramePng } from './frame-capture.ts';
+import { VideoProgressStore } from './video-progress.ts';
 import {
   FILE_VIEWER_EXTENSIONS,
   MAX_RECENT_FILES,
@@ -27,6 +28,7 @@ import {
   detectProjectForFile,
   isPathAllowed,
   listOpenWithApps,
+  listSiblingMediaFiles,
   loadPersistedState,
   openInExternalPlayer,
   probeMediaMetadata,
@@ -43,10 +45,11 @@ import {
   type OpenExternalOptions,
   type PersistedState,
   type ProjectInfo,
+  type SiblingMediaItem,
 } from './media-http.ts';
 
 const SERVER_NAME = 'local-media-preview';
-const SERVER_VERSION = '1.0.3';
+const SERVER_VERSION = '1.0.5';
 const APP_URI = 'ui://local-media-preview/app.html';
 const ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 
@@ -130,6 +133,7 @@ interface BuiltMediaPayload {
   mediaMeta: MediaMetadata | null;
   projectInfo: ProjectInfo;
   audioPref: EffectiveAudioPref;
+  siblings: SiblingMediaItem[];
 }
 
 /** 创建 MCP Server 与内置 HTTP Range 流媒体服务 */
@@ -150,12 +154,15 @@ export async function createMediaMcpRuntime(
   const enableSpotlight = options.enableSpotlight ?? true;
   const includeFallbackRoots = options.includeFallbackRoots ?? true;
 
+  const videoProgress = new VideoProgressStore(join(dataDir, 'video-progress.json'));
   const mediaHttp = await startMediaHttpServer({
+    videoProgress,
     port: options.mediaPort ?? 0,
     token: options.mediaToken,
   });
 
   let state: PersistedState = loadPersistedState(statePath);
+  let cachedUiHtml: { path: string; mtimeMs: number; size: number; html: string } | null = null;
 
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -198,14 +205,22 @@ export async function createMediaMcpRuntime(
     const fileInfo = mediaHttp.registry.register(filePath);
     const projectInfo = detectProjectForFile(fileInfo.path, knownRoots);
     const mediaMeta = await probeMediaMetadata(fileInfo.path);
+    const siblings = listSiblingMediaFiles(fileInfo.path);
 
-    state.lastFile = fileInfo.path;
-    state.recentFiles = pushRecentUnique(state.recentFiles, fileInfo.path, MAX_RECENT_FILES);
-    state.recentRoots = pushRecentUnique(state.recentRoots, projectInfo.projectKey, MAX_RECENT_ROOTS);
-    savePersistedState(statePath, state);
+    const stateChanged =
+      state.lastFile !== fileInfo.path ||
+      state.recentFiles[0] !== fileInfo.path ||
+      state.recentRoots[0] !== projectInfo.projectKey;
+    if (stateChanged) {
+      state.lastFile = fileInfo.path;
+      state.recentFiles = pushRecentUnique(state.recentFiles, fileInfo.path, MAX_RECENT_FILES);
+      state.recentRoots = pushRecentUnique(state.recentRoots, projectInfo.projectKey, MAX_RECENT_ROOTS);
+      savePersistedState(statePath, state);
+    }
 
     const audioPref = resolveEffectiveAudioPref(state, projectInfo);
-    return { fileInfo, mediaMeta, projectInfo, audioPref };
+    if (fileInfo.kind === 'video') fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
+    return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
   }
 
   // 1. 注册 MCP App 单文件 HTML UI 资源（CSP 放行本地 HTTP Range 服务并申请剪贴板权限）
@@ -234,13 +249,26 @@ export async function createMediaMcpRuntime(
       if (!existsSync(uiHtmlPath)) {
         throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
       }
-      const html = readFileSync(uiHtmlPath, 'utf-8');
+      const st = statSync(uiHtmlPath);
+      if (
+        !cachedUiHtml ||
+        cachedUiHtml.path !== uiHtmlPath ||
+        cachedUiHtml.mtimeMs !== st.mtimeMs ||
+        cachedUiHtml.size !== st.size
+      ) {
+        cachedUiHtml = {
+          path: uiHtmlPath,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          html: readFileSync(uiHtmlPath, 'utf-8'),
+        };
+      }
       return {
         contents: [
           {
             uri: APP_URI,
             mimeType: RESOURCE_MIME_TYPE,
-            text: html,
+            text: cachedUiHtml.html,
             _meta: { ui: uiResourceMeta },
           },
         ],
@@ -331,6 +359,7 @@ export async function createMediaMcpRuntime(
           audioPref: payload?.audioPref ?? { ...state.globalAudioPref, inheritedFrom: 'global' },
           audioScope: state.audioScope,
           projectPrefs: state.projectPrefs,
+          siblings: payload?.siblings ?? [],
           streamUrl: payload?.fileInfo.streamUrl ?? '',
           error: errorMessage || undefined,
           debugLogPath,
@@ -426,6 +455,7 @@ export async function createMediaMcpRuntime(
           audioPref: payload?.audioPref ?? { ...state.globalAudioPref, inheritedFrom: 'global' },
           audioScope: state.audioScope,
           projectPrefs: state.projectPrefs,
+          siblings: payload?.siblings ?? [],
           streamUrl: payload?.fileInfo.streamUrl ?? '',
           debugLogPath,
           state,
@@ -473,6 +503,7 @@ export async function createMediaMcpRuntime(
           audioPref: payload.audioPref,
           audioScope: state.audioScope,
           projectPrefs: state.projectPrefs,
+          siblings: payload.siblings,
           streamUrl: payload.fileInfo.streamUrl,
           state,
         },

@@ -12,7 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EgoBridge, type EgoSpaceInfo, type WorkerClient } from './ego-bridge.ts';
@@ -239,6 +239,142 @@ describe('EgoBridge 安全红线与推帧', () => {
       await bridge.destroy();
     }
   });
+
+  it('手动 selectSpace 不会被旧 desiredSpaceName 弹回且会清空旧帧', async () => {
+    const spacesRef = {
+      current: [
+        { id: 1, name: 'A', ownership: 'agent' },
+        { id: 2, name: 'B', ownership: 'agent' },
+      ] as EgoSpaceInfo[],
+    };
+    const mock = createMockWorker(spacesRef);
+    const bridge = new EgoBridge({
+      workerFactory: async () => mock.worker,
+      focusEgoFn: async () => {},
+      pipSupported: true,
+    });
+
+    try {
+      bridge.setPreferredSpaceName('A');
+      await bridge.refreshSpaces();
+      expect(bridge.getState().activeSpaceId).toBe(1);
+      expect(bridge.getState().followMode).toBe('auto');
+
+      // 先抓一帧给 A
+      const ok = await bridge.captureNow();
+      expect(ok).toBe(true);
+      expect(bridge.getLatestFrame()).not.toBeNull();
+
+      // 手动切到 B：应进入 pinned、清空旧帧，且后续轮询不会被 A 弹回
+      bridge.selectSpace(2);
+      expect(bridge.getState().activeSpaceId).toBe(2);
+      expect(bridge.getState().followMode).toBe('pinned');
+      expect(bridge.getLatestFrame()).toBeNull();
+
+      for (let i = 0; i < 3; i += 1) {
+        const st = await bridge.refreshSpaces();
+        expect(st.activeSpaceId).toBe(2);
+        expect(st.activeSpaceName).toBe('B');
+        expect(st.followMode).toBe('pinned');
+      }
+    } finally {
+      await bridge.destroy();
+    }
+  });
+
+  it('自动跟随优先活跃 agent 空间并响应新空间，锁定后不跳走', async () => {
+    const spacesRef = {
+      current: [{ id: 10, name: '历史接管', ownership: 'agentDelegatedToUser' }] as EgoSpaceInfo[],
+    };
+    const mock = createMockWorker(spacesRef);
+    const bridge = new EgoBridge({
+      workerFactory: async () => mock.worker,
+      focusEgoFn: async () => {},
+      pipSupported: true,
+    });
+
+    try {
+      // 只有历史接管空间时暂时停留
+      expect((await bridge.refreshSpaces()).activeSpaceId).toBe(10);
+
+      // 一旦出现活跃 agent 空间，应立即切过去
+      spacesRef.current = [
+        { id: 10, name: '历史接管', ownership: 'agentDelegatedToUser' },
+        { id: 20, name: '任务20', ownership: 'agent' },
+      ];
+      const st1 = await bridge.refreshSpaces();
+      expect(st1.activeSpaceId).toBe(20);
+      expect(st1.followMode).toBe('auto');
+
+      // 新增更新的 agent 空间（更大 id），应自动跟切
+      spacesRef.current = [
+        { id: 10, name: '历史接管', ownership: 'agentDelegatedToUser' },
+        { id: 20, name: '任务20', ownership: 'agent' },
+        { id: 30, name: '任务30', ownership: 'agent' },
+      ];
+      expect((await bridge.refreshSpaces()).activeSpaceId).toBe(30);
+
+      // 手动锁定任务20后，再新增任务40也不会跳走
+      bridge.selectSpace(20);
+      expect(bridge.getState().followMode).toBe('pinned');
+      spacesRef.current = [
+        ...spacesRef.current,
+        { id: 40, name: '任务40', ownership: 'agent' },
+      ];
+      expect((await bridge.refreshSpaces()).activeSpaceId).toBe(20);
+
+      // 恢复自动跟随后，立刻切回最新活跃 agent 空间（任务40）
+      bridge.setAutoFollow();
+      const stBack = await bridge.refreshSpaces();
+      expect(stBack.followMode).toBe('auto');
+      expect(stBack.activeSpaceId).toBe(40);
+    } finally {
+      await bridge.destroy();
+    }
+  });
+
+  it('selectSpaceByName 支持已存在空间即切与延迟创建空间匹配锁定', async () => {
+    const spacesRef = {
+      current: [
+        { id: 1, name: 'alpha', ownership: 'agent' },
+        { id: 2, name: 'beta', ownership: 'agent' },
+      ] as EgoSpaceInfo[],
+    };
+    const mock = createMockWorker(spacesRef);
+    const bridge = new EgoBridge({
+      workerFactory: async () => mock.worker,
+      focusEgoFn: async () => {},
+      pipSupported: true,
+    });
+
+    try {
+      await bridge.refreshSpaces();
+      // 已存在空间：立即切换并锁定
+      bridge.selectSpaceByName('alpha');
+      expect(bridge.getState().activeSpaceId).toBe(1);
+      expect(bridge.getState().followMode).toBe('pinned');
+
+      // 暂不存在的空间：创建后在下一轮轮询匹配并锁定
+      bridge.selectSpaceByName('gamma');
+      spacesRef.current = [
+        ...spacesRef.current,
+        { id: 3, name: 'gamma', ownership: 'agent' },
+      ];
+      const st = await bridge.refreshSpaces();
+      expect(st.activeSpaceId).toBe(3);
+      expect(st.activeSpaceName).toBe('gamma');
+      expect(st.followMode).toBe('pinned');
+
+      // 再新增空间也不会覆盖已被按名锁定的 gamma
+      spacesRef.current = [
+        ...spacesRef.current,
+        { id: 4, name: 'delta', ownership: 'agent' },
+      ];
+      expect((await bridge.refreshSpaces()).activeSpaceId).toBe(3);
+    } finally {
+      await bridge.destroy();
+    }
+  });
 });
 
 describe('frame-annotation PNG 校验与落盘', () => {
@@ -459,6 +595,101 @@ describe('Sidecar Web 服务鉴权与上游代理', () => {
       expect(existsSync(join(dir, 'runtime.json'))).toBe(false);
     }
   });
+
+  it('fallback 期间一旦 MCP 上游写入 runtime.json，自动断开旧 SSE 并切回上游代理', async () => {
+    const dir = makeTempDir('ego-sidecar-recover-');
+    const fakeUi = join(dir, 'ui.html');
+    writeFileSync(fakeUi, '<!doctype html><html><head></head><body>recover</body></html>', 'utf-8');
+
+    const fallbackSpaces = {
+      current: [{ id: 1, name: 'Fallback空间', ownership: 'agent' }] as EgoSpaceInfo[],
+    };
+    const mcpSpaces = {
+      current: [{ id: 99, name: '真实MCP上游空间', ownership: 'agent' }] as EgoSpaceInfo[],
+    };
+    const fallbackMock = createMockWorker(fallbackSpaces);
+    const mcpMock = createMockWorker(mcpSpaces);
+
+    const sidecar = await startEgoUiSidecarServer({
+      port: 0,
+      token: 'recover-token',
+      dataDir: dir,
+      uiHtmlPath: fakeUi,
+      upstreamWatchIntervalMs: 80,
+      bridgeOptions: {
+        workerFactory: async () => fallbackMock.worker,
+        focusEgoFn: async () => {},
+        pipSupported: true,
+      },
+    });
+
+    let runtime: Awaited<ReturnType<typeof createEgoPreviewRuntime>> | null = null;
+    try {
+      // 无 runtime.json 时应进入 fallback 并返回 Fallback空间
+      const fbRes = await fetch(`${sidecar.origin}/api/action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': 'recover-token',
+        },
+        body: JSON.stringify({ action: 'refreshSpaces' }),
+      });
+      expect(fbRes.status).toBe(200);
+      const fbJson = (await fbRes.json()) as { state: { activeSpaceName: string } };
+      expect(fbJson.state.activeSpaceName).toBe('Fallback空间');
+
+      // 建立连接到 fallback 的 SSE 流
+      const sseRes = await fetch(`${sidecar.origin}/api/events?token=recover-token`);
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(new TextDecoder().decode(firstChunk.value)).toContain('Fallback空间');
+
+      // 启动真实 MCP 上游（写入 runtime.json）
+      runtime = await createEgoPreviewRuntime({
+        dataDir: dir,
+        uiHtmlPath: fakeUi,
+        bridgeOptions: {
+          workerFactory: async () => mcpMock.worker,
+          focusEgoFn: async () => {},
+          pipSupported: true,
+        },
+      });
+
+      // 等待 watcher 检测到新上游并主动断开旧 fallback SSE
+      let closed = false;
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const next = await Promise.race([
+          reader.read(),
+          new Promise<{ done: true; value: undefined }>((resolve) =>
+            setTimeout(() => resolve({ done: true, value: undefined }), 400)
+          ),
+        ]);
+        if (next.done) {
+          closed = true;
+          break;
+        }
+      }
+      expect(closed).toBe(true);
+
+      // 之后的新请求应透传到真实 MCP 上游
+      const liveRes = await fetch(`${sidecar.origin}/api/action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sidecar-Token': 'recover-token',
+        },
+        body: JSON.stringify({ action: 'refreshSpaces' }),
+      });
+      expect(liveRes.status).toBe(200);
+      const liveJson = (await liveRes.json()) as { state: { activeSpaceName: string } };
+      expect(liveJson.state.activeSpaceName).toBe('真实MCP上游空间');
+    } finally {
+      await sidecar.close();
+      if (runtime) await runtime.close();
+    }
+  });
 });
 
 describe('MCP Server 工具与资源契约', () => {
@@ -518,6 +749,23 @@ describe('MCP Server 工具与资源契约', () => {
       const annoSc = annoRes.structuredContent as { ok: boolean; path: string };
       expect(annoSc.ok).toBe(true);
       expect(existsSync(annoSc.path)).toBe(true);
+
+      // 验证 runtime.json 被意外删除后，调用 preview_ego 可立即自愈重建
+      const runtimePath = join(dir, 'runtime.json');
+      expect(existsSync(runtimePath)).toBe(true);
+      unlinkSync(runtimePath);
+      expect(existsSync(runtimePath)).toBe(false);
+
+      await client.callTool({ name: 'preview_ego', arguments: { spaceName: 'MCP验证' } });
+      expect(existsSync(runtimePath)).toBe(true);
+      const healed = JSON.parse(readFileSync(runtimePath, 'utf-8')) as {
+        port: number;
+        token: string;
+        pid: number;
+      };
+      expect(healed.port).toBe(runtime.previewHttp.port);
+      expect(healed.token).toBe(runtime.previewHttp.token);
+      expect(healed.pid).toBe(process.pid);
     } finally {
       await client.close();
       await runtime.close();

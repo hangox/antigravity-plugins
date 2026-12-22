@@ -1,6 +1,6 @@
 /**
  * 本地静态预览 HTTP 服务与状态持久化模块（供 MCP App 内嵌 iframe 加载本地 HTML 及相对资源）
- * - 严格监听 127.0.0.1，使用随机 32 位 hex token 鉴权
+ * - 严格监听 127.0.0.1，依赖允许目录、挂载根目录与内部目录隔离策略保证访问边界
  * - 所有日志严格输出到 stderr（console.error），严禁写入 stdout 污染 MCP stdio 通道
  */
 
@@ -14,7 +14,6 @@ import { promisify } from 'node:util';
 import {
   injectPreviewAnnotationBridge,
   injectPreviewLayoutGuard,
-  injectPreviewTokenAndBridge,
 } from './html-rewriter.ts';
 import {
   buildHtmlFileRecord,
@@ -345,16 +344,6 @@ export async function openInExternalBrowser(absFilePath: string): Promise<void> 
   throw new Error(`暂不支持在当前平台 (${process.platform}) 自动打开外部浏览器`);
 }
 
-/** 从请求头或查询参数提取认证 Token */
-function extractRequestToken(req: IncomingMessage, url: URL): string {
-  const headerVal = req.headers['x-sidecar-token'];
-  if (typeof headerVal === 'string' && headerVal.trim()) {
-    return headerVal.trim();
-  }
-  const queryVal = url.searchParams.get('token');
-  return queryVal ? queryVal.trim() : '';
-}
-
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -402,7 +391,6 @@ export class InlineHtmlStore {
 
 export interface PreviewHttpOptions {
   port?: number;
-  token?: string;
   registry?: MountRegistry;
 }
 
@@ -410,7 +398,6 @@ export interface PreviewHttpHandle {
   server: Server;
   port: number;
   origin: string;
-  token: string;
   registry: MountRegistry;
   stageInlineHtml: (html: string) => string;
   close: () => Promise<void>;
@@ -521,12 +508,11 @@ export function resolveSiteAssetPath(
 /** 启动只服务静态本地站点（/site/<mountId>/...、/inline/<slotId>）与健康检查（/health）的 HTTP 服务 */
 export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): Promise<PreviewHttpHandle> {
   const port = options.port ?? 0;
-  const token = options.token ?? randomBytes(16).toString('hex');
   const registry = options.registry ?? new MountRegistry();
   const inlineStore = new InlineHtmlStore();
   let listeningPort = port;
 
-  const handleSiteRequest = (reqUrl: URL, res: ServerResponse, requestToken: string): void => {
+  const handleSiteRequest = (reqUrl: URL, res: ServerResponse): void => {
     const resolved = resolveSiteAssetPath(registry, reqUrl.pathname, { allowDirectoryIndex: true });
     if (!resolved.ok) {
       res.writeHead(resolved.status, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -539,12 +525,7 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
 
       if (isHtmlFilename(realTarget)) {
         const rawHtml = readFileSync(realTarget, 'utf-8');
-        const tokenForInjection = requestToken || token;
-        const outputHtml = injectPreviewAnnotationBridge(
-          injectPreviewLayoutGuard(
-            injectPreviewTokenAndBridge(rawHtml, tokenForInjection)
-          )
-        );
+        const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -591,21 +572,11 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     }
 
     if (method === 'GET' && pathname.startsWith('/site/')) {
-      const requestToken = extractRequestToken(req, reqUrl);
-      if (token && requestToken !== token) {
-        sendJson(res, 401, { error: '未授权访问，缺少或无效的令牌' });
-        return;
-      }
-      handleSiteRequest(reqUrl, res, requestToken);
+      handleSiteRequest(reqUrl, res);
       return;
     }
 
     if (method === 'GET' && pathname.startsWith('/inline/')) {
-      const requestToken = extractRequestToken(req, reqUrl);
-      if (token && requestToken !== token) {
-        sendJson(res, 401, { error: '未授权访问，缺少或无效的令牌' });
-        return;
-      }
       const slotId = pathname.slice('/inline/'.length);
       if (!/^[a-f0-9]{16}$/.test(slotId)) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -656,7 +627,6 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     server,
     port: listeningPort,
     origin: `http://${BIND_HOST}:${listeningPort}`,
-    token,
     registry,
     stageInlineHtml,
     close,

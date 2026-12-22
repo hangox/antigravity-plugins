@@ -106,7 +106,6 @@ export interface PreviewSessionOptions {
   brainDir?: string;
   uiHtmlPath?: string;
   previewPort?: number;
-  previewToken?: string;
   enableSpotlight?: boolean;
   openExternalFn?: (absFilePath: string) => Promise<void>;
   copyImageFn?: (buffer: Buffer, mimeType: string) => Promise<void>;
@@ -157,7 +156,6 @@ export async function createPreviewMcpRuntime(
 
   const previewHttp = await startPreviewHttpServer({
     port: options.previewPort ?? 0,
-    token: options.previewToken,
   });
 
   let state: PersistedState = loadPersistedState(statePath);
@@ -506,7 +504,6 @@ export async function createPreviewMcpRuntime(
         content: [{ type: 'text', text: summary }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           files: payload.files,
           roots: payload.roots,
           currentFile: payload.currentFile,
@@ -567,7 +564,6 @@ export async function createPreviewMcpRuntime(
         structuredContent: {
           mode: 'file_viewer',
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           fileViewer: {
             name: fileName,
             resourceUri,
@@ -632,7 +628,6 @@ export async function createPreviewMcpRuntime(
           structuredContent: {
             matched: true,
             previewOrigin: previewHttp.origin,
-            token: previewHttp.token,
             file: opened.file,
             previewUrl: opened.previewUrl,
             fingerprint: opened.fingerprint,
@@ -770,7 +765,6 @@ export async function createPreviewMcpRuntime(
           structuredContent: {
             matched: true,
             previewOrigin: previewHttp.origin,
-            token: previewHttp.token,
             file: opened.file,
             previewUrl: opened.previewUrl,
             fingerprint: opened.fingerprint,
@@ -865,7 +859,6 @@ export async function createPreviewMcpRuntime(
         content: [{ type: 'text', text: previewUrl }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           previewUrl,
         },
       };
@@ -892,7 +885,6 @@ export async function createPreviewMcpRuntime(
         content: [{ type: 'text', text: `scanned ${payload.files.length} files` }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           files: payload.files,
           roots: payload.roots,
           directFile: payload.directFile,
@@ -922,7 +914,6 @@ export async function createPreviewMcpRuntime(
         content: [{ type: 'text', text: opened.file?.path || args.filePath }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           file: opened.file,
           previewUrl: opened.previewUrl,
           mtimeMs: opened.mtimeMs,

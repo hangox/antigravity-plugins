@@ -1,5 +1,5 @@
 /**
- * Local Media Preview MCP App 前端脚本 (v1.0.3)
+ * Local Media Preview MCP App 前端脚本
  * - IINA + Frame.io 审片级全自绘播放界面，支持视频与音频（Web Audio 动态频谱）
  * - 默认跳过 readServerResource，通过 127.0.0.1 HTTP Range 服务秒开 >200MB 文件
  * - 支持按项目记忆静音/音量/倍速、逐帧进退、截帧落盘/复制以及时间码批注 pill 同步
@@ -10,6 +10,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { VideoProgressTracker } from './video-progress.ts';
 
 interface MediaFileInfo {
   fileId: string;
@@ -21,6 +22,7 @@ interface MediaFileInfo {
   size: number;
   mtimeMs: number;
   streamUrl: string;
+  resumeTimeSec?: number;
 }
 
 interface MediaMetadata {
@@ -70,6 +72,12 @@ interface OpenWithAppsResult {
   canReveal: boolean;
 }
 
+interface SiblingMediaItem {
+  path: string;
+  name: string;
+  kind: 'video' | 'audio';
+}
+
 interface MediaCandidate {
   path: string;
   name: string;
@@ -90,6 +98,7 @@ interface ToolStructuredResult {
   audioPref?: AudioPref;
   audioScope?: 'project' | 'global';
   projectPrefs?: Record<string, ProjectAudioPref>;
+  siblings?: SiblingMediaItem[];
   streamUrl?: string;
   error?: string;
   debugLogPath?: string;
@@ -121,6 +130,10 @@ const els = {
   fileName: requireEl<HTMLSpanElement>('fileName'),
   specPill: requireEl<HTMLSpanElement>('specPill'),
   candidateSelect: requireEl<HTMLSelectElement>('candidateSelect'),
+  siblingNav: requireEl<HTMLDivElement>('siblingNav'),
+  prevSiblingBtn: requireEl<HTMLButtonElement>('prevSiblingBtn'),
+  siblingCounter: requireEl<HTMLSpanElement>('siblingCounter'),
+  nextSiblingBtn: requireEl<HTMLButtonElement>('nextSiblingBtn'),
   drawerToggleBtn: requireEl<HTMLButtonElement>('drawerToggleBtn'),
   annoCountBadge: requireEl<HTMLSpanElement>('annoCountBadge'),
   openPopoverBtn: requireEl<HTMLButtonElement>('openPopoverBtn'),
@@ -230,6 +243,7 @@ const state = {
   resolvedStrategy: 'none',
   debugLogPath: '',
   candidates: [] as MediaCandidate[],
+  siblings: [] as SiblingMediaItem[],
   currentFile: null as MediaFileInfo | null,
   mediaMeta: null as MediaMetadata | null,
   projectInfo: null as ProjectInfo | null,
@@ -253,6 +267,7 @@ const state = {
 let osdTimer: ReturnType<typeof setTimeout> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let savePrefTimer: ReturnType<typeof setTimeout> | null = null;
+let videoProgress: VideoProgressTracker | null = null;
 
 // Web Audio 单例缓存（同一 <audio> 元素一生只能 createMediaElementSource 一次）
 let audioCtx: AudioContext | null = null;
@@ -261,7 +276,7 @@ let audioSourceNode: MediaElementAudioSourceNode | null = null;
 let spectrumRafId: number | null = null;
 let spectrumLastDrawTs = 0;
 
-const app = new App({ name: 'Local Media Preview', version: '1.0.1' }, {});
+const app = new App({ name: 'Local Media Preview', version: '1.0.5' }, {});
 
 function getActiveMedia(): HTMLMediaElement {
   return state.currentFile?.kind === 'audio' ? els.audioPlayer : els.videoPlayer;
@@ -332,10 +347,17 @@ function revokeActiveBlob(): void {
   }
 }
 
-function buildStreamFullUrl(origin: string, streamUrl: string, token: string): string {
+function buildStreamFullUrl(origin: string, streamUrl: string, token: string, mtimeMs?: number): string {
   if (!origin || !streamUrl) return '';
+  const params = new URLSearchParams();
+  if (token) params.set('token', token);
+  if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+    params.set('v', String(Math.trunc(mtimeMs)));
+  }
+  const qs = params.toString();
+  if (!qs) return `${origin}${streamUrl}`;
   const sep = streamUrl.includes('?') ? '&' : '?';
-  return token ? `${origin}${streamUrl}${sep}token=${encodeURIComponent(token)}` : `${origin}${streamUrl}`;
+  return `${origin}${streamUrl}${sep}${qs}`;
 }
 
 function updateKindAndSpecs(): void {
@@ -410,6 +432,38 @@ function updateCandidateSelector(): void {
     els.candidateSelect.appendChild(opt);
   }
   els.candidateSelect.classList.remove('hidden');
+}
+
+function getCurrentSiblingIndex(): number {
+  const currentPath = state.currentFile?.path;
+  if (!currentPath) return -1;
+  return state.siblings.findIndex((item) => item.path === currentPath);
+}
+
+function renderSiblingNav(): void {
+  const total = state.siblings.length;
+  const idx = getCurrentSiblingIndex();
+  if (total <= 1 || idx < 0) {
+    els.siblingNav.classList.add('hidden');
+    return;
+  }
+  els.siblingCounter.textContent = `${idx + 1}/${total}`;
+  els.siblingNav.classList.remove('hidden');
+}
+
+async function switchSibling(delta: -1 | 1): Promise<void> {
+  const total = state.siblings.length;
+  const idx = getCurrentSiblingIndex();
+  if (total <= 1 || idx < 0) return;
+
+  const nextIdx = (idx + delta + total) % total;
+  const next = state.siblings[nextIdx];
+  if (!next) return;
+
+  const media = getActiveMedia();
+  const wasPlaying = !media.paused && !media.ended;
+  await openMediaByPath(next.path, { autoPlay: wasPlaying });
+  showOsd(`${nextIdx + 1}/${total} · ${next.name}`);
 }
 
 function updatePlayPauseUI(): void {
@@ -1221,6 +1275,14 @@ async function submitAnnotationModal(): Promise<void> {
 
 // ══ 媒体加载与切换 ══
 function applyLoadedMedia(fileInfo: MediaFileInfo | null, srcUrl: string): void {
+  void videoProgress?.save();
+  // 同一面板重新打开当前视频时，服务端返回的快照可能早于最后一次保存。
+  if (videoProgress && fileInfo && els.videoPlayer.readyState >= 1 &&
+      srcUrl === els.videoPlayer.src && state.currentFile?.size === fileInfo.size &&
+      state.currentFile?.mtimeMs === fileInfo.mtimeMs) {
+    fileInfo.resumeTimeSec = els.videoPlayer.ended ? 0 : els.videoPlayer.currentTime;
+  }
+  videoProgress = null;
   revokeActiveBlob();
   state.currentFile = fileInfo;
 
@@ -1274,6 +1336,9 @@ function applyLoadedMedia(fileInfo: MediaFileInfo | null, srcUrl: string): void 
   const target = isAudio ? els.audioPlayer : els.videoPlayer;
   const other = isAudio ? els.videoPlayer : els.audioPlayer;
   other.removeAttribute('src');
+  if (!isAudio && fileInfo.resumeTimeSec !== undefined) {
+    videoProgress = new VideoProgressTracker(els.videoPlayer, srcUrl, fileInfo);
+  }
   target.src = srcUrl;
   target.load();
 
@@ -1301,6 +1366,7 @@ function applyToolResult(data: ToolStructuredResult): void {
   }
   state.resolvedStrategy = data.resolution?.strategy || 'none';
   state.candidates = Array.isArray(data.resolution?.candidates) ? data.resolution!.candidates! : [];
+  state.siblings = Array.isArray(data.siblings) ? data.siblings : [];
   state.mediaMeta = data.mediaMeta ?? null;
   state.projectInfo = data.projectInfo ?? null;
   if (data.audioScope) state.audioScope = data.audioScope;
@@ -1310,7 +1376,7 @@ function applyToolResult(data: ToolStructuredResult): void {
   updateCandidateSelector();
 
   if (data.currentFile && data.streamUrl) {
-    const fullUrl = buildStreamFullUrl(state.mediaOrigin, data.streamUrl, state.token);
+    const fullUrl = buildStreamFullUrl(state.mediaOrigin, data.streamUrl, state.token, data.currentFile.mtimeMs);
     applyLoadedMedia(data.currentFile, fullUrl);
   } else {
     applyLoadedMedia(null, '');
@@ -1321,9 +1387,10 @@ function applyToolResult(data: ToolStructuredResult): void {
       els.emptyDesc.textContent = '宿主只传递了虚拟 URI，且文件可能位于未索引目录。请粘贴本地绝对路径，或对 <50MB 小文件尝试直接读取。';
     }
   }
+  renderSiblingNav();
 }
 
-async function openMediaByPath(filePath: string): Promise<void> {
+async function openMediaByPath(filePath: string, options: { autoPlay?: boolean } = {}): Promise<void> {
   const trimmed = filePath.trim();
   if (!trimmed) return;
   els.emptyLoadBtn.disabled = true;
@@ -1349,6 +1416,7 @@ async function openMediaByPath(filePath: string): Promise<void> {
       audioPref?: AudioPref;
       audioScope?: 'project' | 'global';
       projectPrefs?: Record<string, ProjectAudioPref>;
+      siblings?: SiblingMediaItem[];
       streamUrl?: string;
     };
     if (sc.mediaOrigin) state.mediaOrigin = sc.mediaOrigin;
@@ -1358,11 +1426,23 @@ async function openMediaByPath(filePath: string): Promise<void> {
     if (sc.audioScope) state.audioScope = sc.audioScope;
     if (sc.projectPrefs) state.projectPrefs = sc.projectPrefs;
     if (sc.audioPref) state.audioPref = sc.audioPref;
+    if (Array.isArray(sc.siblings)) state.siblings = sc.siblings;
     state.resolvedStrategy = 'manual';
     closeAllPopovers();
     if (sc.fileInfo && sc.streamUrl) {
-      applyLoadedMedia(sc.fileInfo, buildStreamFullUrl(state.mediaOrigin, sc.streamUrl, state.token));
+      applyLoadedMedia(
+        sc.fileInfo,
+        buildStreamFullUrl(state.mediaOrigin, sc.streamUrl, state.token, sc.fileInfo.mtimeMs)
+      );
+      if (options.autoPlay) {
+        const media = getActiveMedia();
+        if (sc.fileInfo.kind === 'audio') ensureAudioAnalyser();
+        void media.play().catch((err) => {
+          showOsd(err instanceof Error ? err.message : '播放失败');
+        });
+      }
     }
+    renderSiblingNav();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     els.emptyError.textContent = msg;
@@ -1575,7 +1655,34 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
+app.onteardown = async () => {
+  await videoProgress?.save();
+  return {};
+};
+
+function flushVideoProgress(): void {
+  void videoProgress?.save();
+}
+
+window.addEventListener('pagehide', flushVideoProgress);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushVideoProgress();
+});
+
 // ══ 绑定媒体事件 ══
+els.videoPlayer.addEventListener('loadedmetadata', () => {
+  const restored = videoProgress?.restore();
+  if (restored) showOsd(`已回到上次播放位置 ${formatTime(restored)}`);
+});
+els.videoPlayer.addEventListener('timeupdate', () => {
+  if (!state.isDraggingTimeline) void videoProgress?.save(false);
+});
+els.videoPlayer.addEventListener('seeked', () => {
+  if (!state.isDraggingTimeline) flushVideoProgress();
+});
+els.videoPlayer.addEventListener('pause', flushVideoProgress);
+els.videoPlayer.addEventListener('ended', flushVideoProgress);
+
 for (const media of [els.videoPlayer, els.audioPlayer]) {
   media.addEventListener('loadedmetadata', () => {
     updateTimeAndProgress();
@@ -1662,6 +1769,7 @@ els.timelineWrap.addEventListener('pointerup', (e) => {
   state.isDraggingTimeline = false;
   els.timelineWrap.classList.remove('dragging');
   els.timelineWrap.releasePointerCapture(e.pointerId);
+  flushVideoProgress();
   updateTimeAndProgress();
 });
 
@@ -1672,6 +1780,12 @@ els.timelineWrap.addEventListener('pointerleave', () => {
 // 顶栏与控件绑定
 els.candidateSelect.addEventListener('change', () => {
   if (els.candidateSelect.value) void openMediaByPath(els.candidateSelect.value);
+});
+els.prevSiblingBtn.addEventListener('click', () => {
+  void switchSibling(-1);
+});
+els.nextSiblingBtn.addEventListener('click', () => {
+  void switchSibling(1);
 });
 
 els.drawerToggleBtn.addEventListener('click', () => {
@@ -1947,6 +2061,14 @@ document.addEventListener('keydown', (e) => {
     case 'F':
       e.preventDefault();
       toggleFullscreen();
+      break;
+    case '[':
+      e.preventDefault();
+      void switchSibling(-1);
+      break;
+    case ']':
+      e.preventDefault();
+      void switchSibling(1);
       break;
     default:
       break;

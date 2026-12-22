@@ -164,6 +164,23 @@
         flex-shrink: 1;
       }
 
+      .sibling-nav {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+
+      .sibling-nav .icon-btn {
+        height: 24px;
+        min-width: 24px;
+        padding: 0 4px;
+      }
+
+      .sibling-nav .spec-pill {
+        padding: 0 6px;
+      }
+
       .topbar-right {
         display: flex;
         align-items: center;
@@ -1313,6 +1330,19 @@
           <span id="fileName" class="file-title">Local Media Preview</span>
           <span id="specPill" class="spec-pill">未加载</span>
           <select id="candidateSelect" class="candidate-select hidden" title="切换同名候选文件"></select>
+          <div id="siblingNav" class="sibling-nav hidden">
+            <button id="prevSiblingBtn" class="icon-btn" type="button" title="同目录上一条 ([)">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
+            </button>
+            <span id="siblingCounter" class="spec-pill" title="同目录媒体文件序号">1/1</span>
+            <button id="nextSiblingBtn" class="icon-btn" type="button" title="同目录下一条 (])">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="topbar-right">
           <button id="drawerToggleBtn" class="icon-btn" type="button" title="时间码批注抽屉 (C 批注)">

@@ -46,6 +46,7 @@ export interface EgoMonitorState {
   pipOpen: boolean;
   pipSupported: boolean;
   intervalMs: number;
+  followMode: 'auto' | 'pinned';
   activeSpaceId: number | null;
   activeSpaceName: string;
   activeSpaceOwnership: string;
@@ -161,6 +162,7 @@ const VALID_INTERVALS = new Set([250, 400, 800]);
 const DEFAULT_INTERVAL_MS = 400;
 const DEFAULT_IDLE_POLL_MS = 1200;
 const DEFAULT_SLEEP_AFTER_IDLE_MS = 15_000;
+const DESIRED_SPACE_TTL_MS = 15_000;
 
 /** 注入 ego-browser nodejs 的常驻 worker 脚本（通过 Unix Socket 接收指令并回传） */
 function buildWorkerScript(sockPath: string): string {
@@ -828,6 +830,12 @@ export class EgoBridge extends EventEmitter {
   private castSpaceId: number | null = null;
   private castTabLabel: string | null = null;
   private desiredSpaceName: string | null = null;
+  private desiredSpaceSetTs = 0;
+  private pinOnDesiredMatch = false;
+  private manualPinnedSpaceId: number | null = null;
+  private knownAgentSpaceIds = new Set<number>();
+  private hasPolledOnce = false;
+  private switchEpoch = 0;
   private latestFrameBuffer: Buffer | null = null;
   private frameTimestamps: number[] = [];
 
@@ -848,6 +856,7 @@ export class EgoBridge extends EventEmitter {
       pipOpen: false,
       pipSupported: options.pipSupported ?? process.platform === 'darwin',
       intervalMs: VALID_INTERVALS.has(initInterval) ? initInterval : DEFAULT_INTERVAL_MS,
+      followMode: 'auto',
       activeSpaceId: null,
       activeSpaceName: '',
       activeSpaceOwnership: '',
@@ -921,10 +930,84 @@ export class EgoBridge extends EventEmitter {
     this.ensureLoop();
   }
 
-  /** 设置偏好关注的 TaskSpace 名称（仅用于 Agent 空间匹配，绝不抢占用户空间） */
+  /** 清空当前空间的画面、标签与元数据状态（切空间或进入待机时复用） */
+  private resetSpaceViewState(): void {
+    this.state.selectedTabLabel = '';
+    this.state.tabs = [];
+    this.state.url = '';
+    this.state.title = '';
+    this.latestFrameBuffer = null;
+    this.state.frameWidth = 0;
+    this.state.frameHeight = 0;
+    this.frameTimestamps = [];
+    this.state.fps = 0;
+    this.castSpaceId = null;
+    this.castTabLabel = null;
+  }
+
+  /** 立即切换当前监控状态到指定非 user 空间 */
+  private applySelectedSpaceImmediate(space: EgoSpaceInfo): void {
+    if (this.state.activeSpaceId !== space.id) {
+      this.switchEpoch += 1;
+      this.resetSpaceViewState();
+    }
+    this.state.activeSpaceId = space.id;
+    this.state.activeSpaceName = space.name;
+    this.state.activeSpaceOwnership = space.ownership;
+    this.state.status =
+      space.ownership === 'agentDelegatedToUser'
+        ? 'waiting_user'
+        : this.state.paused
+          ? 'paused'
+          : 'working';
+    this.state.lastError = '';
+  }
+
+  /** 生成完整状态签名（含全部空间 ID/名称/归属与跟随模式） */
+  private buildStateSignature(): string {
+    const spacesSig = this.state.spaces
+      .map((s) => `${s.id}:${s.name}:${s.ownership}`)
+      .join(',');
+    return `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.followMode}|${spacesSig}`;
+  }
+
+  /** 设置偏好关注的 TaskSpace 名称（一次性自动跟随匹配，绝不抢占用户空间） */
   setPreferredSpaceName(name: string | null): void {
-    this.desiredSpaceName = name?.trim() || null;
-    this.touchDemand();
+    const clean = name?.trim() || null;
+    this.desiredSpaceName = clean;
+    this.desiredSpaceSetTs = clean ? Date.now() : 0;
+    this.pinOnDesiredMatch = false;
+    this.manualPinnedSpaceId = null;
+    this.state.followMode = 'auto';
+    this.switchEpoch += 1;
+    if (clean) {
+      const found = this.state.spaces.find((s) => s.name === clean && s.ownership !== 'user');
+      if (found) {
+        this.applySelectedSpaceImmediate(found);
+        this.desiredSpaceName = null;
+        this.desiredSpaceSetTs = 0;
+      }
+    }
+    this.emitState();
+    this.nudgeNextFrame(20);
+  }
+
+  /** 恢复自动跟随最新活跃 Agent 任务空间 */
+  setAutoFollow(): void {
+    this.manualPinnedSpaceId = null;
+    this.desiredSpaceName = null;
+    this.desiredSpaceSetTs = 0;
+    this.pinOnDesiredMatch = false;
+    this.state.followMode = 'auto';
+    this.switchEpoch += 1;
+    const newestAgent = this.state.spaces
+      .filter((s) => s.ownership === 'agent')
+      .sort((a, b) => b.id - a.id)[0];
+    if (newestAgent && newestAgent.id !== this.state.activeSpaceId) {
+      this.applySelectedSpaceImmediate(newestAgent);
+    }
+    this.emitState();
+    this.nudgeNextFrame(20);
   }
 
   setPaused(paused: boolean): void {
@@ -957,15 +1040,32 @@ export class EgoBridge extends EventEmitter {
       this.emitState();
       return;
     }
-    this.state.activeSpaceId = space.id;
-    this.state.activeSpaceName = space.name;
-    this.state.activeSpaceOwnership = space.ownership;
-    this.state.selectedTabLabel = '';
-    this.state.tabs = [];
-    this.state.lastError = '';
-    this.castSpaceId = null;
-    this.touchDemand();
+    // 手动切换时清除一次性偏好，避免后续轮询被旧 desiredSpaceName 弹回
+    this.desiredSpaceName = null;
+    this.desiredSpaceSetTs = 0;
+    this.pinOnDesiredMatch = false;
+    this.manualPinnedSpaceId = space.id;
+    this.state.followMode = 'pinned';
+    this.applySelectedSpaceImmediate(space);
     this.emitState();
+    this.nudgeNextFrame(20);
+  }
+
+  /** 按名称锁定任务空间（已存在则立即切换并锁定，暂未创建则在 TTL 内等待匹配并锁定） */
+  selectSpaceByName(spaceName: string): void {
+    const clean = spaceName.trim();
+    if (!clean) return;
+    const found = this.state.spaces.find((s) => s.name === clean);
+    if (found) {
+      this.selectSpace(found.id);
+      return;
+    }
+    this.desiredSpaceName = clean;
+    this.desiredSpaceSetTs = Date.now();
+    this.pinOnDesiredMatch = true;
+    this.manualPinnedSpaceId = null;
+    this.switchEpoch += 1;
+    this.nudgeNextFrame(20);
   }
 
   selectTab(tabLabel: string): void {
@@ -1025,6 +1125,8 @@ export class EgoBridge extends EventEmitter {
       this.emitState();
       return { ok: false, error: this.state.lastError };
     }
+    this.manualPinnedSpaceId = targetId;
+    this.state.followMode = 'pinned';
     this.state.status = 'waiting_user';
     this.state.activeSpaceOwnership = 'agentDelegatedToUser';
     this.state.lastError = '';
@@ -1067,8 +1169,8 @@ export class EgoBridge extends EventEmitter {
     return { ok: true };
   }
 
-  /** 将交互后的下一帧拉取提前至 ~60ms 内，保证操作后画面即时反馈 */
-  private nudgeNextFrame(): void {
+  /** 将交互或切空间后的下一帧拉取提前至指定毫秒内，保证画面即时反馈 */
+  private nudgeNextFrame(delayMs = 60): void {
     this.touchDemand();
     if (this.destroyed || this.loopInFlight) return;
     if (this.loopTimer) {
@@ -1078,7 +1180,7 @@ export class EgoBridge extends EventEmitter {
     this.loopTimer = setTimeout(() => {
       this.loopTimer = null;
       void this.tick();
-    }, 60);
+    }, delayMs);
   }
 
   /** 解析可远程操作的 Agent 空间（严格拦截 user 与 waiting_user 空间） */
@@ -1294,33 +1396,78 @@ export class EgoBridge extends EventEmitter {
     // 严格忽略用户自有空间 ownership === "user"
     const agentSpaces = spaces.filter((s) => s.ownership === 'agent');
     const delegatedSpaces = spaces.filter((s) => s.ownership === 'agentDelegatedToUser');
+    const newlyAddedAgents = this.hasPolledOnce
+      ? agentSpaces.filter((s) => !this.knownAgentSpaceIds.has(s.id))
+      : [];
+    const pickNewest = (list: EgoSpaceInfo[]): EgoSpaceInfo =>
+      [...list].sort((a, b) => b.id - a.id)[0];
+    const finish = (chosen: EgoSpaceInfo | null): EgoSpaceInfo | null => {
+      this.knownAgentSpaceIds = new Set(agentSpaces.map((s) => s.id));
+      this.hasPolledOnce = true;
+      return chosen;
+    };
 
+    // 优先级 1：一次性消费型 desiredSpaceName（带 15 秒 TTL）
     if (this.desiredSpaceName) {
-      const matchedAgent = agentSpaces.find((s) => s.name === this.desiredSpaceName);
-      if (matchedAgent) return matchedAgent;
-      const matchedDelegated = delegatedSpaces.find((s) => s.name === this.desiredSpaceName);
-      if (matchedDelegated) return matchedDelegated;
+      if (Date.now() - this.desiredSpaceSetTs > DESIRED_SPACE_TTL_MS) {
+        this.desiredSpaceName = null;
+        this.desiredSpaceSetTs = 0;
+        this.pinOnDesiredMatch = false;
+      } else {
+        const matched =
+          agentSpaces.find((s) => s.name === this.desiredSpaceName) ??
+          delegatedSpaces.find((s) => s.name === this.desiredSpaceName);
+        if (matched) {
+          this.desiredSpaceName = null;
+          this.desiredSpaceSetTs = 0;
+          if (this.pinOnDesiredMatch) {
+            this.manualPinnedSpaceId = matched.id;
+            this.state.followMode = 'pinned';
+            this.pinOnDesiredMatch = false;
+          }
+          return finish(matched);
+        }
+      }
+    }
+
+    // 优先级 2：用户手动锁定的空间
+    if (this.manualPinnedSpaceId !== null) {
+      const pinned =
+        agentSpaces.find((s) => s.id === this.manualPinnedSpaceId) ??
+        delegatedSpaces.find((s) => s.id === this.manualPinnedSpaceId);
+      if (pinned) {
+        this.state.followMode = 'pinned';
+        return finish(pinned);
+      }
+      this.manualPinnedSpaceId = null;
+      this.state.followMode = 'auto';
+    }
+
+    // 优先级 3：自动跟随模式（优先最新活跃的 Agent 空间，不死粘在历史接管空间上）
+    this.state.followMode = 'auto';
+    if (newlyAddedAgents.length > 0) {
+      return finish(pickNewest(newlyAddedAgents));
     }
 
     if (this.state.activeSpaceId !== null) {
-      const current = spaces.find(
-        (s) =>
-          s.id === this.state.activeSpaceId &&
-          (s.ownership === 'agent' || s.ownership === 'agentDelegatedToUser')
-      );
-      if (current) return current;
+      const currentAgent = agentSpaces.find((s) => s.id === this.state.activeSpaceId);
+      if (currentAgent) return finish(currentAgent);
     }
 
     if (agentSpaces.length > 0) {
-      // 优先选择最新（id 最大）的 Agent 任务空间
-      return [...agentSpaces].sort((a, b) => b.id - a.id)[0];
+      return finish(pickNewest(agentSpaces));
+    }
+
+    if (this.state.activeSpaceId !== null) {
+      const currentDelegated = delegatedSpaces.find((s) => s.id === this.state.activeSpaceId);
+      if (currentDelegated) return finish(currentDelegated);
     }
 
     if (delegatedSpaces.length > 0) {
-      return [...delegatedSpaces].sort((a, b) => b.id - a.id)[0];
+      return finish(pickNewest(delegatedSpaces));
     }
 
-    return null;
+    return finish(null);
   }
 
   private async pollSpaces(worker: WorkerClient): Promise<boolean> {
@@ -1332,7 +1479,7 @@ export class EgoBridge extends EventEmitter {
       return false;
     }
 
-    const prevKey = `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.spaces.length}`;
+    const prevKey = this.buildStateSignature();
     this.state.spaces = res.spaces;
     const tracked = this.selectTrackedSpace(res.spaces);
 
@@ -1340,26 +1487,26 @@ export class EgoBridge extends EventEmitter {
       if (this.castSpaceId !== null) {
         await this.stopActiveScreencast();
       }
+      if (this.state.activeSpaceId !== null) {
+        this.switchEpoch += 1;
+      }
+      this.resetSpaceViewState();
       this.state.activeSpaceId = null;
       this.state.activeSpaceName = '';
       this.state.activeSpaceOwnership = '';
-      this.state.tabs = [];
-      this.state.url = '';
-      this.state.title = '';
-      this.state.selectedTabLabel = '';
       this.state.status = 'idle';
-      this.state.fps = 0;
     } else {
       const spaceChanged = this.state.activeSpaceId !== tracked.id;
+      if (spaceChanged) {
+        if (this.castSpaceId !== null) {
+          await this.stopActiveScreencast();
+        }
+        this.switchEpoch += 1;
+        this.resetSpaceViewState();
+      }
       this.state.activeSpaceId = tracked.id;
       this.state.activeSpaceName = tracked.name;
       this.state.activeSpaceOwnership = tracked.ownership;
-      if (spaceChanged) {
-        this.state.selectedTabLabel = '';
-        this.state.tabs = [];
-        this.castSpaceId = null;
-        this.castTabLabel = null;
-      }
       if (tracked.ownership === 'agentDelegatedToUser') {
         if (this.castSpaceId !== null) {
           await this.stopActiveScreencast();
@@ -1372,7 +1519,7 @@ export class EgoBridge extends EventEmitter {
       }
     }
 
-    const nextKey = `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.spaces.length}`;
+    const nextKey = this.buildStateSignature();
     if (prevKey !== nextKey || this.state.lastError) {
       this.state.lastError = '';
       this.emitState();
@@ -1465,30 +1612,46 @@ export class EgoBridge extends EventEmitter {
         return;
       }
 
+      const epoch = this.switchEpoch;
+      const targetSpaceId = agentSpace.id;
+      const isStale = () => this.switchEpoch !== epoch || this.state.activeSpaceId !== targetSpaceId;
+
       nextDelay = this.state.intervalMs;
 
       const needStartCast =
-        this.castSpaceId !== agentSpace.id ||
+        this.castSpaceId !== targetSpaceId ||
         (this.state.selectedTabLabel && this.castTabLabel !== this.state.selectedTabLabel);
 
       if (needStartCast) {
         const started = await worker.startScreencast(
-          agentSpace.id,
+          targetSpaceId,
           this.state.selectedTabLabel || undefined,
           this.state.intervalMs
         );
+        if (isStale()) {
+          nextDelay = 10;
+          return;
+        }
         if (started.ok) {
-          this.castSpaceId = agentSpace.id;
+          this.castSpaceId = targetSpaceId;
           this.castTabLabel = started.label ?? null;
           this.applyTabsAndMeta(started.tabs, started.label, started.title, started.url);
           this.emitState();
           // 首帧若暂未推来，主动捕一帧保证即开即显
           const polled = await worker.pollFrames();
+          if (isStale()) {
+            nextDelay = 10;
+            return;
+          }
           if (polled.ok && polled.frames && polled.frames.length > 0) {
             const f = polled.frames[polled.frames.length - 1];
             this.acceptFrameBase64(f.data, f.width, f.height, f.ts);
           } else {
-            const once = await worker.captureOnce(agentSpace.id, started.label);
+            const once = await worker.captureOnce(targetSpaceId, started.label);
+            if (isStale()) {
+              nextDelay = 10;
+              return;
+            }
             if (once.ok && once.data) {
               this.applyTabsAndMeta(once.tabs, once.label, once.title, once.url);
               this.acceptFrameBase64(once.data, once.width ?? 0, once.height ?? 0, Date.now());
@@ -1499,9 +1662,13 @@ export class EgoBridge extends EventEmitter {
         }
         // startScreencast 失败时回退单次抓帧
         const fallback = await worker.captureOnce(
-          agentSpace.id,
+          targetSpaceId,
           this.state.selectedTabLabel || undefined
         );
+        if (isStale()) {
+          nextDelay = 10;
+          return;
+        }
         if (fallback.ok && fallback.data) {
           this.applyTabsAndMeta(fallback.tabs, fallback.label, fallback.title, fallback.url);
           this.acceptFrameBase64(fallback.data, fallback.width ?? 0, fallback.height ?? 0, Date.now());
@@ -1514,6 +1681,10 @@ export class EgoBridge extends EventEmitter {
       }
 
       const polled = await worker.pollFrames();
+      if (isStale()) {
+        nextDelay = 10;
+        return;
+      }
       if (!polled.ok) {
         this.castSpaceId = null;
         this.castTabLabel = null;

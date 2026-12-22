@@ -34931,9 +34931,9 @@ class StdioServerTransport {
 }
 
 // src/mcp-server.ts
-import { appendFileSync, existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
+import { appendFileSync, existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename3, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename3, dirname as dirname3, join as join3, resolve as resolve2 } from "node:path";
 import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 
 // src/frame-capture.ts
@@ -35044,22 +35044,62 @@ async function copyPngToClipboard(pngBuffer) {
   }
 }
 
+// src/video-progress.ts
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync, renameSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname } from "node:path";
+var MAX_ENTRIES = 200;
+
+class VideoProgressStore {
+  path;
+  entries = [];
+  constructor(path) {
+    this.path = path;
+    if (!existsSync2(path))
+      return;
+    try {
+      const data = JSON.parse(readFileSync(path, "utf8"));
+      if (Array.isArray(data)) {
+        this.entries = data.filter((item) => typeof item?.fileId === "string" && /^[a-f0-9]{16}$/.test(item.fileId) && Number.isFinite(item.mtimeMs) && Number.isSafeInteger(item.size) && Number.isFinite(item.seconds) && item.seconds >= 0 && Number.isFinite(item.updatedAt) && item.updatedAt <= Date.now() + 60000).slice(0, MAX_ENTRIES);
+      }
+    } catch (err) {
+      console.error("[local-media-preview] 读取视频播放进度失败:", err);
+    }
+  }
+  read({ fileId, size, mtimeMs }) {
+    return this.entries.find((item) => item.fileId === fileId && item.size === size && item.mtimeMs === mtimeMs)?.seconds ?? 0;
+  }
+  save({ fileId, size, mtimeMs }, seconds, updatedAt) {
+    const previous = this.entries.find((item) => item.fileId === fileId);
+    if (previous && updatedAt <= previous.updatedAt)
+      return;
+    const next = [
+      { fileId, size, mtimeMs, seconds, updatedAt },
+      ...this.entries.filter((item) => item.fileId !== fileId)
+    ].slice(0, MAX_ENTRIES);
+    mkdirSync2(dirname(this.path), { recursive: true });
+    const temp = this.path + "." + process.pid + ".tmp";
+    writeFileSync2(temp, JSON.stringify(next), { mode: 384 });
+    renameSync(temp, this.path);
+    this.entries = next;
+  }
+}
+
 // src/media-http.ts
 import { execFile as execFile2 } from "node:child_process";
 import { createHash, randomBytes as randomBytes2 } from "node:crypto";
 import {
   createReadStream,
-  existsSync as existsSync2,
-  mkdirSync as mkdirSync2,
+  existsSync as existsSync3,
+  mkdirSync as mkdirSync3,
   readdirSync as readdirSync2,
-  readFileSync,
+  readFileSync as readFileSync2,
   realpathSync,
   statSync as statSync2,
-  writeFileSync as writeFileSync2
+  writeFileSync as writeFileSync3
 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
-import { basename as basename2, delimiter, dirname, extname as extname2, isAbsolute, join as join2, resolve, sep } from "node:path";
+import { basename as basename2, delimiter, dirname as dirname2, extname as extname2, isAbsolute, join as join2, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
@@ -35068,6 +35108,10 @@ var MAX_SCAN_DEPTH = 6;
 var MAX_CANDIDATES = 20;
 var MAX_RECENT_FILES = 20;
 var MAX_RECENT_ROOTS = 16;
+var MAX_METADATA_CACHE_ENTRIES = 256;
+var MAX_SIBLING_FILES = 200;
+var MEDIA_CACHE_CONTROL = "private, max-age=300";
+var metadataCache = new Map;
 var SKIP_DIRS = new Set([
   "node_modules",
   ".git",
@@ -35126,7 +35170,7 @@ var MEDIA_MIME_TYPES = {
 };
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Range, x-sidecar-token",
   "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges"
 };
@@ -35156,10 +35200,10 @@ function createDefaultState() {
 function loadPersistedState(statePath) {
   const defaults = createDefaultState();
   try {
-    if (!existsSync2(statePath)) {
+    if (!existsSync3(statePath)) {
       return defaults;
     }
-    const parsed = JSON.parse(readFileSync(statePath, "utf-8"));
+    const parsed = JSON.parse(readFileSync2(statePath, "utf-8"));
     const rawGlobal = parsed.globalAudioPref;
     const globalAudioPref = {
       muted: typeof rawGlobal?.muted === "boolean" ? rawGlobal.muted : defaults.globalAudioPref.muted,
@@ -35196,8 +35240,8 @@ function loadPersistedState(statePath) {
 }
 function savePersistedState(statePath, state) {
   try {
-    mkdirSync2(dirname(statePath), { recursive: true });
-    writeFileSync2(statePath, JSON.stringify(state, null, 2), "utf-8");
+    mkdirSync3(dirname2(statePath), { recursive: true });
+    writeFileSync3(statePath, JSON.stringify(state, null, 2), "utf-8");
   } catch (err) {
     console.error("[local-media-preview] 保存状态文件失败:", err);
   }
@@ -35256,11 +35300,11 @@ function resolveInputPath(rawInput) {
     return null;
   }
   const resolved = resolve(expanded);
-  if (!existsSync2(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
+  if (!existsSync3(resolved) && /\\[ \t'"()&;]/.test(trimmed)) {
     const unescaped = expandHome(trimmed.replace(/\\([ \t'"()&;])/g, "$1"));
     if (isAbsolute(unescaped)) {
       const resolvedUnescaped = resolve(unescaped);
-      if (existsSync2(resolvedUnescaped)) {
+      if (existsSync3(resolvedUnescaped)) {
         return resolvedUnescaped;
       }
     }
@@ -35325,7 +35369,7 @@ function validateMediaFilePath(rawFilePath) {
   if (!isPathAllowed(absFile)) {
     throw new Error("安全限制：禁止访问系统敏感目录或凭据路径");
   }
-  if (!existsSync2(absFile)) {
+  if (!existsSync3(absFile)) {
     throw new Error(`媒体文件不存在：${absFile}`);
   }
   const st = statSync2(absFile);
@@ -35354,11 +35398,11 @@ function getConfiguredScanRoots() {
 function detectProjectForFile(realFilePath, knownRoots = []) {
   const realFile = resolveRealPathSafely(realFilePath);
   const homeReal = resolveRealPathSafely(homedir());
-  const startDir = dirname(realFile);
+  const startDir = dirname2(realFile);
   let cursor = startDir;
-  while (cursor && cursor !== dirname(cursor)) {
+  while (cursor && cursor !== dirname2(cursor)) {
     try {
-      if (existsSync2(join2(cursor, ".git"))) {
+      if (existsSync3(join2(cursor, ".git"))) {
         return {
           projectKey: cursor,
           projectName: basename2(cursor) || cursor
@@ -35368,7 +35412,7 @@ function detectProjectForFile(realFilePath, knownRoots = []) {
     if (cursor === homeReal) {
       break;
     }
-    cursor = dirname(cursor);
+    cursor = dirname2(cursor);
   }
   const containerRoots = [...knownRoots, ...getConfiguredScanRoots()].map((item) => item.trim()).filter((item) => item.length > 0 && isAbsolute(item));
   let bestRoot = "";
@@ -35396,8 +35440,8 @@ function detectProjectForFile(realFilePath, knownRoots = []) {
   }
   let fallbackDir = startDir;
   const dirNameLower = basename2(fallbackDir).toLowerCase();
-  const parentDir = dirname(fallbackDir);
-  if (GENERIC_ARTIFACT_DIRS.has(dirNameLower) && parentDir && parentDir !== fallbackDir && parentDir !== dirname(parentDir) && (isPathInsideRoot(parentDir, homeReal) || !isPathInsideRoot(fallbackDir, homeReal))) {
+  const parentDir = dirname2(fallbackDir);
+  if (GENERIC_ARTIFACT_DIRS.has(dirNameLower) && parentDir && parentDir !== fallbackDir && parentDir !== dirname2(parentDir) && (isPathInsideRoot(parentDir, homeReal) || !isPathInsideRoot(fallbackDir, homeReal))) {
     fallbackDir = parentDir;
   }
   return {
@@ -35443,6 +35487,17 @@ function parseFraction(raw) {
   return Number.isFinite(val) ? val : 0;
 }
 async function probeMediaMetadata(realPath) {
+  let cacheKey = "";
+  try {
+    const st = statSync2(realPath);
+    cacheKey = `${realPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+    const cached2 = metadataCache.get(cacheKey);
+    if (cached2) {
+      return cached2;
+    }
+  } catch {
+    return null;
+  }
   try {
     const { stdout } = await execFileAsync2("ffprobe", ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", realPath], {
       encoding: "utf-8",
@@ -35460,7 +35515,7 @@ async function probeMediaMetadata(realPath) {
     const sampleRateRaw = typeof audioStream?.sample_rate === "string" ? Number.parseInt(audioStream.sample_rate, 10) : 0;
     const fpsAvg = parseFraction(videoStream?.avg_frame_rate);
     const fpsNominal = parseFraction(videoStream?.r_frame_rate);
-    return {
+    const metadata = {
       width: typeof videoStream?.width === "number" ? videoStream.width : 0,
       height: typeof videoStream?.height === "number" ? videoStream.height : 0,
       fps: fpsAvg > 0 ? fpsAvg : fpsNominal,
@@ -35472,9 +35527,63 @@ async function probeMediaMetadata(realPath) {
       sampleRate: Number.isFinite(sampleRateRaw) ? sampleRateRaw : 0,
       channels: typeof audioStream?.channels === "number" ? audioStream.channels : 0
     };
+    if (cacheKey) {
+      if (metadataCache.size >= MAX_METADATA_CACHE_ENTRIES) {
+        const oldestKey = metadataCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          metadataCache.delete(oldestKey);
+        }
+      }
+      metadataCache.set(cacheKey, metadata);
+    }
+    return metadata;
   } catch {
     return null;
   }
+}
+function listSiblingMediaFiles(realFilePath) {
+  const dir = dirname2(realFilePath);
+  if (!dir || !existsSync3(dir) || !isPathAllowed(dir)) {
+    return [];
+  }
+  let entries;
+  try {
+    entries = readdirSync2(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const seen = new Set;
+  const items = [];
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) {
+      continue;
+    }
+    if (!isMediaFilename(entry.name)) {
+      continue;
+    }
+    const candidatePath = join2(dir, entry.name);
+    if (!isPathAllowed(candidatePath)) {
+      continue;
+    }
+    try {
+      const st = statSync2(candidatePath);
+      if (!st.isFile()) {
+        continue;
+      }
+      const realPath = resolveRealPathSafely(candidatePath);
+      if (!isPathAllowed(realPath) || seen.has(realPath)) {
+        continue;
+      }
+      seen.add(realPath);
+      items.push({
+        path: realPath,
+        name: basename2(realPath),
+        kind: getMediaKind(realPath)
+      });
+    } catch {}
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true, sensitivity: "base" }));
+  return items.slice(0, MAX_SIBLING_FILES);
 }
 
 class MediaRegistry {
@@ -35483,8 +35592,7 @@ class MediaRegistry {
     const realPath = validateMediaFilePath(rawFilePath);
     const st = statSync2(realPath);
     const fileId = computeFileId(realPath);
-    this.#entries.set(fileId, realPath);
-    return {
+    const info = {
       fileId,
       path: realPath,
       name: basename2(realPath),
@@ -35495,9 +35603,14 @@ class MediaRegistry {
       mtimeMs: st.mtimeMs,
       streamUrl: `/media/${fileId}`
     };
+    this.#entries.set(fileId, info);
+    return info;
+  }
+  getInfo(fileId) {
+    return this.#entries.get(fileId);
   }
   getPath(fileId) {
-    return this.#entries.get(fileId);
+    return this.getInfo(fileId)?.path;
   }
 }
 function parseByteRange(rangeHeader, fileSize) {
@@ -35558,7 +35671,7 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
     return;
   }
   const realPath = registry2.getPath(fileId);
-  if (!realPath || !isPathAllowed(realPath) || !existsSync2(realPath)) {
+  if (!realPath || !isPathAllowed(realPath) || !existsSync3(realPath)) {
     sendJson(res, 404, { error: "目标媒体文件未注册或不存在" });
     return;
   }
@@ -35576,6 +35689,7 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
   }
   const fileSize = st.size;
   const contentType = getMediaMimeType(realPath);
+  const etag = `"${fileId}-${fileSize}-${Math.trunc(st.mtimeMs)}"`;
   const rangeHeader = req.headers.range;
   if (typeof rangeHeader === "string" && rangeHeader.trim().length > 0) {
     const parsed = parseByteRange(rangeHeader, fileSize);
@@ -35596,7 +35710,8 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
       "Content-Range": `bytes ${start}-${end}/${fileSize}`,
       "Content-Length": chunkLength,
       "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store",
+      "Cache-Control": MEDIA_CACHE_CONTROL,
+      ETag: etag,
       ...CORS_HEADERS
     });
     if (method === "HEAD") {
@@ -35623,7 +35738,8 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
     "Content-Type": contentType,
     "Content-Length": fileSize,
     "Accept-Ranges": "bytes",
-    "Cache-Control": "no-store",
+    "Cache-Control": MEDIA_CACHE_CONTROL,
+    ETag: etag,
     ...CORS_HEADERS
   });
   if (method === "HEAD") {
@@ -35644,6 +35760,29 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
     res.end();
   });
   stream.pipe(res);
+}
+function saveVideoProgress(res, file2, params, store) {
+  if (file2?.kind !== "video") {
+    sendJson(res, 404, { error: "未注册的视频" });
+    return;
+  }
+  if (params.get("v") !== String(file2.mtimeMs) || params.get("size") !== String(file2.size)) {
+    sendJson(res, 409, { error: "视频版本已变化" });
+    return;
+  }
+  const seconds = Number(params.get("seconds")?.trim() || NaN);
+  const updatedAt = Number(params.get("updatedAt") || NaN);
+  if (!Number.isFinite(seconds) || seconds < 0 || !Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt > Date.now() + 60000) {
+    sendJson(res, 400, { error: "播放进度无效" });
+    return;
+  }
+  try {
+    store.save(file2, seconds, updatedAt);
+    sendJson(res, 200, { ok: true });
+  } catch (err) {
+    console.error("[local-media-preview] 保存视频播放进度失败:", err);
+    sendJson(res, 500, { error: "无法保存视频进度" });
+  }
 }
 async function startMediaHttpServer(options = {}) {
   const port = options.port ?? 0;
@@ -35666,15 +35805,21 @@ async function startMediaHttpServer(options = {}) {
       sendJson(res, 200, { ok: true, port: listeningPort });
       return;
     }
-    if ((method === "GET" || method === "HEAD") && pathname.startsWith("/media/")) {
+    if (pathname.startsWith("/media/")) {
       const requestToken = extractRequestToken(req, reqUrl);
       if (token && requestToken !== token) {
         sendJson(res, 401, { error: "未授权访问，缺少或无效的令牌" });
         return;
       }
-      const fileId = pathname.slice("/media/".length);
-      handleMediaRequest(req, res, registry2, fileId, method);
-      return;
+      if (method === "GET" || method === "HEAD") {
+        handleMediaRequest(req, res, registry2, pathname.slice("/media/".length), method);
+        return;
+      }
+      const match = /^\/media\/([a-f0-9]{16})\/progress$/.exec(pathname);
+      if (method === "POST" && match && options.videoProgress) {
+        saveVideoProgress(res, registry2.getInfo(match[1]), reqUrl.searchParams, options.videoProgress);
+        return;
+      }
     }
     sendJson(res, 404, { error: "未找到请求的路由" });
   });
@@ -35704,7 +35849,7 @@ async function startMediaHttpServer(options = {}) {
 function toMediaCandidate(rawPath, source) {
   try {
     const absPath = resolve(rawPath);
-    if (!isPathAllowed(absPath) || !isMediaFilename(absPath) || !existsSync2(absPath)) {
+    if (!isPathAllowed(absPath) || !isMediaFilename(absPath) || !existsSync3(absPath)) {
       return null;
     }
     const st = statSync2(absPath);
@@ -35747,7 +35892,7 @@ function getDefaultFallbackRoots() {
     if (!raw || !isAbsolute(raw))
       continue;
     const realDir = resolveRealPathSafely(raw);
-    if (seen.has(realDir) || !isPathAllowed(realDir) || !existsSync2(realDir))
+    if (seen.has(realDir) || !isPathAllowed(realDir) || !existsSync3(realDir))
       continue;
     try {
       if (statSync2(realDir).isDirectory()) {
@@ -35764,7 +35909,7 @@ function isSameFilename(a, b) {
 function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH, deadlineMs) {
   const hits = [];
   const rootAbs = resolve(rootDir);
-  if (!isPathAllowed(rootAbs) || !existsSync2(rootAbs)) {
+  if (!isPathAllowed(rootAbs) || !existsSync3(rootAbs)) {
     return hits;
   }
   const stack = [{ dir: rootAbs, depth: 0 }];
@@ -35806,7 +35951,7 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
 function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
   const hits = [];
   const rootAbs = resolve(brainDir);
-  if (!isPathAllowed(rootAbs) || !existsSync2(rootAbs)) {
+  if (!isPathAllowed(rootAbs) || !existsSync3(rootAbs)) {
     return hits;
   }
   let entries;
@@ -35841,7 +35986,7 @@ function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
       break;
     }
     const uploadedDir = join2(convDir, ".user_uploaded");
-    if (existsSync2(uploadedDir)) {
+    if (existsSync3(uploadedDir)) {
       try {
         for (const entry of readdirSync2(uploadedDir, { withFileTypes: true })) {
           if (entry.isFile() && isSameFilename(entry.name, targetName)) {
@@ -35850,6 +35995,11 @@ function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
         }
       } catch {}
     }
+  }
+  if (hits.length > 0) {
+    return hits;
+  }
+  for (const { dir: convDir } of convDirs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
@@ -35935,16 +36085,32 @@ async function resolveMediaCandidates(params) {
     if (isSameFilename(basename2(recent), targetName)) {
       addCandidate(toMediaCandidate(recent, "recent"));
     }
-    const dir = dirname(recent);
+    const dir = dirname2(recent);
     if (dir && !checkedDirs.has(dir)) {
       checkedDirs.add(dir);
       addCandidate(toMediaCandidate(join2(dir, targetName), "recent"));
     }
   }
+  if (deduped.size > 0) {
+    const sorted2 = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
+    return {
+      strategy: "recent",
+      bestPath: sorted2[0]?.path || "",
+      candidates: sorted2
+    };
+  }
   if (params.enableSpotlight !== false && process.platform === "darwin") {
     const spotlightHits = await findViaSpotlight(targetName);
     for (const hit of spotlightHits) {
       addCandidate(hit);
+    }
+    if (deduped.size > 0) {
+      const sorted2 = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
+      return {
+        strategy: "spotlight",
+        bestPath: sorted2[0]?.path || "",
+        candidates: sorted2
+      };
     }
   }
   const explicitRoots = params.roots ?? [];
@@ -35955,7 +36121,7 @@ async function resolveMediaCandidates(params) {
       if (Date.now() >= rootsDeadline)
         break;
       const real = resolveRealPathSafely(rootDir);
-      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync2(real))
+      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync3(real))
         continue;
       seenExplicit.add(real);
       const hits = scanMatchingMediaInDir(real, targetName, "roots", MAX_SCAN_DEPTH, rootsDeadline);
@@ -35964,7 +36130,7 @@ async function resolveMediaCandidates(params) {
       }
     }
   }
-  if (params.brainDir && existsSync2(params.brainDir)) {
+  if (params.brainDir && existsSync3(params.brainDir)) {
     const brainDeadline = Date.now() + 400;
     const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, brainDeadline);
     for (const hit of brainHits) {
@@ -35977,7 +36143,7 @@ async function resolveMediaCandidates(params) {
     const seenRoots = new Set;
     const pushSpec = (dir, maxDepth) => {
       const real = resolveRealPathSafely(dir);
-      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync2(real)) {
+      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync3(real)) {
         seenRoots.add(real);
         scanSpecs.push({ dir: real, maxDepth });
       }
@@ -36058,7 +36224,7 @@ async function listOpenWithApps(absFilePath) {
         isDefault: Boolean(defaultPath && appPath === defaultPath)
       });
     }
-    if (defaultPath && !seen.has(defaultPath) && defaultPath.endsWith(".app") && existsSync2(defaultPath)) {
+    if (defaultPath && !seen.has(defaultPath) && defaultPath.endsWith(".app") && existsSync3(defaultPath)) {
       normalized.push({
         name: basename2(defaultPath, ".app"),
         path: defaultPath,
@@ -36087,7 +36253,7 @@ async function openInExternalPlayer(absFilePath, options = {}) {
     }
     if (typeof options.appPath === "string" && options.appPath.trim()) {
       const targetApp = resolve(options.appPath.trim());
-      if (!isAbsolute(targetApp) || !targetApp.endsWith(".app") || !existsSync2(targetApp)) {
+      if (!isAbsolute(targetApp) || !targetApp.endsWith(".app") || !existsSync3(targetApp)) {
         throw new Error(`无效的应用路径：${options.appPath}`);
       }
       await execFileAsync2("open", ["-a", targetApp, validPath], { timeout: 5000 });
@@ -36117,7 +36283,7 @@ async function openInExternalPlayer(absFilePath, options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-media-preview";
-var SERVER_VERSION = "1.0.3";
+var SERVER_VERSION = "1.0.5";
 var APP_URI = "ui://local-media-preview/app.html";
 var ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 function parseDataDirArg(argv) {
@@ -36137,17 +36303,17 @@ function parseDataDirArg(argv) {
 }
 function resolveUiHtmlPath() {
   const envPath = process.env.LMP_APP_HTML?.trim();
-  if (envPath && existsSync3(envPath)) {
+  if (envPath && existsSync4(envPath)) {
     return envPath;
   }
-  const currentDir = dirname2(fileURLToPath2(import.meta.url));
+  const currentDir = dirname3(fileURLToPath2(import.meta.url));
   const candidates = [
     join3(currentDir, "ui.html"),
     join3(currentDir, "..", "dist", "ui.html"),
     join3(currentDir, "..", "..", "dist", "ui.html")
   ];
   for (const candidate of candidates) {
-    if (existsSync3(candidate)) {
+    if (existsSync4(candidate)) {
       return candidate;
     }
   }
@@ -36160,7 +36326,7 @@ function appendDebugLog(dataDir, entry) {
     ...entry
   };
   try {
-    mkdirSync3(dataDir, { recursive: true });
+    mkdirSync4(dataDir, { recursive: true });
     appendFileSync(logPath, `${JSON.stringify(record3)}
 `, "utf-8");
   } catch (err) {
@@ -36179,11 +36345,14 @@ async function createMediaMcpRuntime(options = {}) {
   const copyPng = options.copyPngFn ?? copyPngToClipboard;
   const enableSpotlight = options.enableSpotlight ?? true;
   const includeFallbackRoots = options.includeFallbackRoots ?? true;
+  const videoProgress = new VideoProgressStore(join3(dataDir, "video-progress.json"));
   const mediaHttp = await startMediaHttpServer({
+    videoProgress,
     port: options.mediaPort ?? 0,
     token: options.mediaToken
   });
   let state = loadPersistedState(statePath);
+  let cachedUiHtml = null;
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
   async function getClientRootPaths() {
     try {
@@ -36196,7 +36365,7 @@ async function createMediaMcpRuntime(options = {}) {
       const paths = [];
       for (const item of roots) {
         const resolved = typeof item?.uri === "string" ? resolveInputPath(item.uri) : null;
-        if (resolved && isPathAllowed(resolved) && existsSync3(resolved)) {
+        if (resolved && isPathAllowed(resolved) && existsSync4(resolved)) {
           try {
             if (statSync3(resolved).isDirectory() && !paths.includes(resolved)) {
               paths.push(resolved);
@@ -36213,12 +36382,18 @@ async function createMediaMcpRuntime(options = {}) {
     const fileInfo = mediaHttp.registry.register(filePath);
     const projectInfo = detectProjectForFile(fileInfo.path, knownRoots);
     const mediaMeta = await probeMediaMetadata(fileInfo.path);
-    state.lastFile = fileInfo.path;
-    state.recentFiles = pushRecentUnique(state.recentFiles, fileInfo.path, MAX_RECENT_FILES);
-    state.recentRoots = pushRecentUnique(state.recentRoots, projectInfo.projectKey, MAX_RECENT_ROOTS);
-    savePersistedState(statePath, state);
+    const siblings = listSiblingMediaFiles(fileInfo.path);
+    const stateChanged = state.lastFile !== fileInfo.path || state.recentFiles[0] !== fileInfo.path || state.recentRoots[0] !== projectInfo.projectKey;
+    if (stateChanged) {
+      state.lastFile = fileInfo.path;
+      state.recentFiles = pushRecentUnique(state.recentFiles, fileInfo.path, MAX_RECENT_FILES);
+      state.recentRoots = pushRecentUnique(state.recentRoots, projectInfo.projectKey, MAX_RECENT_ROOTS);
+      savePersistedState(statePath, state);
+    }
     const audioPref = resolveEffectiveAudioPref(state, projectInfo);
-    return { fileInfo, mediaMeta, projectInfo, audioPref };
+    if (fileInfo.kind === "video")
+      fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
+    return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
   }
   const uiResourceMeta = {
     prefersBorder: false,
@@ -36236,16 +36411,24 @@ async function createMediaMcpRuntime(options = {}) {
     mimeType: L,
     _meta: { ui: uiResourceMeta }
   }, async () => {
-    if (!existsSync3(uiHtmlPath)) {
+    if (!existsSync4(uiHtmlPath)) {
       throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
     }
-    const html = readFileSync2(uiHtmlPath, "utf-8");
+    const st = statSync3(uiHtmlPath);
+    if (!cachedUiHtml || cachedUiHtml.path !== uiHtmlPath || cachedUiHtml.mtimeMs !== st.mtimeMs || cachedUiHtml.size !== st.size) {
+      cachedUiHtml = {
+        path: uiHtmlPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        html: readFileSync3(uiHtmlPath, "utf-8")
+      };
+    }
     return {
       contents: [
         {
           uri: APP_URI,
           mimeType: L,
-          text: html,
+          text: cachedUiHtml.html,
           _meta: { ui: uiResourceMeta }
         }
       ]
@@ -36276,7 +36459,7 @@ async function createMediaMcpRuntime(options = {}) {
       } catch (err) {
         errorMessage = err instanceof Error ? err.message : String(err);
       }
-    } else if (state.lastFile && existsSync3(state.lastFile)) {
+    } else if (state.lastFile && existsSync4(state.lastFile)) {
       try {
         payload = await buildMediaPayload(state.lastFile, roots);
         resolvedStrategy = "recent";
@@ -36318,6 +36501,7 @@ async function createMediaMcpRuntime(options = {}) {
         audioPref: payload?.audioPref ?? { ...state.globalAudioPref, inheritedFrom: "global" },
         audioScope: state.audioScope,
         projectPrefs: state.projectPrefs,
+        siblings: payload?.siblings ?? [],
         streamUrl: payload?.fileInfo.streamUrl ?? "",
         error: errorMessage || undefined,
         debugLogPath,
@@ -36396,6 +36580,7 @@ async function createMediaMcpRuntime(options = {}) {
         audioPref: payload?.audioPref ?? { ...state.globalAudioPref, inheritedFrom: "global" },
         audioScope: state.audioScope,
         projectPrefs: state.projectPrefs,
+        siblings: payload?.siblings ?? [],
         streamUrl: payload?.fileInfo.streamUrl ?? "",
         debugLogPath,
         state
@@ -36435,6 +36620,7 @@ async function createMediaMcpRuntime(options = {}) {
         audioPref: payload.audioPref,
         audioScope: state.audioScope,
         projectPrefs: state.projectPrefs,
+        siblings: payload.siblings,
         streamUrl: payload.fileInfo.streamUrl,
         state
       }

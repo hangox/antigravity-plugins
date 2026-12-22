@@ -1,199 +1,8 @@
 /**
- * HTML 令牌注入与多文件相对资源桥接模块
- * - 严格保留外链、data/blob URI 与 # 锚点（含 SVG url(#...)），仅对相对路径资源追加 ?token=
- * - 完整跳过 <script> 代码体与 HTML 注释，避免误改模板字符串或脚本逻辑
- * - 注入运行时桥接脚本，使动态赋值的图片、脚本、样式与 fetch/XHR 同样携带鉴权凭据
+ * HTML 预览脚本注入模块
+ * - 注入运行时窄屏半露抽屉自动修复脚本与单向标注桥接脚本
+ * - 不修改用户原始 HTML/CSS 资源 URL 与脚本代码体
  */
-
-/** 不应追加 token 的 URI 协议或前缀模式 */
-const SKIP_URL_PATTERN = /^(?:#|\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
-
-/**
- * 为相对或同源路径 URL 追加 token 查询参数；
- * 对空串、# 锚点（含 SVG url(#id)）、http(s)://、//、data:、blob:、mailto:、tel:、javascript:、about: 严格原样返回。
- */
-export function appendTokenToRelativeUrl(rawUrl: string, token: string): string {
-  if (!token || typeof rawUrl !== 'string') {
-    return rawUrl;
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed || SKIP_URL_PATTERN.test(trimmed)) {
-    return rawUrl;
-  }
-
-  const hashIdx = trimmed.indexOf('#');
-  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-  const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
-
-  if (!beforeHash) {
-    return rawUrl;
-  }
-
-  const queryIdx = beforeHash.indexOf('?');
-  const queryPart = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : '';
-  if (/(?:^|&)token=/.test(queryPart)) {
-    return rawUrl;
-  }
-
-  const separator = queryIdx >= 0 ? (queryPart.length > 0 && !beforeHash.endsWith('?') && !beforeHash.endsWith('&') ? '&' : '') : '?';
-  const encodedToken = encodeURIComponent(token);
-  return `${beforeHash}${separator}token=${encodedToken}${hashPart}`;
-}
-
-/** 重写 CSS 文本中的 url(...) 相对路径 */
-function rewriteCssUrls(cssText: string, token: string): string {
-  return cssText.replace(
-    /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi,
-    (full, dbl: string | undefined, sgl: string | undefined, bare: string | undefined) => {
-      const quote = dbl !== undefined ? '"' : sgl !== undefined ? "'" : '';
-      const raw = dbl ?? sgl ?? bare ?? '';
-      const rewritten = appendTokenToRelativeUrl(raw, token);
-      if (rewritten === raw) {
-        return full;
-      }
-      return `url(${quote}${rewritten}${quote})`;
-    }
-  );
-}
-
-/** 仅对 HTML 标签开始部分的 src / href / poster 属性重写相对 URL */
-function rewriteHtmlTagAttributes(tagSource: string, token: string): string {
-  return tagSource.replace(
-    /(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi,
-    (full, prefix: string, dbl: string | undefined, sgl: string | undefined) => {
-      const quote = dbl !== undefined ? '"' : "'";
-      const raw = dbl ?? sgl ?? '';
-      const rewritten = appendTokenToRelativeUrl(raw, token);
-      if (rewritten === raw) {
-        return full;
-      }
-      return `${prefix}${quote}${rewritten}${quote}`;
-    }
-  );
-}
-
-/** 构造注入到预览页面 <head> 的轻量运行时鉴权桥接脚本 */
-function buildBridgeScript(token: string): string {
-  const safeTokenJson = JSON.stringify(token);
-  return `<script data-lhp-bridge="1">
-(function(){
-  var T = ${safeTokenJson};
-  if (!T) return;
-  function shouldSign(raw) {
-    if (typeof raw !== 'string') return false;
-    var s = raw.trim();
-    if (!s || s.charAt(0) === '#') return false;
-    if (/^(?:data:|blob:|mailto:|tel:|javascript:|about:)/i.test(s)) return false;
-    try {
-      var u = new URL(s, window.location.href);
-      return u.origin === window.location.origin;
-    } catch (e) {
-      return false;
-    }
-  }
-  function signUrl(raw) {
-    if (!shouldSign(raw)) return raw;
-    try {
-      var s = raw.trim();
-      var u = new URL(s, window.location.href);
-      if (!u.searchParams.has('token')) {
-        u.searchParams.set('token', T);
-      }
-      return u.pathname + u.search + u.hash;
-    } catch (e) {
-      return raw;
-    }
-  }
-  if (typeof window.fetch === 'function') {
-    var origFetch = window.fetch.bind(window);
-    window.fetch = function(input, init) {
-      try {
-        if (typeof input === 'string' || input instanceof URL) {
-          var rawUrl = String(input);
-          if (shouldSign(rawUrl)) {
-            var nextInit = Object.assign({}, init || {});
-            var h = new Headers(nextInit.headers || {});
-            h.set('X-Sidecar-Token', T);
-            nextInit.headers = h;
-            return origFetch(signUrl(rawUrl), nextInit);
-          }
-        } else if (input && typeof input === 'object' && typeof input.url === 'string') {
-          if (shouldSign(input.url)) {
-            var reqHeaders = new Headers(input.headers || {});
-            reqHeaders.set('X-Sidecar-Token', T);
-            var signedReq = new Request(signUrl(input.url), {
-              method: input.method,
-              headers: reqHeaders,
-              body: input.body,
-              mode: input.mode,
-              credentials: input.credentials,
-              cache: input.cache,
-              redirect: input.redirect,
-              referrer: input.referrer,
-              integrity: input.integrity
-            });
-            return origFetch(signedReq, init);
-          }
-        }
-      } catch (e) {}
-      return origFetch(input, init);
-    };
-  }
-  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
-    var origOpen = XMLHttpRequest.prototype.open;
-    var origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function(method, url) {
-      var args = Array.prototype.slice.call(arguments);
-      if (typeof url === 'string' && shouldSign(url)) {
-        args[1] = signUrl(url);
-        this.__lhpSameOrigin = true;
-      } else {
-        this.__lhpSameOrigin = false;
-      }
-      return origOpen.apply(this, args);
-    };
-    XMLHttpRequest.prototype.send = function() {
-      if (this.__lhpSameOrigin) {
-        try { this.setRequestHeader('X-Sidecar-Token', T); } catch (e) {}
-      }
-      return origSend.apply(this, arguments);
-    };
-  }
-  if (typeof Element !== 'undefined' && Element.prototype && Element.prototype.setAttribute) {
-    var origSetAttr = Element.prototype.setAttribute;
-    Element.prototype.setAttribute = function(name, value) {
-      if (typeof name === 'string') {
-        var lower = name.toLowerCase();
-        if ((lower === 'src' || lower === 'href' || lower === 'poster') && typeof value === 'string') {
-          return origSetAttr.call(this, name, signUrl(value));
-        }
-      }
-      return origSetAttr.apply(this, arguments);
-    };
-  }
-  function wrapUrlProp(Proto, prop) {
-    if (!Proto) return;
-    try {
-      var desc = Object.getOwnPropertyDescriptor(Proto, prop);
-      if (!desc || !desc.set || !desc.configurable) return;
-      Object.defineProperty(Proto, prop, {
-        configurable: true,
-        enumerable: desc.enumerable,
-        get: desc.get,
-        set: function(val) {
-          return desc.set.call(this, typeof val === 'string' ? signUrl(val) : val);
-        }
-      });
-    } catch (e) {}
-  }
-  wrapUrlProp(typeof HTMLImageElement !== 'undefined' && HTMLImageElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLLinkElement !== 'undefined' && HTMLLinkElement.prototype, 'href');
-  wrapUrlProp(typeof HTMLSourceElement !== 'undefined' && HTMLSourceElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype, 'src');
-})();
-</script>`;
-}
 
 /** 构造注入到预览页面 <head> 的轻量运行时窄屏抽屉布局保护脚本 */
 function buildLayoutGuardScript(): string {
@@ -2147,7 +1956,7 @@ function insertHeadScript(html: string, scriptBlock: string): string {
 }
 
 /**
- * 注入运行时单向标注桥接脚本；独立于 token 重写，确保无 token 时也可生效。
+ * 注入运行时单向标注桥接脚本。
  */
 export function injectPreviewAnnotationBridge(html: string): string {
   if (typeof html !== 'string' || !html) {
@@ -2160,7 +1969,7 @@ export function injectPreviewAnnotationBridge(html: string): string {
 }
 
 /**
- * 注入运行时窄屏半露抽屉自动修复脚本；独立于 token 重写，确保无 token 时也可生效。
+ * 注入运行时窄屏半露抽屉自动修复脚本。
  */
 export function injectPreviewLayoutGuard(html: string): string {
   if (typeof html !== 'string' || !html) {
@@ -2170,60 +1979,4 @@ export function injectPreviewLayoutGuard(html: string): string {
     return html;
   }
   return insertHeadScript(html, buildLayoutGuardScript());
-}
-
-/**
- * 在 HTML 文本中重写相对路径标签属性/CSS url()，并注入运行时鉴权桥接脚本。
- * 当 token 为空时原样返回输入 HTML。
- */
-export function injectPreviewTokenAndBridge(html: string, token: string): string {
-  if (!token || typeof html !== 'string') {
-    return html;
-  }
-
-  // 分段识别注释、<script>...</script>、<style>...</style>，避免任何脚本体内字符被误改
-  const segmentRegex =
-    /(<!--[\s\S]*?-->)|(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)|(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi;
-
-  let cursor = 0;
-  const parts: string[] = [];
-
-  for (const match of html.matchAll(segmentRegex)) {
-    const matchIndex = match.index ?? 0;
-    if (matchIndex > cursor) {
-      parts.push(rewriteHtmlTagAttributes(html.slice(cursor, matchIndex), token));
-    }
-
-    const [
-      fullMatch,
-      commentBlock,
-      scriptOpen,
-      scriptBody,
-      scriptClose,
-      styleOpen,
-      styleBody,
-      styleClose,
-    ] = match;
-
-    if (commentBlock !== undefined) {
-      parts.push(commentBlock);
-    } else if (scriptOpen !== undefined) {
-      // 只重写 <script ...> 开始标签上的 src 属性，脚本正文完整原样保留
-      parts.push(`${rewriteHtmlTagAttributes(scriptOpen, token)}${scriptBody ?? ''}${scriptClose ?? ''}`);
-    } else if (styleOpen !== undefined) {
-      // 重写 <style> 内的 url(...) 相对路径
-      parts.push(`${styleOpen}${rewriteCssUrls(styleBody ?? '', token)}${styleClose ?? ''}`);
-    } else {
-      parts.push(fullMatch);
-    }
-
-    cursor = matchIndex + fullMatch.length;
-  }
-
-  if (cursor < html.length) {
-    parts.push(rewriteHtmlTagAttributes(html.slice(cursor), token));
-  }
-
-  const rewrittenHtml = parts.join('');
-  return insertHeadScript(rewrittenHtml, buildBridgeScript(token));
 }

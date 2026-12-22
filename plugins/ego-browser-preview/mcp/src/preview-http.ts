@@ -1,3 +1,4 @@
+import { createFrameBuffer } from './ui/frame-buffer.ts';
 /**
  * Ego Browser Preview 本地实时流 HTTP 服务
  * - 仅监听 127.0.0.1 随机端口，强制 token 鉴权（query ?token= 或 header x-ego-token）
@@ -12,6 +13,7 @@ import type { EgoBridge, EgoFrameMeta, EgoMonitorState } from './ego-bridge.ts';
 export interface PreviewActionPayload {
   action:
     | 'selectSpace'
+    | 'autoFollow'
     | 'selectTab'
     | 'pause'
     | 'resume'
@@ -28,6 +30,7 @@ export interface PreviewActionPayload {
     | 'keyInput'
     | 'navigate';
   spaceId?: number;
+  spaceName?: string;
   tabLabel?: string;
   intervalMs?: number;
   kind?: 'click' | 'down' | 'move' | 'up' | 'wheel';
@@ -151,16 +154,11 @@ function renderPipHtml(token: string): string {
   .dot.working {
     background: #10b981;
     box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-    animation: pulse 1.6s infinite;
   }
   .dot.waiting_user { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, 0.7); }
   .dot.paused { background: #94a3b8; }
   .dot.error, .dot.disconnected { background: #ef4444; }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
-    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-  }
+
   .meta {
     flex: 1; min-width: 0;
     display: flex; align-items: center; gap: 6px;
@@ -230,11 +228,10 @@ function renderPipHtml(token: string): string {
     position: absolute; inset: 0;
     width: 100%; height: 100%;
     object-fit: contain;
-    opacity: 0;
-    transition: opacity 80ms linear;
+    visibility: hidden;
     pointer-events: none;
   }
-  .frame.visible { opacity: 1; }
+  .frame.visible { visibility: visible; }
   .empty {
     padding: 16px; text-align: center;
     color: #94a3b8; font-size: 12px; line-height: 1.5;
@@ -267,7 +264,7 @@ function renderPipHtml(token: string): string {
       <span class="host" id="hostText"></span>
     </div>
     <div class="actions" id="actions">
-      <button class="btn" id="btnInteract" title="开启后可在小窗内直接点击和滚动画面（默认关闭防误触）">🖐</button>
+      <button class="btn" id="btnInteract" title="开启后可在小窗内直接点击和滚动画面（默认关闭防误触）">互动</button>
       <button class="btn" id="btnDock" title="复位到右下角">↘</button>
       <button class="btn" id="btnSize" title="放大/缩小小窗">⤢</button>
       <button class="btn" id="btnOpacity" title="切换半透明">◐</button>
@@ -280,8 +277,8 @@ function renderPipHtml(token: string): string {
     <img class="frame" id="imgA" alt="" />
     <img class="frame" id="imgB" alt="" />
     <div class="empty" id="emptyState">
-      <strong>等待 ego-browser 任务…</strong>
-      Agent 启动任务空间后自动直播画面
+      <strong>等待浏览器任务</strong>
+      任务开始后会自动显示画面
     </div>
     <div class="badge-wait" id="waitBadge">等你人工接管中</div>
     <div class="fps-pill" id="fpsPill"></div>
@@ -304,9 +301,12 @@ function renderPipHtml(token: string): string {
   const imgA = document.getElementById('imgA');
   const imgB = document.getElementById('imgB');
 
-  let activeImg = 'A';
-  let loadingSeq = 0;
-  let lastShownSeq = 0;
+  const frames = (${createFrameBuffer.toString()})(imgA, imgB,
+    seq => '/api/frame?token=' + encodeURIComponent(TOKEN) + '&seq=' + seq,
+    () => { emptyState.style.display = 'none'; });
+  let hasSpace = false;
+  let lastSpaceId = null;
+  let trackableSpaces = [];
   let expanded = false;
   let translucent = false;
   let interacting = false;
@@ -331,18 +331,43 @@ function renderPipHtml(token: string): string {
 
   function applyState(st) {
     dot.className = 'dot ' + (st.status || 'idle');
+    if (st.activeSpaceId !== lastSpaceId) {
+      lastSpaceId = st.activeSpaceId;
+      frames.reset();
+    }
+    trackableSpaces = (st.spaces || []).filter(
+      (s) => s.ownership === 'agent' || s.ownership === 'agentDelegatedToUser'
+    );
     if (st.activeSpaceId !== null) {
-      spaceName.textContent = st.activeSpaceName || ('任务 #' + st.activeSpaceId);
+      const baseName = st.activeSpaceName || ('任务 #' + st.activeSpaceId);
+      if (trackableSpaces.length > 1) {
+        const idx = trackableSpaces.findIndex((s) => s.id === st.activeSpaceId);
+        const pos = idx >= 0 ? idx + 1 : 1;
+        spaceName.textContent = baseName + ' (' + pos + '/' + trackableSpaces.length + ')';
+        spaceName.style.cursor = 'pointer';
+        spaceName.style.textDecoration = 'underline dotted rgba(226,232,240,0.45)';
+        spaceName.title = '点击切换下一个任务空间';
+      } else {
+        spaceName.textContent = baseName;
+        spaceName.style.cursor = '';
+        spaceName.style.textDecoration = '';
+        spaceName.title = '';
+      }
       hostText.textContent = extractHost(st.url) || st.title || '';
       btnHandOff.style.display = st.status === 'working' || st.status === 'waiting_user' ? 'inline-flex' : 'none';
       btnHandOff.textContent = st.status === 'waiting_user' ? '去操作' : '接管';
     } else {
       spaceName.textContent = 'Ego 待机中';
+      spaceName.style.cursor = '';
+      spaceName.style.textDecoration = '';
+      spaceName.title = '';
       hostText.textContent = st.status === 'disconnected' ? '未连接' : '';
       btnHandOff.style.display = 'none';
     }
     waitBadge.classList.toggle('show', st.status === 'waiting_user');
-    const hasFrame = st.frameSeq > 0 && st.activeSpaceId !== null;
+    hasSpace = st.activeSpaceId !== null;
+    if (!hasSpace) frames.reset();
+    const hasFrame = hasSpace && frames.ready;
     emptyState.style.display = hasFrame ? 'none' : 'block';
     if (st.status === 'working' && st.fps > 0) {
       fpsPill.textContent = st.fps.toFixed(1) + ' FPS';
@@ -350,29 +375,7 @@ function renderPipHtml(token: string): string {
     } else {
       fpsPill.classList.remove('show');
     }
-    if (st.frameSeq > lastShownSeq) {
-      loadFrame(st.frameSeq);
-    }
-  }
-
-  async function loadFrame(seq) {
-    if (seq <= loadingSeq) return;
-    loadingSeq = seq;
-    const nextKey = activeImg === 'A' ? 'B' : 'A';
-    const nextEl = nextKey === 'A' ? imgA : imgB;
-    const curEl = activeImg === 'A' ? imgA : imgB;
-    const probe = new Image();
-    probe.src = '/api/frame?token=' + encodeURIComponent(TOKEN) + '&seq=' + seq;
-    try {
-      await probe.decode();
-      if (seq < lastShownSeq) return;
-      nextEl.src = probe.src;
-      nextEl.classList.add('visible');
-      curEl.classList.remove('visible');
-      activeImg = nextKey;
-      lastShownSeq = seq;
-      emptyState.style.display = 'none';
-    } catch {}
+    if (hasSpace) frames.load(st.frameSeq);
   }
 
   async function sendAction(payload) {
@@ -384,7 +387,8 @@ function renderPipHtml(token: string): string {
   }
 
   function getRenderedRect() {
-    const img = activeImg === 'A' ? imgA : imgB;
+    if (!frames.ready) return null;
+    const img = frames.image;
     if (!img.naturalWidth || !img.naturalHeight) return null;
     const box = stage.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return null;
@@ -406,8 +410,17 @@ function renderPipHtml(token: string): string {
     setTimeout(() => el.remove(), 320);
   }
 
-  // 阻止按钮区域触发背景拖动
+  // 阻止按钮与可点击空间名区域触发背景拖动
   document.getElementById('actions').addEventListener('mousedown', (e) => e.stopPropagation());
+  spaceName.addEventListener('mousedown', (e) => {
+    if (trackableSpaces.length > 1) e.stopPropagation();
+  });
+  spaceName.addEventListener('click', () => {
+    if (trackableSpaces.length <= 1) return;
+    const idx = trackableSpaces.findIndex((s) => s.id === lastSpaceId);
+    const next = trackableSpaces[(idx + 1) % trackableSpaces.length];
+    if (next) sendAction({ action: 'selectSpace', spaceId: next.id });
+  });
   btnInteract.addEventListener('click', () => {
     interacting = !interacting;
     btnInteract.classList.toggle('interact-on', interacting);
@@ -472,7 +485,7 @@ function renderPipHtml(token: string): string {
   es.addEventListener('frame', (ev) => {
     try {
       const f = JSON.parse(ev.data);
-      if (f && f.seq) loadFrame(f.seq);
+      if (hasSpace && f && f.seq) frames.load(f.seq);
     } catch {}
   });
 })();
@@ -521,8 +534,17 @@ export async function startPreviewHttpServer(
   const executeAction = async (payload: PreviewActionPayload): Promise<PreviewActionResult> => {
     switch (payload.action) {
       case 'selectSpace':
-        if (typeof payload.spaceId === 'number') bridge.selectSpace(payload.spaceId);
+        if (typeof payload.spaceId === 'number') {
+          bridge.selectSpace(payload.spaceId);
+        } else if (typeof payload.spaceName === 'string' && payload.spaceName.trim()) {
+          bridge.selectSpaceByName(payload.spaceName.trim());
+        }
         return { ok: true, state: bridge.getState() };
+      case 'autoFollow': {
+        bridge.setAutoFollow();
+        const st = await bridge.refreshSpaces().catch(() => bridge.getState());
+        return { ok: true, state: st };
+      }
       case 'selectTab':
         if (typeof payload.tabLabel === 'string') bridge.selectTab(payload.tabLabel);
         return { ok: true, state: bridge.getState() };

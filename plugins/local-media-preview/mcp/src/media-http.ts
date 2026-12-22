@@ -23,6 +23,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type { VideoProgressStore } from './video-progress.ts';
 
 const execFileAsync = promisify(execFile);
 const BIND_HOST = '127.0.0.1';
@@ -30,6 +31,11 @@ const MAX_SCAN_DEPTH = 6;
 const MAX_CANDIDATES = 20;
 export const MAX_RECENT_FILES = 20;
 export const MAX_RECENT_ROOTS = 16;
+const MAX_METADATA_CACHE_ENTRIES = 256;
+const MAX_SIBLING_FILES = 200;
+const MEDIA_CACHE_CONTROL = 'private, max-age=300';
+
+const metadataCache = new Map<string, MediaMetadata>();
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -98,7 +104,7 @@ const MEDIA_MIME_TYPES: Record<string, string> = {
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Range, x-sidecar-token',
   'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
 };
@@ -158,6 +164,13 @@ export interface MediaFileInfo {
   size: number;
   mtimeMs: number;
   streamUrl: string;
+  resumeTimeSec?: number;
+}
+
+export interface SiblingMediaItem {
+  path: string;
+  name: string;
+  kind: MediaKind;
 }
 
 export interface MediaCandidate {
@@ -577,8 +590,20 @@ function parseFraction(raw: unknown): number {
   return Number.isFinite(val) ? val : 0;
 }
 
-/** 使用 ffprobe 快速探测音视频流元数据（无 ffprobe 或超时静默返回 null，绝不阻断播放） */
+/** 使用 ffprobe 快速探测音视频流元数据（按路径+大小+修改时间内存缓存，失败静默返回 null） */
 export async function probeMediaMetadata(realPath: string): Promise<MediaMetadata | null> {
+  let cacheKey = '';
+  try {
+    const st = statSync(realPath);
+    cacheKey = `${realPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+    const cached = metadataCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  } catch {
+    return null;
+  }
+
   try {
     const { stdout } = await execFileAsync(
       'ffprobe',
@@ -610,7 +635,7 @@ export async function probeMediaMetadata(realPath: string): Promise<MediaMetadat
     const fpsAvg = parseFraction(videoStream?.avg_frame_rate);
     const fpsNominal = parseFraction(videoStream?.r_frame_rate);
 
-    return {
+    const metadata: MediaMetadata = {
       width: typeof videoStream?.width === 'number' ? videoStream.width : 0,
       height: typeof videoStream?.height === 'number' ? videoStream.height : 0,
       fps: fpsAvg > 0 ? fpsAvg : fpsNominal,
@@ -622,21 +647,85 @@ export async function probeMediaMetadata(realPath: string): Promise<MediaMetadat
       sampleRate: Number.isFinite(sampleRateRaw) ? sampleRateRaw : 0,
       channels: typeof audioStream?.channels === 'number' ? audioStream.channels : 0,
     };
+
+    if (cacheKey) {
+      if (metadataCache.size >= MAX_METADATA_CACHE_ENTRIES) {
+        const oldestKey = metadataCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          metadataCache.delete(oldestKey);
+        }
+      }
+      metadataCache.set(cacheKey, metadata);
+    }
+
+    return metadata;
   } catch {
     return null;
   }
 }
 
+/** 列出目标媒体文件同目录下的所有允许访问的音视频文件（单层非递归、自然序、最多 200 条） */
+export function listSiblingMediaFiles(realFilePath: string): SiblingMediaItem[] {
+  const dir = dirname(realFilePath);
+  if (!dir || !existsSync(dir) || !isPathAllowed(dir)) {
+    return [];
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const items: SiblingMediaItem[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) {
+      continue;
+    }
+    if (!isMediaFilename(entry.name)) {
+      continue;
+    }
+    const candidatePath = join(dir, entry.name);
+    if (!isPathAllowed(candidatePath)) {
+      continue;
+    }
+    try {
+      const st = statSync(candidatePath);
+      if (!st.isFile()) {
+        continue;
+      }
+      const realPath = resolveRealPathSafely(candidatePath);
+      if (!isPathAllowed(realPath) || seen.has(realPath)) {
+        continue;
+      }
+      seen.add(realPath);
+      items.push({
+        path: realPath,
+        name: basename(realPath),
+        kind: getMediaKind(realPath),
+      });
+    } catch {
+      // 忽略损坏符号链接或无权读取文件
+    }
+  }
+
+  items.sort((a, b) =>
+    a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
+  );
+  return items.slice(0, MAX_SIBLING_FILES);
+}
+
 /** 单文件媒体注册表：仅暴露显式注册的单个音视频文件 */
 export class MediaRegistry {
-  #entries = new Map<string, string>();
+  #entries = new Map<string, MediaFileInfo>();
 
   register(rawFilePath: string): MediaFileInfo {
     const realPath = validateMediaFilePath(rawFilePath);
     const st = statSync(realPath);
     const fileId = computeFileId(realPath);
-    this.#entries.set(fileId, realPath);
-    return {
+    const info: MediaFileInfo = {
       fileId,
       path: realPath,
       name: basename(realPath),
@@ -647,10 +736,16 @@ export class MediaRegistry {
       mtimeMs: st.mtimeMs,
       streamUrl: `/media/${fileId}`,
     };
+    this.#entries.set(fileId, info);
+    return info;
+  }
+
+  getInfo(fileId: string): MediaFileInfo | undefined {
+    return this.#entries.get(fileId);
   }
 
   getPath(fileId: string): string | undefined {
-    return this.#entries.get(fileId);
+    return this.getInfo(fileId)?.path;
   }
 }
 
@@ -756,6 +851,7 @@ function handleMediaRequest(
 
   const fileSize = st.size;
   const contentType = getMediaMimeType(realPath);
+  const etag = `"${fileId}-${fileSize}-${Math.trunc(st.mtimeMs)}"`;
   const rangeHeader = req.headers.range;
 
   if (typeof rangeHeader === 'string' && rangeHeader.trim().length > 0) {
@@ -778,7 +874,8 @@ function handleMediaRequest(
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Content-Length': chunkLength,
       'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-store',
+      'Cache-Control': MEDIA_CACHE_CONTROL,
+      ETag: etag,
       ...CORS_HEADERS,
     });
 
@@ -808,7 +905,8 @@ function handleMediaRequest(
     'Content-Type': contentType,
     'Content-Length': fileSize,
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'no-store',
+    'Cache-Control': MEDIA_CACHE_CONTROL,
+    ETag: etag,
     ...CORS_HEADERS,
   });
 
@@ -833,11 +931,43 @@ function handleMediaRequest(
   stream.pipe(res);
 }
 
+/** 仅接受已注册视频当前版本的进度，避免旧面板覆盖重新导出的文件。 */
+function saveVideoProgress(
+  res: ServerResponse,
+  file: MediaFileInfo | undefined,
+  params: URLSearchParams,
+  store: VideoProgressStore
+): void {
+  if (file?.kind !== 'video') {
+    sendJson(res, 404, { error: '未注册的视频' });
+    return;
+  }
+  if (params.get('v') !== String(file.mtimeMs) || params.get('size') !== String(file.size)) {
+    sendJson(res, 409, { error: '视频版本已变化' });
+    return;
+  }
+  const seconds = Number(params.get('seconds')?.trim() || NaN);
+  const updatedAt = Number(params.get('updatedAt') || NaN);
+  if (!Number.isFinite(seconds) || seconds < 0 || !Number.isFinite(updatedAt) ||
+      updatedAt <= 0 || updatedAt > Date.now() + 60_000) {
+    sendJson(res, 400, { error: '播放进度无效' });
+    return;
+  }
+  try {
+    store.save(file, seconds, updatedAt);
+    sendJson(res, 200, { ok: true });
+  } catch (err) {
+    console.error('[local-media-preview] 保存视频播放进度失败:', err);
+    sendJson(res, 500, { error: '无法保存视频进度' });
+  }
+}
+
 /** 启动仅监听 127.0.0.1 的 HTTP Range 媒体服务（支持 CORS 预检） */
 export async function startMediaHttpServer(options: {
   port?: number;
   token?: string;
   registry?: MediaRegistry;
+  videoProgress?: VideoProgressStore;
 } = {}): Promise<MediaHttpHandle> {
   const port = options.port ?? 0;
   const token = options.token ?? randomBytes(16).toString('hex');
@@ -863,15 +993,21 @@ export async function startMediaHttpServer(options: {
       return;
     }
 
-    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/media/')) {
+    if (pathname.startsWith('/media/')) {
       const requestToken = extractRequestToken(req, reqUrl);
       if (token && requestToken !== token) {
         sendJson(res, 401, { error: '未授权访问，缺少或无效的令牌' });
         return;
       }
-      const fileId = pathname.slice('/media/'.length);
-      handleMediaRequest(req, res, registry, fileId, method);
-      return;
+      if (method === 'GET' || method === 'HEAD') {
+        handleMediaRequest(req, res, registry, pathname.slice('/media/'.length), method);
+        return;
+      }
+      const match = /^\/media\/([a-f0-9]{16})\/progress$/.exec(pathname);
+      if (method === 'POST' && match && options.videoProgress) {
+        saveVideoProgress(res, registry.getInfo(match[1]), reqUrl.searchParams, options.videoProgress);
+        return;
+      }
     }
 
     sendJson(res, 404, { error: '未找到请求的路由' });
@@ -1064,11 +1200,11 @@ function scanBrainMediaCandidates(
     }
   };
 
+  // 1. 优先直查全部会话的 .user_uploaded 目录；命中即返回，避免继续递归扫描数百个历史会话
   for (const { dir: convDir } of convDirs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    // 1. 优先直查活跃会话的 .user_uploaded 目录（读取目录项以保留磁盘真实大小写文件名）
     const uploadedDir = join(convDir, '.user_uploaded');
     if (existsSync(uploadedDir)) {
       try {
@@ -1081,10 +1217,16 @@ function scanBrainMediaCandidates(
         // 忽略无权访问的 .user_uploaded 目录
       }
     }
+  }
+  if (hits.length > 0) {
+    return hits;
+  }
+
+  // 2. .user_uploaded 未命中时，再按修改时间降序有界扫描各会话子目录
+  for (const { dir: convDir } of convDirs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    // 2. 兼顾文件名大小写/NFC 差异及子目录文件
     const subHits = scanMatchingMediaInDir(convDir, targetName, 'brain', 4, deadlineMs);
     for (const subHit of subHits) {
       pushHit(subHit);
@@ -1182,7 +1324,7 @@ export async function resolveMediaCandidates(params: {
     return { strategy: 'none', bestPath: '', candidates: [] };
   }
 
-  // 2. 检查最近打开文件及其同目录兄弟文件
+  // 2. 检查最近打开文件及其同目录兄弟文件（命中即短路返回，跳过慢速扫描）
   const recentFiles = params.recentFiles ?? [];
   const checkedDirs = new Set<string>();
   for (const recent of recentFiles) {
@@ -1195,12 +1337,32 @@ export async function resolveMediaCandidates(params: {
       addCandidate(toMediaCandidate(join(dir, targetName), 'recent'));
     }
   }
+  if (deduped.size > 0) {
+    const sorted = [...deduped.values()]
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, MAX_CANDIDATES);
+    return {
+      strategy: 'recent',
+      bestPath: sorted[0]?.path || '',
+      candidates: sorted,
+    };
+  }
 
-  // 3. macOS Spotlight 优先（走系统索引，通常 20~60ms，零磁盘递归遍历）
+  // 3. macOS Spotlight 优先（走系统索引，命中即短路返回，跳过同步磁盘遍历）
   if (params.enableSpotlight !== false && process.platform === 'darwin') {
     const spotlightHits = await findViaSpotlight(targetName);
     for (const hit of spotlightHits) {
       addCandidate(hit);
+    }
+    if (deduped.size > 0) {
+      const sorted = [...deduped.values()]
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, MAX_CANDIDATES);
+      return {
+        strategy: 'spotlight',
+        bestPath: sorted[0]?.path || '',
+        candidates: sorted,
+      };
     }
   }
 

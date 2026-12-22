@@ -33,8 +33,20 @@ import { PipWindowManager } from './pip-window.ts';
 import { startPreviewHttpServer, type PreviewHttpHandle } from './preview-http.ts';
 
 const SERVER_NAME = 'ego-browser-preview';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.2.1';
 const APP_URI = 'ui://ego-browser-preview/app.html';
+
+/** 检查指定 PID 进程是否仍存活 */
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
 
 /** 解析命令行 --data-dir 参数 */
 function parseDataDirArg(argv: string[]): string {
@@ -179,7 +191,33 @@ export async function createEgoPreviewRuntime(
       // 忽略清理异常
     }
   };
+  const ensureRuntimeFile = (force = false) => {
+    try {
+      if (!existsSync(runtimeFilePath)) {
+        writeRuntimeFile();
+        return;
+      }
+      const raw = JSON.parse(readFileSync(runtimeFilePath, 'utf-8')) as {
+        pid?: number;
+        port?: number;
+        token?: string;
+      };
+      if (force) {
+        if (raw.pid !== process.pid || raw.port !== previewHttp.port || raw.token !== previewHttp.token) {
+          writeRuntimeFile();
+        }
+        return;
+      }
+      if (!raw.pid || !isProcessAlive(raw.pid)) {
+        writeRuntimeFile();
+      }
+    } catch {
+      writeRuntimeFile();
+    }
+  };
   writeRuntimeFile();
+  const runtimeGuardTimer = setInterval(() => ensureRuntimeFile(false), 30_000);
+  runtimeGuardTimer.unref?.();
 
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -249,6 +287,7 @@ export async function createEgoPreviewRuntime(
       },
     },
     async (args) => {
+      ensureRuntimeFile(true);
       if (args?.spaceName?.trim()) {
         bridge.setPreferredSpaceName(args.spaceName.trim());
       } else {
@@ -327,6 +366,7 @@ export async function createEgoPreviewRuntime(
       inputSchema: z.object({
         action: z.enum([
           'selectSpace',
+          'autoFollow',
           'selectTab',
           'pause',
           'resume',
@@ -344,6 +384,7 @@ export async function createEgoPreviewRuntime(
           'navigate',
         ]),
         spaceId: z.number().optional(),
+        spaceName: z.string().optional(),
         tabLabel: z.string().optional(),
         intervalMs: z.number().optional(),
         kind: z.enum(['click', 'down', 'move', 'up', 'wheel']).optional(),
@@ -366,7 +407,15 @@ export async function createEgoPreviewRuntime(
 
       switch (args.action) {
         case 'selectSpace':
-          if (typeof args.spaceId === 'number') bridge.selectSpace(args.spaceId);
+          if (typeof args.spaceId === 'number') {
+            bridge.selectSpace(args.spaceId);
+          } else if (args.spaceName?.trim()) {
+            bridge.selectSpaceByName(args.spaceName.trim());
+          }
+          break;
+        case 'autoFollow':
+          bridge.setAutoFollow();
+          await bridge.refreshSpaces().catch(() => {});
           break;
         case 'selectTab':
           if (typeof args.tabLabel === 'string') bridge.selectTab(args.tabLabel);
@@ -511,6 +560,7 @@ export async function createEgoPreviewRuntime(
   );
 
   const close = async () => {
+    clearInterval(runtimeGuardTimer);
     removeRuntimeFile();
     pip.close();
     await previewHttp.close();

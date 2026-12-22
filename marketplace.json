@@ -7,29 +7,29 @@
   "plugins": [
     {
       "name": "ego-browser-preview",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "description": "在 Antigravity 右侧辅助面板实时预览并直接远程操作 ego-browser 的 Agent 任务空间（鼠标点击/拖拽/滚轮、键盘与中文 IME 输入、地址栏导航），支持一键弹出屏幕右下角置顶悬浮小窗（PiP）、精准接管与画面批注纠偏 pill 同步。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/ego-browser-preview-1.2.0.zip",
-        "sha256": "20b4f966b57227ad4364235564afbd2500c89b9dfa452ce79c922d5b3f41eda9"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.2.0/ego-browser-preview-1.2.1.zip",
+        "sha256": "f0c182098e1aac6f8b027680364ec544596d306bd611e9fc446cd7fa6b927a72"
       }
     },
     {
       "name": "local-html-preview",
-      "version": "2.4.3",
+      "version": "2.4.5",
       "description": "在 Antigravity 右侧辅助面板以 MCP App 预览本地 HTML 页面，支持划词 Comment (C) / Quote (⌘L) 与元素点选，并直接将批注作为 pill 挂起到聊天输入框上方。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/local-html-preview-2.4.3.zip",
-        "sha256": "55c5c1111f087dc00bee1782859760d7c4524c49cd3fe684550dcb534cd5fb24"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.2.0/local-html-preview-2.4.5.zip",
+        "sha256": "21ad3e316a204a8fc8b13481b159581cebb52141aeb1366d860f910a4638b62f"
       }
     },
     {
       "name": "local-media-preview",
-      "version": "1.0.1",
-      "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
+      "version": "1.0.5",
+      "description": "在 Antigravity 内置专业视频/音频播放器，通过本地 HTTP Range 流式播放绕过 200MB 限制，支持逐个视频记忆播放位置、按项目记忆声音/音量/倍速、逐帧进退、截帧复制、多应用打开方式以及带时间码截帧的批注 pill 同步。",
       "source": {
-        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.1.5/local-media-preview-1.0.1.zip",
-        "sha256": "f826e241dc7a80e2a6cc6cdcab0e20a5898a4f34e263a265eddbd8754dd3d404"
+        "url": "https://github.com/hangox/antigravity-plugins/releases/download/catalog-v1.2.0/local-media-preview-1.0.5.zip",
+        "sha256": "e5c75d62a9fe1ab25fe3ca45b19bb75530599ea381e1802a4a9c3065fda61c11"
       }
     }
   ]

@@ -12,10 +12,8 @@ import {
   parseBase64ImageInput,
 } from './clipboard-image.ts';
 import {
-  appendTokenToRelativeUrl,
   injectPreviewAnnotationBridge,
   injectPreviewLayoutGuard,
-  injectPreviewTokenAndBridge,
 } from './html-rewriter.ts';
 import {
   computeHtmlPriority,
@@ -54,17 +52,8 @@ afterAll(() => {
   }
 });
 
-describe('HTML 重写与桥接注入单元测试', () => {
-  test('appendTokenToRelativeUrl 仅对相对路径追加 token', () => {
-    expect(appendTokenToRelativeUrl('images/a.png', 'tok123')).toBe('images/a.png?token=tok123');
-    expect(appendTokenToRelativeUrl('./style.css?v=1#top', 'tok123')).toBe('./style.css?v=1&token=tok123#top');
-    expect(appendTokenToRelativeUrl('app.js?token=old', 'tok123')).toBe('app.js?token=old');
-    expect(appendTokenToRelativeUrl('#section1', 'tok123')).toBe('#section1');
-    expect(appendTokenToRelativeUrl('https://example.com/a.png', 'tok123')).toBe('https://example.com/a.png');
-    expect(appendTokenToRelativeUrl('data:image/png;base64,AAA', 'tok123')).toBe('data:image/png;base64,AAA');
-  });
-
-  test('injectPreviewTokenAndBridge 与 injectPreviewAnnotationBridge 保留 SVG 锚点并注入跨源滚动与快捷键脚本', () => {
+describe('HTML 桥接注入单元测试', () => {
+  test('injectPreviewLayoutGuard 与 injectPreviewAnnotationBridge 保留原始 URL 和 SVG 锚点并注入跨源滚动与快捷键脚本', () => {
     const sample = `<!doctype html>
 <html>
 <head>
@@ -78,15 +67,14 @@ describe('HTML 重写与桥接注入单元测试', () => {
 </body>
 </html>`;
 
-    const out = injectPreviewAnnotationBridge(
-      injectPreviewLayoutGuard(injectPreviewTokenAndBridge(sample, 'tok123'))
-    );
-    expect(out).toContain('href="./s.css?token=tok123"');
-    expect(out).toContain('url(../bg.png?token=tok123)');
+    const out = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(sample));
+    expect(out).toContain('href="./s.css"');
+    expect(out).toContain('url(../bg.png)');
     expect(out).toContain('filter:url(#glow2)');
-    expect(out).toContain('src="images/a.png?token=tok123"');
+    expect(out).toContain('src="images/a.png"');
+    expect(out).not.toContain('?token=');
+    expect(out).not.toContain('<script data-lhp-bridge="1">');
     expect(out).toContain(`const tpl = '<div data-lhp-annotate="1"></div>';`);
-    expect(out).toContain('<script data-lhp-bridge="1">');
     expect(out).toContain('<script data-lhp-layout-guard="1">');
     expect(out).toContain('<script data-lhp-annotate="1">');
     expect(out).toContain('lhp:get-scroll');
@@ -510,9 +498,9 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       // 4. 空参数调用 preview_html({})
       const emptyCall = await client.callTool({ name: 'preview_html', arguments: {} });
       expect(emptyCall.isError).not.toBe(true);
-      const emptySc = emptyCall.structuredContent as { previewOrigin: string; token: string; files: unknown[] };
+      const emptySc = emptyCall.structuredContent as { previewOrigin: string; files: unknown[] };
       expect(emptySc.previewOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-      expect(emptySc.token.length).toBeGreaterThanOrEqual(16);
+      expect('token' in emptySc).toBe(false);
       expect(Array.isArray(emptySc.files)).toBe(true);
 
       // 5. 指定文件路径调用 preview_html({ filePath }) 并通过内置 HTTP 服务验证 HTML + 静态资源
@@ -523,7 +511,6 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(fileCall.isError).not.toBe(true);
       const sc = fileCall.structuredContent as {
         previewOrigin: string;
-        token: string;
         currentFile: { path: string; mountId: string; previewUrl: string };
         currentPreviewUrl: string;
         currentFingerprint: string;
@@ -531,29 +518,26 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(sc.currentFile.path).toBe(targetHtml);
       expect(sc.currentPreviewUrl).toMatch(/^\/site\/[a-f0-9]{12}\//);
 
-      // 未带 token 访问预览页应被 401 拒绝
-      const unauthSiteRes = await fetch(`${sc.previewOrigin}${sc.currentPreviewUrl}`);
-      expect(unauthSiteRes.status).toBe(401);
-
-      // 带 token 访问预览页返回 200 并包含三大注入脚本与跨源滚动/快捷键能力
-      const authSiteRes = await fetch(`${sc.previewOrigin}${sc.currentPreviewUrl}?token=${sc.token}`);
-      expect(authSiteRes.status).toBe(200);
-      expect(authSiteRes.headers.get('content-type')).toContain('text/html');
-      const siteHtml = await authSiteRes.text();
-      expect(siteHtml).toContain('data-lhp-bridge="1"');
+      // 无需 token 即可直接访问预览页并包含布局保护/标注注入脚本，静态资源 URL 保持原样
+      const siteRes = await fetch(`${sc.previewOrigin}${sc.currentPreviewUrl}`);
+      expect(siteRes.status).toBe(200);
+      expect(siteRes.headers.get('content-type')).toContain('text/html');
+      const siteHtml = await siteRes.text();
+      expect(siteHtml).not.toContain('data-lhp-bridge="1"');
       expect(siteHtml).toContain('data-lhp-layout-guard="1"');
       expect(siteHtml).toContain('data-lhp-annotate="1"');
       expect(siteHtml).toContain('lhp:get-scroll');
       expect(siteHtml).toContain('lhp:shortcut');
-      expect(siteHtml).toContain(`href="style.css?token=${sc.token}"`);
-      expect(siteHtml).toContain(`src="images/pixel.png?token=${sc.token}"`);
+      expect(siteHtml).toContain('href="style.css"');
+      expect(siteHtml).toContain('src="images/pixel.png"');
+      expect(siteHtml).not.toContain('?token=');
 
-      // 验证关联静态资源加载
-      const cssRes = await fetch(`${sc.previewOrigin}/site/${sc.currentFile.mountId}/output/design/style.css?token=${sc.token}`);
+      // 验证关联静态资源无需 token 直接加载（兼容 innerHTML 动态插入 <img> 场景）
+      const cssRes = await fetch(`${sc.previewOrigin}/site/${sc.currentFile.mountId}/output/design/style.css`);
       expect(cssRes.status).toBe(200);
       expect(cssRes.headers.get('content-type')).toContain('text/css');
 
-      const pngRes = await fetch(`${sc.previewOrigin}/site/${sc.currentFile.mountId}/output/design/images/pixel.png?token=${sc.token}`);
+      const pngRes = await fetch(`${sc.previewOrigin}/site/${sc.currentFile.mountId}/output/design/images/pixel.png`);
       expect(pngRes.status).toBe(200);
       expect(pngRes.headers.get('content-type')).toContain('image/png');
 
@@ -564,7 +548,7 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
           {
             hostname: u.hostname,
             port: Number(u.port),
-            path: `/site/${sc.currentFile.mountId}/../../etc/passwd?token=${sc.token}`,
+            path: `/site/${sc.currentFile.mountId}/../../etc/passwd`,
             method: 'GET',
           },
           (res) => {
@@ -622,7 +606,6 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const fvSc = fvCall.structuredContent as {
         mode: string;
         previewOrigin: string;
-        token: string;
         fileViewer: { name: string; resourceUri: string };
       };
       expect(fvSc.mode).toBe('file_viewer');
@@ -671,21 +654,17 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(stageCall.isError).not.toBe(true);
       const stageSc = stageCall.structuredContent as {
         previewOrigin: string;
-        token: string;
         previewUrl: string;
       };
       expect(stageSc.previewUrl).toMatch(/^\/inline\/[a-f0-9]{16}$/);
 
-      const unauthInlineRes = await fetch(`${stageSc.previewOrigin}${stageSc.previewUrl}`);
-      expect(unauthInlineRes.status).toBe(401);
-
-      const authInlineRes = await fetch(`${stageSc.previewOrigin}${stageSc.previewUrl}?token=${stageSc.token}`);
-      expect(authInlineRes.status).toBe(200);
-      expect(authInlineRes.headers.get('content-type')).toContain('text/html');
-      const authInlineBody = await authInlineRes.text();
-      expect(authInlineBody).toContain('单文件内联内容');
-      expect(authInlineBody).toContain('data-lhp-layout-guard="1"');
-      expect(authInlineBody).toContain('data-lhp-annotate="1"');
+      const inlineRes = await fetch(`${stageSc.previewOrigin}${stageSc.previewUrl}`);
+      expect(inlineRes.status).toBe(200);
+      expect(inlineRes.headers.get('content-type')).toContain('text/html');
+      const inlineBody = await inlineRes.text();
+      expect(inlineBody).toContain('单文件内联内容');
+      expect(inlineBody).toContain('data-lhp-layout-guard="1"');
+      expect(inlineBody).toContain('data-lhp-annotate="1"');
     } finally {
       await client.close();
     }
@@ -769,7 +748,6 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const sc1 = res1.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { path: string; mountId: string };
         previewUrl?: string;
         state?: { recentRoots: string[] };
@@ -780,7 +758,7 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(sc1.state?.recentRoots ?? []).not.toContain(fakeBrainDir);
 
       const shot1Res = await fetch(
-        `${sc1.previewOrigin}/site/${sc1.file!.mountId}/screenshots/shot.png?token=${sc1.token}`
+        `${sc1.previewOrigin}/site/${sc1.file!.mountId}/screenshots/shot.png`
       );
       expect(shot1Res.status).toBe(200);
       expect(shot1Res.headers.get('content-type')).toContain('image/png');
@@ -796,7 +774,6 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const sc2 = res2.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { path: string; mountId: string };
         previewUrl?: string;
       };
@@ -805,12 +782,12 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(sc2.previewUrl).toMatch(/^\/site\/[a-f0-9]{12}\/qa-report\/index\.html$/);
 
       const shot2Res = await fetch(
-        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/qa-shots/shot.png?token=${sc2.token}`
+        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/qa-shots/shot.png`
       );
       expect(shot2Res.status).toBe(200);
 
       const secretRes = await fetch(
-        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/.system_generated/secret.txt?token=${sc2.token}`
+        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/.system_generated/secret.txt`
       );
       expect(secretRes.status).toBe(403);
 
@@ -828,13 +805,12 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const sc3 = res3.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { path: string; mountId: string };
       };
       expect(sc3.matched).toBe(true);
       expect(sc3.file?.path).toBe(extHtmlPath);
       const asset3Res = await fetch(
-        `${sc3.previewOrigin}/site/${sc3.file!.mountId}/assets/demo.png?token=${sc3.token}`
+        `${sc3.previewOrigin}/site/${sc3.file!.mountId}/assets/demo.png`
       );
       expect(asset3Res.status).toBe(200);
 
@@ -853,13 +829,12 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const sc4 = res4.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { path: string; mountId: string };
       };
       expect(sc4.matched).toBe(true);
       expect(sc4.file?.path).toBe(uriHtmlPath);
       const asset4Res = await fetch(
-        `${sc4.previewOrigin}/site/${sc4.file!.mountId}/assets/pic.png?token=${sc4.token}`
+        `${sc4.previewOrigin}/site/${sc4.file!.mountId}/assets/pic.png`
       );
       expect(asset4Res.status).toBe(200);
     } finally {
@@ -915,16 +890,15 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       });
       expect(openCall.isError).not.toBe(true);
       const openSc = openCall.structuredContent as {
-        token: string;
         currentFile: { mountId: string };
       };
       const mountId = openSc.currentFile.mountId;
 
-      // 1. 通过 sitePath（含 ?token=...）复制本地磁盘光栅图片
+      // 1. 通过 sitePath 复制本地磁盘光栅图片
       const copySiteRes = await client.callTool({
         name: 'app_copy_image',
         arguments: {
-          sitePath: `/site/${mountId}/output/design/images/pixel.png?token=${openSc.token}`,
+          sitePath: `/site/${mountId}/output/design/images/pixel.png`,
         },
       });
       expect(copySiteRes.isError).not.toBe(true);
@@ -1017,14 +991,13 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const resolveSc = resolveRes.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { mountId: string; root: string };
         previewUrl?: string;
       };
       expect(resolveSc.matched).toBe(true);
       expect(resolveSc.previewUrl).toContain('output/replace-report.html');
       const assetResA = await fetch(
-        `${resolveSc.previewOrigin}/site/${resolveSc.file!.mountId}/assets/zh.png?token=${resolveSc.token}`
+        `${resolveSc.previewOrigin}/site/${resolveSc.file!.mountId}/assets/zh.png`
       );
       expect(assetResA.status).toBe(200);
 
@@ -1046,14 +1019,13 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(reopenRes.isError).not.toBe(true);
       const reopenSc = reopenRes.structuredContent as {
         previewOrigin: string;
-        token: string;
         file?: { mountId: string; root: string };
         previewUrl?: string;
       };
       expect(reopenSc.file?.root).toBe(projRoot);
       expect(reopenSc.previewUrl).toContain('/work/output/replace-report.html');
       const assetResB = await fetch(
-        `${reopenSc.previewOrigin}/site/${reopenSc.file!.mountId}/work/assets/zh.png?token=${reopenSc.token}`
+        `${reopenSc.previewOrigin}/site/${reopenSc.file!.mountId}/work/assets/zh.png`
       );
       expect(assetResB.status).toBe(200);
     } finally {
@@ -1100,7 +1072,6 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       const sc = res.structuredContent as {
         matched: boolean;
         previewOrigin: string;
-        token: string;
         file?: { path: string; mountId: string };
         previewUrl?: string;
       };
@@ -1109,14 +1080,14 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(sc.previewUrl).toContain('big-report.html');
 
       const httpRes = await fetch(
-        `${sc.previewOrigin}${sc.previewUrl}?token=${sc.token}`
+        `${sc.previewOrigin}${sc.previewUrl}`
       );
       expect(httpRes.status).toBe(200);
       const body = await httpRes.text();
       expect(body).toContain('Huge Report');
 
       const assetRes = await fetch(
-        `${sc.previewOrigin}/site/${sc.file!.mountId}/big-report-assets/sample.txt?token=${sc.token}`
+        `${sc.previewOrigin}/site/${sc.file!.mountId}/big-report-assets/sample.txt`
       );
       expect(assetRes.status).toBe(200);
       expect(await assetRes.text()).toBe('ok-asset');

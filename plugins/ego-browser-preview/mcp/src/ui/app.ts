@@ -1,3 +1,4 @@
+import { createFrameBuffer } from './frame-buffer.ts';
 /**
  * Ego Browser Preview 右侧辅助面板前端逻辑
  * - 使用 @modelcontextprotocol/ext-apps 与宿主通信、适配浅色/暗色主题
@@ -34,6 +35,7 @@ interface EgoMonitorState {
   pipOpen: boolean;
   pipSupported: boolean;
   intervalMs: number;
+  followMode?: 'auto' | 'pinned';
   activeSpaceId: number | null;
   activeSpaceName: string;
   activeSpaceOwnership: string;
@@ -73,9 +75,11 @@ declare global {
 const els = {
   statusDot: document.getElementById('statusDot') as HTMLElement,
   statusText: document.getElementById('statusText') as HTMLElement,
-  activeSpaceBadge: document.getElementById('activeSpaceBadge') as HTMLElement,
+  topbar: document.querySelector('.topbar') as HTMLElement,
+  root: document.querySelector('.app') as HTMLElement,
   spaceStrip: document.getElementById('spaceStrip') as HTMLElement,
   spaceChips: document.getElementById('spaceChips') as HTMLElement,
+  autoFollowBtn: document.getElementById('autoFollowBtn') as HTMLButtonElement,
   interactBtn: document.getElementById('interactBtn') as HTMLButtonElement,
   pipBtn: document.getElementById('pipBtn') as HTMLButtonElement,
   handOffBtn: document.getElementById('handOffBtn') as HTMLButtonElement,
@@ -105,6 +109,8 @@ const els = {
   pinOverlay: document.getElementById('pinOverlay') as HTMLElement,
   imeSink: document.getElementById('imeSink') as HTMLInputElement,
   emptyState: document.getElementById('emptyState') as HTMLElement,
+  emptyTitle: document.getElementById('emptyTitle') as HTMLElement,
+  emptyDesc: document.getElementById('emptyDesc') as HTMLElement,
   userSpacesBox: document.getElementById('userSpacesBox') as HTMLElement,
   userSpacesList: document.getElementById('userSpacesList') as HTMLUListElement,
   emptyPipBtn: document.getElementById('emptyPipBtn') as HTMLButtonElement,
@@ -133,9 +139,6 @@ const state = {
   appliedInitialSpace: false,
   monitor: null as EgoMonitorState | null,
   eventSource: null as EventSource | null,
-  activeImg: 'A' as 'A' | 'B',
-  loadingSeq: 0,
-  lastShownSeq: 0,
   interacting: true,
   annotating: false,
   urlEditing: false,
@@ -163,7 +166,7 @@ function showToast(text: string): void {
 function getStatusLabel(status: EgoMonitorState['status']): string {
   switch (status) {
     case 'working':
-      return '干活中';
+      return '预览中';
     case 'waiting_user':
       return '等你接管';
     case 'paused':
@@ -173,27 +176,33 @@ function getStatusLabel(status: EgoMonitorState['status']): string {
     case 'error':
       return '异常';
     default:
-      return '待机中';
+      return '待机';
   }
 }
 
-function getActiveImgEl(): HTMLImageElement {
-  return state.activeImg === 'A' ? els.imgA : els.imgB;
-}
+const frames = createFrameBuffer(els.imgA, els.imgB, buildFrameUrl, () => {
+  els.frameBox.classList.remove('hidden');
+  els.emptyState.classList.add('hidden');
+  els.annotateBtn.disabled = false;
+});
 
 /** 渲染顶栏、空间列表、Tab 栏、空状态与提示条 */
 function renderMonitor(m: EgoMonitorState): void {
+  const prev = state.monitor;
   state.monitor = m;
+  if (prev && prev.activeSpaceId !== m.activeSpaceId) frames.reset();
+  els.root.classList.toggle('idle', m.activeSpaceId === null);
 
   els.statusDot.className = `dot ${m.status}`;
-  els.statusText.textContent = getStatusLabel(m.status);
+  if (prev?.status !== m.status) els.statusText.textContent = getStatusLabel(m.status);
 
   // 浮窗按钮
   els.pipBtn.disabled = !m.pipSupported;
-  els.pipBtn.textContent = m.pipOpen ? '收回浮窗' : '弹出浮窗';
+  els.pipBtn.title = m.pipOpen ? '收回浮窗' : '弹出浮窗';
+  els.pipBtn.setAttribute('aria-label', els.pipBtn.title);
   els.pipBtn.classList.toggle('active', m.pipOpen);
   els.emptyPipBtn.disabled = !m.pipSupported;
-  els.emptyPipBtn.textContent = m.pipOpen ? '收回右下角浮窗' : '打开右下角浮窗待机';
+  els.emptyPipBtn.textContent = m.pipOpen ? '收回浮窗' : '打开浮窗';
 
   // 帧率选择同步
   const targetInterval = String(m.intervalMs);
@@ -206,58 +215,56 @@ function renderMonitor(m: EgoMonitorState): void {
     (s) => s.ownership === 'agent' || s.ownership === 'agentDelegatedToUser'
   );
   const userSpaces = m.spaces.filter((s) => s.ownership === 'user');
+  els.root.classList.toggle('single', trackable.length === 1 && trackable[0].id === m.activeSpaceId);
+  els.autoFollowBtn.classList.toggle('hidden', trackable.length <= 1 || m.followMode !== 'pinned');
+  if (prev?.activeSpaceName !== m.activeSpaceName) els.topbar.dataset.space = m.activeSpaceName;
   els.spaceStrip.classList.toggle('hidden', trackable.length === 0);
-  els.spaceChips.innerHTML = '';
-  for (const sp of trackable) {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    const isActive = sp.id === m.activeSpaceId;
-    chip.className = `space-chip${isActive ? ' active' : ''}${sp.ownership === 'agentDelegatedToUser' ? ' waiting_user' : ''}`;
-    const dot = document.createElement('span');
-    dot.className = 'chip-dot';
-    const label = document.createElement('span');
-    label.textContent = sp.name || `任务 #${sp.id}`;
-    chip.appendChild(dot);
-    chip.appendChild(label);
-    if (isActive && m.tabs.length > 0) {
-      const cnt = document.createElement('span');
-      cnt.className = 'chip-count';
-      cnt.textContent = `${m.tabs.length}`;
-      chip.appendChild(cnt);
-    } else if (sp.ownership === 'agentDelegatedToUser') {
-      const cnt = document.createElement('span');
-      cnt.className = 'chip-count';
-      cnt.textContent = '接管中';
-      chip.appendChild(cnt);
-    }
-    chip.title = `${sp.name || `任务 #${sp.id}`} (${sp.ownership})`;
-    chip.addEventListener('click', () => {
-      if (sp.id !== m.activeSpaceId) {
-        void sendControl({ action: 'selectSpace', spaceId: sp.id });
+  const spacesChanged = !prev || prev.activeSpaceId !== m.activeSpaceId || JSON.stringify(prev.spaces) !== JSON.stringify(m.spaces);
+  if (spacesChanged || prev?.tabs.length !== m.tabs.length) {
+    els.spaceChips.innerHTML = '';
+    for (const sp of trackable) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      const isActive = sp.id === m.activeSpaceId;
+      chip.className = `space-chip${isActive ? ' active' : ''}${sp.ownership === 'agentDelegatedToUser' ? ' waiting_user' : ''}`;
+      const dot = document.createElement('span');
+      dot.className = 'chip-dot';
+      const label = document.createElement('span');
+      label.textContent = sp.name || `任务 #${sp.id}`;
+      chip.appendChild(dot);
+      chip.appendChild(label);
+      if (isActive && m.tabs.length > 0) {
+        const cnt = document.createElement('span');
+        cnt.className = 'chip-count';
+        cnt.textContent = `${m.tabs.length}`;
+        chip.appendChild(cnt);
+      } else if (sp.ownership === 'agentDelegatedToUser') {
+        const cnt = document.createElement('span');
+        cnt.className = 'chip-count';
+        cnt.textContent = '接管中';
+        chip.appendChild(cnt);
       }
-    });
-    els.spaceChips.appendChild(chip);
+      chip.disabled = isActive;
+      chip.title = `${sp.name || `任务 #${sp.id}`} (${sp.ownership})`;
+      chip.addEventListener('click', () => {
+        if (sp.id !== m.activeSpaceId) {
+          void sendControl({ action: 'selectSpace', spaceId: sp.id });
+        }
+      });
+      els.spaceChips.appendChild(chip);
+    }
   }
 
-  // 如果 URL query 指定了 ?space=<name>，首次看到匹配空间时自动切换过去
-  if (state.initialSpaceName && !state.appliedInitialSpace) {
-    const matched = trackable.find((s) => s.name === state.initialSpaceName);
-    if (matched) {
-      state.appliedInitialSpace = true;
-      if (matched.id !== m.activeSpaceId) {
-        void sendControl({ action: 'selectSpace', spaceId: matched.id });
-      }
-    }
+  // 如果 URL query 指定了 ?space=<name>，直接交由服务端按名称切换并锁定（不依赖当前是否已出现在列表中）
+  if (state.initialSpaceName && !state.appliedInitialSpace && state.streamOrigin) {
+    state.appliedInitialSpace = true;
+    void sendControl({ action: 'selectSpace', spaceName: state.initialSpaceName });
   }
 
   const hasSpace = m.activeSpaceId !== null;
   const canControl = hasSpace && m.activeSpaceOwnership === 'agent';
-  els.activeSpaceBadge.classList.toggle('hidden', !hasSpace);
-  els.activeSpaceBadge.textContent = hasSpace
-    ? (m.activeSpaceName || `任务 #${m.activeSpaceId}`)
-    : '';
   els.interactBtn.disabled = !canControl;
-  els.interactBtn.textContent = state.interacting && canControl ? '互动中' : '只看';
+  els.interactBtn.textContent = state.interacting && canControl ? '互动' : '只看';
   els.interactBtn.classList.toggle('interact-active', state.interacting && canControl && !state.annotating);
   els.stageWrap.classList.toggle('interacting', state.interacting && canControl && !state.annotating);
   els.navBackBtn.disabled = !canControl;
@@ -267,21 +274,26 @@ function renderMonitor(m: EgoMonitorState): void {
   els.handOffBtn.disabled = !hasSpace;
   els.handOffBtn.textContent = m.status === 'waiting_user' ? '去操作' : '接管';
   els.pauseBtn.disabled = !hasSpace || m.status === 'waiting_user';
-  els.pauseBtn.textContent = m.paused ? '继续' : '暂停';
-  els.annotateBtn.disabled = !hasSpace || state.lastShownSeq === 0;
+  els.pauseBtn.title = m.paused ? '继续预览' : '暂停预览';
+  els.pauseBtn.setAttribute('aria-label', els.pauseBtn.title);
+  els.pauseBtn.classList.toggle('paused', m.paused);
+  els.annotateBtn.disabled = !hasSpace || !frames.ready;
 
   // Tab 与地址栏
   els.subbar.classList.toggle('hidden', !hasSpace);
   if (hasSpace) {
-    els.tabStrip.innerHTML = '';
-    for (const tab of m.tabs) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `tab-chip${tab.label === m.selectedTabLabel ? ' active' : ''}`;
-      btn.textContent = tab.title || tab.url || tab.label;
-      btn.title = `${tab.title}\n${tab.url}`;
-      btn.addEventListener('click', () => void sendControl({ action: 'selectTab', tabLabel: tab.label }));
-      els.tabStrip.appendChild(btn);
+    if (!prev || prev.activeSpaceId !== m.activeSpaceId || prev.selectedTabLabel !== m.selectedTabLabel ||
+        JSON.stringify(prev.tabs) !== JSON.stringify(m.tabs)) {
+      els.tabStrip.innerHTML = '';
+      for (const tab of m.tabs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `tab-chip${tab.label === m.selectedTabLabel ? ' active' : ''}`;
+        btn.textContent = tab.title || tab.url || tab.label;
+        btn.title = `${tab.title}\n${tab.url}`;
+        btn.addEventListener('click', () => void sendControl({ action: 'selectTab', tabLabel: tab.label }));
+        els.tabStrip.appendChild(btn);
+      }
     }
     if (!state.urlEditing) {
       els.urlInput.value = m.url || '';
@@ -298,10 +310,22 @@ function renderMonitor(m: EgoMonitorState): void {
   }
 
   // 空状态与用户空间只读展示
-  const showFrame = hasSpace && (m.frameSeq > 0 || state.lastShownSeq > 0);
+  const showFrame = hasSpace && frames.ready;
   els.frameBox.classList.toggle('hidden', !showFrame);
   els.emptyState.classList.toggle('hidden', showFrame);
   if (!showFrame) {
+    if (m.status === 'waiting_user' && hasSpace) {
+      els.emptyTitle.textContent = '当前任务由你在 Ego 中接管';
+      els.emptyDesc.textContent = '人工操作期间暂停抓帧；点击上方「切回面板」可恢复预览，或点上方标签切换其他任务。';
+    } else if (hasSpace) {
+      els.emptyTitle.textContent = '正在加载任务画面…';
+      els.emptyDesc.textContent = `已切换到「${m.activeSpaceName || `#${m.activeSpaceId}`}」，等待首帧返回。`;
+    } else {
+      els.emptyTitle.textContent = '等待浏览器任务';
+      els.emptyDesc.textContent = '任务开始后，画面会自动显示在这里。';
+    }
+  }
+  if (!showFrame && spacesChanged) {
     els.userSpacesBox.classList.toggle('hidden', userSpaces.length === 0);
     els.userSpacesList.innerHTML = '';
     for (const usp of userSpaces) {
@@ -312,7 +336,7 @@ function renderMonitor(m: EgoMonitorState): void {
     }
   }
 
-  if (m.frameSeq > state.lastShownSeq) {
+  if (hasSpace && m.frameSeq > 0) {
     void loadFrame(m.frameSeq);
   }
 }
@@ -362,33 +386,10 @@ async function sendFastAction(payload: Record<string, unknown>): Promise<boolean
   }
 }
 
-/** 双缓冲零闪烁加载最新 JPEG 帧 */
-async function loadFrame(seq: number): Promise<void> {
-  if (!state.streamOrigin || seq <= state.loadingSeq) return;
-  if (state.mode === 'mcp' && !state.token) return;
-  state.loadingSeq = seq;
-  const nextKey: 'A' | 'B' = state.activeImg === 'A' ? 'B' : 'A';
-  const nextEl = nextKey === 'A' ? els.imgA : els.imgB;
-  const curEl = nextKey === 'A' ? els.imgB : els.imgA;
-  const url = buildFrameUrl(seq);
-
-  const probe = new Image();
-  probe.crossOrigin = 'anonymous';
-  probe.src = url;
-  try {
-    await probe.decode();
-    if (seq < state.lastShownSeq) return;
-    nextEl.src = url;
-    nextEl.classList.add('visible');
-    curEl.classList.remove('visible');
-    state.activeImg = nextKey;
-    state.lastShownSeq = seq;
-    els.frameBox.classList.remove('hidden');
-    els.emptyState.classList.add('hidden');
-    els.annotateBtn.disabled = false;
-  } catch {
-    // 忽略被跳过或解码失败的单帧
-  }
+function loadFrame(seq: number) {
+  if (!state.streamOrigin || (state.mode === 'mcp' && !state.token)) return;
+  if (state.monitor?.activeSpaceId === null) return;
+  return frames.load(seq);
 }
 
 /** 连接到本地 SSE 实时事件流 */
@@ -399,6 +400,7 @@ function connectStream(): void {
     state.eventSource.close();
     state.eventSource = null;
   }
+  frames.reset();
   const url = buildEventsUrl();
   const es = new EventSource(url);
   state.eventSource = es;
@@ -453,6 +455,7 @@ async function fetchStateViaHttp(): Promise<void> {
 async function sendControl(payload: {
   action:
     | 'selectSpace'
+    | 'autoFollow'
     | 'selectTab'
     | 'pause'
     | 'resume'
@@ -466,6 +469,7 @@ async function sendControl(payload: {
     | 'captureNow'
     | 'refreshSpaces';
   spaceId?: number;
+  spaceName?: string;
   tabLabel?: string;
   intervalMs?: number;
 }): Promise<void> {
@@ -499,7 +503,7 @@ async function sendControl(payload: {
       streamOrigin?: string;
       token?: string;
     } | undefined;
-    if (sc?.streamOrigin && sc?.token && (!state.streamOrigin || state.streamOrigin !== sc.streamOrigin)) {
+    if (sc?.streamOrigin && sc?.token && (state.token !== sc.token || state.streamOrigin !== sc.streamOrigin)) {
       state.streamOrigin = sc.streamOrigin;
       state.token = sc.token;
       connectStream();
@@ -553,7 +557,7 @@ function isInteractiveActive(): boolean {
     state.interacting &&
     !state.annotating &&
     Boolean(state.monitor && state.monitor.activeSpaceOwnership === 'agent') &&
-    state.lastShownSeq > 0
+    frames.ready
   );
 }
 
@@ -568,7 +572,7 @@ function showClickRipple(clientX: number, clientY: number): void {
 }
 
 function toNormalizedCoords(clientX: number, clientY: number): { xRatio: number; yRatio: number } | null {
-  const rect = getRenderedImageRect(getActiveImgEl());
+  const rect = getRenderedImageRect(frames.image);
   if (!rect) return null;
   if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) {
     return null;
@@ -705,7 +709,7 @@ function renderAnnotationDock(): void {
 
 function handleStageClick(ev: MouseEvent): void {
   if (!state.annotating) return;
-  const img = getActiveImgEl();
+  const img = frames.image;
   const rect = getRenderedImageRect(img);
   if (!rect) return;
   if (ev.clientX < rect.left || ev.clientX > rect.right || ev.clientY < rect.top || ev.clientY > rect.bottom) {
@@ -777,7 +781,7 @@ async function savePendingAnnotation(): Promise<void> {
   setAnnotating(false);
   renderAnnotationDock();
   await syncPillsToHost();
-  showToast('已挂为纠偏 pill，可直接发送给 AI');
+  showToast(state.hostCaps.updateModelContext ? '已添加到对话上下文' : '已添加到本面板');
 }
 
 // ── 事件绑定 ──
@@ -790,6 +794,7 @@ els.interactBtn.addEventListener('click', () => {
   showToast(state.interacting ? '已开启互动模式：可直接点击/滚动/输入' : '已切换为只看模式（防误触）');
 });
 els.pipBtn.addEventListener('click', () => void sendControl({ action: 'togglePip' }));
+els.autoFollowBtn.addEventListener('click', () => void sendControl({ action: 'autoFollow' }));
 els.emptyPipBtn.addEventListener('click', () => void sendControl({ action: 'togglePip' }));
 els.emptyRefreshBtn.addEventListener('click', () => void sendControl({ action: 'refreshSpaces' }));
 els.handOffBtn.addEventListener('click', () => void sendControl({ action: 'handOff' }));
@@ -1091,6 +1096,22 @@ window.addEventListener('keydown', (e) => {
 const pageParams = new URLSearchParams(window.location.search);
 state.initialSpaceName = pageParams.get('space')?.trim() ?? '';
 
+function applyInitialSpaceFromUrl(): void {
+  if (!state.initialSpaceName || state.appliedInitialSpace || !state.streamOrigin) return;
+  state.appliedInitialSpace = true;
+  void sendControl({ action: 'selectSpace', spaceName: state.initialSpaceName });
+}
+
+function syncSpaceQueryFromLocation(): void {
+  const nextSpace = new URLSearchParams(window.location.search).get('space')?.trim() ?? '';
+  if (!nextSpace || nextSpace === state.initialSpaceName) return;
+  state.initialSpaceName = nextSpace;
+  state.appliedInitialSpace = false;
+  applyInitialSpaceFromUrl();
+}
+window.addEventListener('popstate', syncSpaceQueryFromLocation);
+window.addEventListener('hashchange', syncSpaceQueryFromLocation);
+
 async function startSidecarMode(tokenFromBootstrap?: string): Promise<void> {
   state.mode = 'sidecar';
   state.streamOrigin = window.location.origin;
@@ -1100,9 +1121,10 @@ async function startSidecarMode(tokenFromBootstrap?: string): Promise<void> {
     pageParams.get('__agy_token') ??
     '';
   // Sidecar 模式下批注按钮仅在 MCP 会话可用，保留查看与浮窗/接管等核心能力
-  els.annotateBtn.title = '点击画面打红点批注（MCP 面板下可自动挂为纠偏 pill）';
+  els.annotateBtn.title = '点击画面添加本地批注';
   connectStream();
   await fetchStateViaHttp();
+  applyInitialSpaceFromUrl();
 }
 
 if (window.__EBP_SIDECAR__) {
@@ -1116,7 +1138,7 @@ if (window.__EBP_SIDECAR__) {
       state?: EgoMonitorState;
       pipError?: string;
     } | undefined;
-    if (sc?.streamOrigin && sc?.token) {
+    if (sc?.streamOrigin && sc?.token && (sc.streamOrigin !== state.streamOrigin || sc.token !== state.token)) {
       state.streamOrigin = sc.streamOrigin;
       state.token = sc.token;
       connectStream();
@@ -1150,6 +1172,7 @@ if (window.__EBP_SIDECAR__) {
     if (!state.streamOrigin) {
       await fetchStateViaMcp(true);
     }
+    applyInitialSpaceFromUrl();
   } catch {
     // 非 MCP 宿主环境下自动降级为 Sidecar / 同源 HTTP 模式
     await startSidecarMode();

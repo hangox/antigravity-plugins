@@ -35154,173 +35154,6 @@ import { basename as basename2, dirname as dirname3, extname as extname2, join a
 import { promisify as promisify3 } from "node:util";
 
 // src/html-rewriter.ts
-var SKIP_URL_PATTERN = /^(?:#|\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
-function appendTokenToRelativeUrl(rawUrl, token) {
-  if (!token || typeof rawUrl !== "string") {
-    return rawUrl;
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed || SKIP_URL_PATTERN.test(trimmed)) {
-    return rawUrl;
-  }
-  const hashIdx = trimmed.indexOf("#");
-  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-  const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
-  if (!beforeHash) {
-    return rawUrl;
-  }
-  const queryIdx = beforeHash.indexOf("?");
-  const queryPart = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : "";
-  if (/(?:^|&)token=/.test(queryPart)) {
-    return rawUrl;
-  }
-  const separator = queryIdx >= 0 ? queryPart.length > 0 && !beforeHash.endsWith("?") && !beforeHash.endsWith("&") ? "&" : "" : "?";
-  const encodedToken = encodeURIComponent(token);
-  return `${beforeHash}${separator}token=${encodedToken}${hashPart}`;
-}
-function rewriteCssUrls(cssText, token) {
-  return cssText.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)/gi, (full, dbl, sgl, bare) => {
-    const quote = dbl !== undefined ? '"' : sgl !== undefined ? "'" : "";
-    const raw = dbl ?? sgl ?? bare ?? "";
-    const rewritten = appendTokenToRelativeUrl(raw, token);
-    if (rewritten === raw) {
-      return full;
-    }
-    return `url(${quote}${rewritten}${quote})`;
-  });
-}
-function rewriteHtmlTagAttributes(tagSource, token) {
-  return tagSource.replace(/(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi, (full, prefix, dbl, sgl) => {
-    const quote = dbl !== undefined ? '"' : "'";
-    const raw = dbl ?? sgl ?? "";
-    const rewritten = appendTokenToRelativeUrl(raw, token);
-    if (rewritten === raw) {
-      return full;
-    }
-    return `${prefix}${quote}${rewritten}${quote}`;
-  });
-}
-function buildBridgeScript(token) {
-  const safeTokenJson = JSON.stringify(token);
-  return `<script data-lhp-bridge="1">
-(function(){
-  var T = ${safeTokenJson};
-  if (!T) return;
-  function shouldSign(raw) {
-    if (typeof raw !== 'string') return false;
-    var s = raw.trim();
-    if (!s || s.charAt(0) === '#') return false;
-    if (/^(?:data:|blob:|mailto:|tel:|javascript:|about:)/i.test(s)) return false;
-    try {
-      var u = new URL(s, window.location.href);
-      return u.origin === window.location.origin;
-    } catch (e) {
-      return false;
-    }
-  }
-  function signUrl(raw) {
-    if (!shouldSign(raw)) return raw;
-    try {
-      var s = raw.trim();
-      var u = new URL(s, window.location.href);
-      if (!u.searchParams.has('token')) {
-        u.searchParams.set('token', T);
-      }
-      return u.pathname + u.search + u.hash;
-    } catch (e) {
-      return raw;
-    }
-  }
-  if (typeof window.fetch === 'function') {
-    var origFetch = window.fetch.bind(window);
-    window.fetch = function(input, init) {
-      try {
-        if (typeof input === 'string' || input instanceof URL) {
-          var rawUrl = String(input);
-          if (shouldSign(rawUrl)) {
-            var nextInit = Object.assign({}, init || {});
-            var h = new Headers(nextInit.headers || {});
-            h.set('X-Sidecar-Token', T);
-            nextInit.headers = h;
-            return origFetch(signUrl(rawUrl), nextInit);
-          }
-        } else if (input && typeof input === 'object' && typeof input.url === 'string') {
-          if (shouldSign(input.url)) {
-            var reqHeaders = new Headers(input.headers || {});
-            reqHeaders.set('X-Sidecar-Token', T);
-            var signedReq = new Request(signUrl(input.url), {
-              method: input.method,
-              headers: reqHeaders,
-              body: input.body,
-              mode: input.mode,
-              credentials: input.credentials,
-              cache: input.cache,
-              redirect: input.redirect,
-              referrer: input.referrer,
-              integrity: input.integrity
-            });
-            return origFetch(signedReq, init);
-          }
-        }
-      } catch (e) {}
-      return origFetch(input, init);
-    };
-  }
-  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
-    var origOpen = XMLHttpRequest.prototype.open;
-    var origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function(method, url) {
-      var args = Array.prototype.slice.call(arguments);
-      if (typeof url === 'string' && shouldSign(url)) {
-        args[1] = signUrl(url);
-        this.__lhpSameOrigin = true;
-      } else {
-        this.__lhpSameOrigin = false;
-      }
-      return origOpen.apply(this, args);
-    };
-    XMLHttpRequest.prototype.send = function() {
-      if (this.__lhpSameOrigin) {
-        try { this.setRequestHeader('X-Sidecar-Token', T); } catch (e) {}
-      }
-      return origSend.apply(this, arguments);
-    };
-  }
-  if (typeof Element !== 'undefined' && Element.prototype && Element.prototype.setAttribute) {
-    var origSetAttr = Element.prototype.setAttribute;
-    Element.prototype.setAttribute = function(name, value) {
-      if (typeof name === 'string') {
-        var lower = name.toLowerCase();
-        if ((lower === 'src' || lower === 'href' || lower === 'poster') && typeof value === 'string') {
-          return origSetAttr.call(this, name, signUrl(value));
-        }
-      }
-      return origSetAttr.apply(this, arguments);
-    };
-  }
-  function wrapUrlProp(Proto, prop) {
-    if (!Proto) return;
-    try {
-      var desc = Object.getOwnPropertyDescriptor(Proto, prop);
-      if (!desc || !desc.set || !desc.configurable) return;
-      Object.defineProperty(Proto, prop, {
-        configurable: true,
-        enumerable: desc.enumerable,
-        get: desc.get,
-        set: function(val) {
-          return desc.set.call(this, typeof val === 'string' ? signUrl(val) : val);
-        }
-      });
-    } catch (e) {}
-  }
-  wrapUrlProp(typeof HTMLImageElement !== 'undefined' && HTMLImageElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLLinkElement !== 'undefined' && HTMLLinkElement.prototype, 'href');
-  wrapUrlProp(typeof HTMLSourceElement !== 'undefined' && HTMLSourceElement.prototype, 'src');
-  wrapUrlProp(typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype, 'src');
-})();
-</script>`;
-}
 function buildLayoutGuardScript() {
   return `<script data-lhp-layout-guard="1">
 (function(){
@@ -37288,45 +37121,6 @@ function injectPreviewLayoutGuard(html) {
   }
   return insertHeadScript(html, buildLayoutGuardScript());
 }
-function injectPreviewTokenAndBridge(html, token) {
-  if (!token || typeof html !== "string") {
-    return html;
-  }
-  const segmentRegex = /(<!--[\s\S]*?-->)|(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)|(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi;
-  let cursor = 0;
-  const parts = [];
-  for (const match of html.matchAll(segmentRegex)) {
-    const matchIndex = match.index ?? 0;
-    if (matchIndex > cursor) {
-      parts.push(rewriteHtmlTagAttributes(html.slice(cursor, matchIndex), token));
-    }
-    const [
-      fullMatch,
-      commentBlock,
-      scriptOpen,
-      scriptBody,
-      scriptClose,
-      styleOpen,
-      styleBody,
-      styleClose
-    ] = match;
-    if (commentBlock !== undefined) {
-      parts.push(commentBlock);
-    } else if (scriptOpen !== undefined) {
-      parts.push(`${rewriteHtmlTagAttributes(scriptOpen, token)}${scriptBody ?? ""}${scriptClose ?? ""}`);
-    } else if (styleOpen !== undefined) {
-      parts.push(`${styleOpen}${rewriteCssUrls(styleBody ?? "", token)}${styleClose ?? ""}`);
-    } else {
-      parts.push(fullMatch);
-    }
-    cursor = matchIndex + fullMatch.length;
-  }
-  if (cursor < html.length) {
-    parts.push(rewriteHtmlTagAttributes(html.slice(cursor), token));
-  }
-  const rewrittenHtml = parts.join("");
-  return insertHeadScript(rewrittenHtml, buildBridgeScript(token));
-}
 
 // src/scanner.ts
 import { execFile as execFile2 } from "node:child_process";
@@ -38303,14 +38097,6 @@ async function openInExternalBrowser(absFilePath) {
   }
   throw new Error(`暂不支持在当前平台 (${process.platform}) 自动打开外部浏览器`);
 }
-function extractRequestToken(req, url2) {
-  const headerVal = req.headers["x-sidecar-token"];
-  if (typeof headerVal === "string" && headerVal.trim()) {
-    return headerVal.trim();
-  }
-  const queryVal = url2.searchParams.get("token");
-  return queryVal ? queryVal.trim() : "";
-}
 function sendJson(res, status, payload) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -38419,11 +38205,10 @@ function resolveSiteAssetPath(registry2, pathname, options = {}) {
 }
 async function startPreviewHttpServer(options = {}) {
   const port = options.port ?? 0;
-  const token = options.token ?? randomBytes(16).toString("hex");
   const registry2 = options.registry ?? new MountRegistry;
   const inlineStore = new InlineHtmlStore;
   let listeningPort = port;
-  const handleSiteRequest = (reqUrl, res, requestToken) => {
+  const handleSiteRequest = (reqUrl, res) => {
     const resolved = resolveSiteAssetPath(registry2, reqUrl.pathname, { allowDirectoryIndex: true });
     if (!resolved.ok) {
       res.writeHead(resolved.status, { "Content-Type": "text/plain; charset=utf-8" });
@@ -38434,8 +38219,7 @@ async function startPreviewHttpServer(options = {}) {
       const { realTarget, stat: st, contentType } = resolved;
       if (isHtmlFilename(realTarget)) {
         const rawHtml = readFileSync2(realTarget, "utf-8");
-        const tokenForInjection = requestToken || token;
-        const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(injectPreviewTokenAndBridge(rawHtml, tokenForInjection)));
+        const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store, no-cache, must-revalidate"
@@ -38477,20 +38261,10 @@ async function startPreviewHttpServer(options = {}) {
       return;
     }
     if (method === "GET" && pathname.startsWith("/site/")) {
-      const requestToken = extractRequestToken(req, reqUrl);
-      if (token && requestToken !== token) {
-        sendJson(res, 401, { error: "未授权访问，缺少或无效的令牌" });
-        return;
-      }
-      handleSiteRequest(reqUrl, res, requestToken);
+      handleSiteRequest(reqUrl, res);
       return;
     }
     if (method === "GET" && pathname.startsWith("/inline/")) {
-      const requestToken = extractRequestToken(req, reqUrl);
-      if (token && requestToken !== token) {
-        sendJson(res, 401, { error: "未授权访问，缺少或无效的令牌" });
-        return;
-      }
       const slotId = pathname.slice("/inline/".length);
       if (!/^[a-f0-9]{16}$/.test(slotId)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -38535,7 +38309,6 @@ async function startPreviewHttpServer(options = {}) {
     server,
     port: listeningPort,
     origin: `http://${BIND_HOST}:${listeningPort}`,
-    token,
     registry: registry2,
     stageInlineHtml,
     close
@@ -38608,8 +38381,7 @@ async function createPreviewMcpRuntime(options = {}) {
   const copyImage = options.copyImageFn ?? copyImageBufferToClipboard;
   const enableSpotlight = options.enableSpotlight ?? process.platform === "darwin";
   const previewHttp = await startPreviewHttpServer({
-    port: options.previewPort ?? 0,
-    token: options.previewToken
+    port: options.previewPort ?? 0
   });
   let state = loadPersistedState(statePath);
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
@@ -38863,7 +38635,6 @@ async function createPreviewMcpRuntime(options = {}) {
       content: [{ type: "text", text: summary }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
-        token: previewHttp.token,
         files: payload.files,
         roots: payload.roots,
         currentFile: payload.currentFile,
@@ -38912,7 +38683,6 @@ async function createPreviewMcpRuntime(options = {}) {
       structuredContent: {
         mode: "file_viewer",
         previewOrigin: previewHttp.origin,
-        token: previewHttp.token,
         fileViewer: {
           name: fileName,
           resourceUri
@@ -38966,7 +38736,6 @@ async function createPreviewMcpRuntime(options = {}) {
         structuredContent: {
           matched: true,
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           file: opened.file,
           previewUrl: opened.previewUrl,
           fingerprint: opened.fingerprint,
@@ -39083,7 +38852,6 @@ async function createPreviewMcpRuntime(options = {}) {
         structuredContent: {
           matched: true,
           previewOrigin: previewHttp.origin,
-          token: previewHttp.token,
           file: opened.file,
           previewUrl: opened.previewUrl,
           fingerprint: opened.fingerprint,
@@ -39164,7 +38932,6 @@ async function createPreviewMcpRuntime(options = {}) {
       content: [{ type: "text", text: previewUrl }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
-        token: previewHttp.token,
         previewUrl
       }
     };
@@ -39186,7 +38953,6 @@ async function createPreviewMcpRuntime(options = {}) {
       content: [{ type: "text", text: `scanned ${payload.files.length} files` }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
-        token: previewHttp.token,
         files: payload.files,
         roots: payload.roots,
         directFile: payload.directFile,
@@ -39210,7 +38976,6 @@ async function createPreviewMcpRuntime(options = {}) {
       content: [{ type: "text", text: opened.file?.path || args.filePath }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
-        token: previewHttp.token,
         file: opened.file,
         previewUrl: opened.previewUrl,
         mtimeMs: opened.mtimeMs,

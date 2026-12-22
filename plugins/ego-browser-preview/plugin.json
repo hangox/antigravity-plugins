@@ -1,7 +1,7 @@
 {
   "name": "ego-browser-preview",
   "displayName": "反重力 Ego 浏览器预览",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "在 Antigravity 右侧辅助面板实时预览并直接远程操作 ego-browser 的 Agent 任务空间（鼠标点击/拖拽/滚轮、键盘与中文 IME 输入、地址栏导航），支持一键弹出屏幕右下角置顶悬浮小窗（PiP）、精准接管与画面批注纠偏 pill 同步。",
   "logo": "assets/logo.png",
   "author": {

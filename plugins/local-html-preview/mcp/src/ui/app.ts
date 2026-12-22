@@ -46,7 +46,6 @@ interface FileViewerInput {
 interface ToolPayload {
   mode?: 'file_viewer';
   previewOrigin?: string;
-  token?: string;
   files?: HtmlFileRecord[];
   roots?: string[];
   directFile?: HtmlFileRecord | null;
@@ -220,7 +219,6 @@ const KIND_LABELS: Record<AnnotationItem['kind'], string> = {
 
 const appState = {
   previewOrigin: '',
-  token: '',
   files: [] as HtmlFileRecord[],
   roots: [] as string[],
   persistedState: {
@@ -424,12 +422,7 @@ function truncateText(raw: string, maxLen: number): string {
 function buildIframeSrc(previewUrl: string): string {
   if (!previewUrl || !appState.previewOrigin) return 'about:blank';
   const sep = previewUrl.includes('?') ? '&' : '?';
-  const parts: string[] = [];
-  if (appState.token) {
-    parts.push(`token=${encodeURIComponent(appState.token)}`);
-  }
-  parts.push(`_t=${Date.now()}`);
-  return `${appState.previewOrigin}${previewUrl}${sep}${parts.join('&')}`;
+  return `${appState.previewOrigin}${previewUrl}${sep}_t=${Date.now()}`;
 }
 
 function buildAnnotationSelection(draft: AnnotationDraft): string {
@@ -1607,7 +1600,6 @@ function applySurfaceChrome(): void {
 interface ResolveFileResult {
   matched: boolean;
   previewOrigin?: string;
-  token?: string;
   file?: HtmlFileRecord | null;
   previewUrl?: string;
   fingerprint?: string;
@@ -1622,7 +1614,6 @@ async function applyResolvedDiskFile(
     return false;
   }
   if (resolved.previewOrigin) appState.previewOrigin = resolved.previewOrigin;
-  if (resolved.token) appState.token = resolved.token;
   if (resolved.state) {
     appState.persistedState = resolved.state;
     syncFindBarPosFromState(resolved.state);
@@ -1744,7 +1735,6 @@ async function loadFileViewerResource(
 
     const staged = await callAppTool<{
       previewOrigin?: string;
-      token?: string;
       previewUrl: string;
     }>('app_stage_inline_html', {
       html: htmlText,
@@ -1752,7 +1742,6 @@ async function loadFileViewerResource(
     });
 
     if (staged.previewOrigin) appState.previewOrigin = staged.previewOrigin;
-    if (staged.token) appState.token = staged.token;
 
     appState.fileViewerMeta.inlineHtml = htmlText;
     appState.currentFile = {
@@ -1839,7 +1828,6 @@ async function openHtmlFile(filePath: string, preserveScroll = false): Promise<v
     appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
     const res = await callAppTool<ToolPayload>('app_open_html', { filePath });
     if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
-    if (res.token) appState.token = res.token;
     if (res.state) {
       appState.persistedState = res.state;
       syncFindBarPosFromState(res.state);
@@ -1888,7 +1876,6 @@ async function openHtmlFile(filePath: string, preserveScroll = false): Promise<v
 function applyPayloadFromServer(data: ToolPayload): void {
   appState.hasReceivedInitialResult = true;
   if (data.previewOrigin) appState.previewOrigin = data.previewOrigin;
-  if (data.token) appState.token = data.token;
   if (data.state) {
     appState.persistedState = data.state;
     syncFindBarPosFromState(data.state);

@@ -34957,6 +34957,7 @@ var VALID_INTERVALS = new Set([250, 400, 800]);
 var DEFAULT_INTERVAL_MS = 400;
 var DEFAULT_IDLE_POLL_MS = 1200;
 var DEFAULT_SLEEP_AFTER_IDLE_MS = 15000;
+var DESIRED_SPACE_TTL_MS = 15000;
 function buildWorkerScript(sockPath) {
   return `
 const net = await import("node:net");
@@ -35591,6 +35592,12 @@ class EgoBridge extends EventEmitter {
   castSpaceId = null;
   castTabLabel = null;
   desiredSpaceName = null;
+  desiredSpaceSetTs = 0;
+  pinOnDesiredMatch = false;
+  manualPinnedSpaceId = null;
+  knownAgentSpaceIds = new Set;
+  hasPolledOnce = false;
+  switchEpoch = 0;
   latestFrameBuffer = null;
   frameTimestamps = [];
   state;
@@ -35608,6 +35615,7 @@ class EgoBridge extends EventEmitter {
       pipOpen: false,
       pipSupported: options.pipSupported ?? process.platform === "darwin",
       intervalMs: VALID_INTERVALS.has(initInterval) ? initInterval : DEFAULT_INTERVAL_MS,
+      followMode: "auto",
       activeSpaceId: null,
       activeSpaceName: "",
       activeSpaceOwnership: "",
@@ -35674,9 +35682,66 @@ class EgoBridge extends EventEmitter {
     this.lastDemandTs = Date.now();
     this.ensureLoop();
   }
+  resetSpaceViewState() {
+    this.state.selectedTabLabel = "";
+    this.state.tabs = [];
+    this.state.url = "";
+    this.state.title = "";
+    this.latestFrameBuffer = null;
+    this.state.frameWidth = 0;
+    this.state.frameHeight = 0;
+    this.frameTimestamps = [];
+    this.state.fps = 0;
+    this.castSpaceId = null;
+    this.castTabLabel = null;
+  }
+  applySelectedSpaceImmediate(space) {
+    if (this.state.activeSpaceId !== space.id) {
+      this.switchEpoch += 1;
+      this.resetSpaceViewState();
+    }
+    this.state.activeSpaceId = space.id;
+    this.state.activeSpaceName = space.name;
+    this.state.activeSpaceOwnership = space.ownership;
+    this.state.status = space.ownership === "agentDelegatedToUser" ? "waiting_user" : this.state.paused ? "paused" : "working";
+    this.state.lastError = "";
+  }
+  buildStateSignature() {
+    const spacesSig = this.state.spaces.map((s) => `${s.id}:${s.name}:${s.ownership}`).join(",");
+    return `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.followMode}|${spacesSig}`;
+  }
   setPreferredSpaceName(name) {
-    this.desiredSpaceName = name?.trim() || null;
-    this.touchDemand();
+    const clean = name?.trim() || null;
+    this.desiredSpaceName = clean;
+    this.desiredSpaceSetTs = clean ? Date.now() : 0;
+    this.pinOnDesiredMatch = false;
+    this.manualPinnedSpaceId = null;
+    this.state.followMode = "auto";
+    this.switchEpoch += 1;
+    if (clean) {
+      const found = this.state.spaces.find((s) => s.name === clean && s.ownership !== "user");
+      if (found) {
+        this.applySelectedSpaceImmediate(found);
+        this.desiredSpaceName = null;
+        this.desiredSpaceSetTs = 0;
+      }
+    }
+    this.emitState();
+    this.nudgeNextFrame(20);
+  }
+  setAutoFollow() {
+    this.manualPinnedSpaceId = null;
+    this.desiredSpaceName = null;
+    this.desiredSpaceSetTs = 0;
+    this.pinOnDesiredMatch = false;
+    this.state.followMode = "auto";
+    this.switchEpoch += 1;
+    const newestAgent = this.state.spaces.filter((s) => s.ownership === "agent").sort((a, b) => b.id - a.id)[0];
+    if (newestAgent && newestAgent.id !== this.state.activeSpaceId) {
+      this.applySelectedSpaceImmediate(newestAgent);
+    }
+    this.emitState();
+    this.nudgeNextFrame(20);
   }
   setPaused(paused) {
     if (this.state.paused === paused)
@@ -35707,15 +35772,30 @@ class EgoBridge extends EventEmitter {
       this.emitState();
       return;
     }
-    this.state.activeSpaceId = space.id;
-    this.state.activeSpaceName = space.name;
-    this.state.activeSpaceOwnership = space.ownership;
-    this.state.selectedTabLabel = "";
-    this.state.tabs = [];
-    this.state.lastError = "";
-    this.castSpaceId = null;
-    this.touchDemand();
+    this.desiredSpaceName = null;
+    this.desiredSpaceSetTs = 0;
+    this.pinOnDesiredMatch = false;
+    this.manualPinnedSpaceId = space.id;
+    this.state.followMode = "pinned";
+    this.applySelectedSpaceImmediate(space);
     this.emitState();
+    this.nudgeNextFrame(20);
+  }
+  selectSpaceByName(spaceName) {
+    const clean = spaceName.trim();
+    if (!clean)
+      return;
+    const found = this.state.spaces.find((s) => s.name === clean);
+    if (found) {
+      this.selectSpace(found.id);
+      return;
+    }
+    this.desiredSpaceName = clean;
+    this.desiredSpaceSetTs = Date.now();
+    this.pinOnDesiredMatch = true;
+    this.manualPinnedSpaceId = null;
+    this.switchEpoch += 1;
+    this.nudgeNextFrame(20);
   }
   selectTab(tabLabel) {
     const clean = tabLabel.trim();
@@ -35773,6 +35853,8 @@ class EgoBridge extends EventEmitter {
       this.emitState();
       return { ok: false, error: this.state.lastError };
     }
+    this.manualPinnedSpaceId = targetId;
+    this.state.followMode = "pinned";
     this.state.status = "waiting_user";
     this.state.activeSpaceOwnership = "agentDelegatedToUser";
     this.state.lastError = "";
@@ -35812,7 +35894,7 @@ class EgoBridge extends EventEmitter {
     this.nudgeNextFrame();
     return { ok: true };
   }
-  nudgeNextFrame() {
+  nudgeNextFrame(delayMs = 60) {
     this.touchDemand();
     if (this.destroyed || this.loopInFlight)
       return;
@@ -35823,7 +35905,7 @@ class EgoBridge extends EventEmitter {
     this.loopTimer = setTimeout(() => {
       this.loopTimer = null;
       this.tick();
-    }, 60);
+    }, delayMs);
   }
   requireControllableSpace(spaceId) {
     const targetId = spaceId ?? this.state.activeSpaceId;
@@ -36029,26 +36111,62 @@ class EgoBridge extends EventEmitter {
   selectTrackedSpace(spaces) {
     const agentSpaces = spaces.filter((s) => s.ownership === "agent");
     const delegatedSpaces = spaces.filter((s) => s.ownership === "agentDelegatedToUser");
+    const newlyAddedAgents = this.hasPolledOnce ? agentSpaces.filter((s) => !this.knownAgentSpaceIds.has(s.id)) : [];
+    const pickNewest = (list) => [...list].sort((a, b) => b.id - a.id)[0];
+    const finish = (chosen) => {
+      this.knownAgentSpaceIds = new Set(agentSpaces.map((s) => s.id));
+      this.hasPolledOnce = true;
+      return chosen;
+    };
     if (this.desiredSpaceName) {
-      const matchedAgent = agentSpaces.find((s) => s.name === this.desiredSpaceName);
-      if (matchedAgent)
-        return matchedAgent;
-      const matchedDelegated = delegatedSpaces.find((s) => s.name === this.desiredSpaceName);
-      if (matchedDelegated)
-        return matchedDelegated;
+      if (Date.now() - this.desiredSpaceSetTs > DESIRED_SPACE_TTL_MS) {
+        this.desiredSpaceName = null;
+        this.desiredSpaceSetTs = 0;
+        this.pinOnDesiredMatch = false;
+      } else {
+        const matched = agentSpaces.find((s) => s.name === this.desiredSpaceName) ?? delegatedSpaces.find((s) => s.name === this.desiredSpaceName);
+        if (matched) {
+          this.desiredSpaceName = null;
+          this.desiredSpaceSetTs = 0;
+          if (this.pinOnDesiredMatch) {
+            this.manualPinnedSpaceId = matched.id;
+            this.state.followMode = "pinned";
+            this.pinOnDesiredMatch = false;
+          }
+          return finish(matched);
+        }
+      }
+    }
+    if (this.manualPinnedSpaceId !== null) {
+      const pinned = agentSpaces.find((s) => s.id === this.manualPinnedSpaceId) ?? delegatedSpaces.find((s) => s.id === this.manualPinnedSpaceId);
+      if (pinned) {
+        this.state.followMode = "pinned";
+        return finish(pinned);
+      }
+      this.manualPinnedSpaceId = null;
+      this.state.followMode = "auto";
+    }
+    this.state.followMode = "auto";
+    if (newlyAddedAgents.length > 0) {
+      return finish(pickNewest(newlyAddedAgents));
     }
     if (this.state.activeSpaceId !== null) {
-      const current = spaces.find((s) => s.id === this.state.activeSpaceId && (s.ownership === "agent" || s.ownership === "agentDelegatedToUser"));
-      if (current)
-        return current;
+      const currentAgent = agentSpaces.find((s) => s.id === this.state.activeSpaceId);
+      if (currentAgent)
+        return finish(currentAgent);
     }
     if (agentSpaces.length > 0) {
-      return [...agentSpaces].sort((a, b) => b.id - a.id)[0];
+      return finish(pickNewest(agentSpaces));
+    }
+    if (this.state.activeSpaceId !== null) {
+      const currentDelegated = delegatedSpaces.find((s) => s.id === this.state.activeSpaceId);
+      if (currentDelegated)
+        return finish(currentDelegated);
     }
     if (delegatedSpaces.length > 0) {
-      return [...delegatedSpaces].sort((a, b) => b.id - a.id)[0];
+      return finish(pickNewest(delegatedSpaces));
     }
-    return null;
+    return finish(null);
   }
   async pollSpaces(worker) {
     const res = await worker.poll();
@@ -36057,33 +36175,33 @@ class EgoBridge extends EventEmitter {
       await this.releaseWorker();
       return false;
     }
-    const prevKey = `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.spaces.length}`;
+    const prevKey = this.buildStateSignature();
     this.state.spaces = res.spaces;
     const tracked = this.selectTrackedSpace(res.spaces);
     if (!tracked) {
       if (this.castSpaceId !== null) {
         await this.stopActiveScreencast();
       }
+      if (this.state.activeSpaceId !== null) {
+        this.switchEpoch += 1;
+      }
+      this.resetSpaceViewState();
       this.state.activeSpaceId = null;
       this.state.activeSpaceName = "";
       this.state.activeSpaceOwnership = "";
-      this.state.tabs = [];
-      this.state.url = "";
-      this.state.title = "";
-      this.state.selectedTabLabel = "";
       this.state.status = "idle";
-      this.state.fps = 0;
     } else {
       const spaceChanged = this.state.activeSpaceId !== tracked.id;
+      if (spaceChanged) {
+        if (this.castSpaceId !== null) {
+          await this.stopActiveScreencast();
+        }
+        this.switchEpoch += 1;
+        this.resetSpaceViewState();
+      }
       this.state.activeSpaceId = tracked.id;
       this.state.activeSpaceName = tracked.name;
       this.state.activeSpaceOwnership = tracked.ownership;
-      if (spaceChanged) {
-        this.state.selectedTabLabel = "";
-        this.state.tabs = [];
-        this.castSpaceId = null;
-        this.castTabLabel = null;
-      }
       if (tracked.ownership === "agentDelegatedToUser") {
         if (this.castSpaceId !== null) {
           await this.stopActiveScreencast();
@@ -36094,7 +36212,7 @@ class EgoBridge extends EventEmitter {
         this.state.status = this.state.paused ? "paused" : "working";
       }
     }
-    const nextKey = `${this.state.status}|${this.state.activeSpaceId}|${this.state.activeSpaceOwnership}|${this.state.spaces.length}`;
+    const nextKey = this.buildStateSignature();
     if (prevKey !== nextKey || this.state.lastError) {
       this.state.lastError = "";
       this.emitState();
@@ -36175,21 +36293,36 @@ class EgoBridge extends EventEmitter {
         nextDelay = this.idlePollMs;
         return;
       }
+      const epoch = this.switchEpoch;
+      const targetSpaceId = agentSpace.id;
+      const isStale = () => this.switchEpoch !== epoch || this.state.activeSpaceId !== targetSpaceId;
       nextDelay = this.state.intervalMs;
-      const needStartCast = this.castSpaceId !== agentSpace.id || this.state.selectedTabLabel && this.castTabLabel !== this.state.selectedTabLabel;
+      const needStartCast = this.castSpaceId !== targetSpaceId || this.state.selectedTabLabel && this.castTabLabel !== this.state.selectedTabLabel;
       if (needStartCast) {
-        const started = await worker.startScreencast(agentSpace.id, this.state.selectedTabLabel || undefined, this.state.intervalMs);
+        const started = await worker.startScreencast(targetSpaceId, this.state.selectedTabLabel || undefined, this.state.intervalMs);
+        if (isStale()) {
+          nextDelay = 10;
+          return;
+        }
         if (started.ok) {
-          this.castSpaceId = agentSpace.id;
+          this.castSpaceId = targetSpaceId;
           this.castTabLabel = started.label ?? null;
           this.applyTabsAndMeta(started.tabs, started.label, started.title, started.url);
           this.emitState();
           const polled2 = await worker.pollFrames();
+          if (isStale()) {
+            nextDelay = 10;
+            return;
+          }
           if (polled2.ok && polled2.frames && polled2.frames.length > 0) {
             const f = polled2.frames[polled2.frames.length - 1];
             this.acceptFrameBase64(f.data, f.width, f.height, f.ts);
           } else {
-            const once = await worker.captureOnce(agentSpace.id, started.label);
+            const once = await worker.captureOnce(targetSpaceId, started.label);
+            if (isStale()) {
+              nextDelay = 10;
+              return;
+            }
             if (once.ok && once.data) {
               this.applyTabsAndMeta(once.tabs, once.label, once.title, once.url);
               this.acceptFrameBase64(once.data, once.width ?? 0, once.height ?? 0, Date.now());
@@ -36198,7 +36331,11 @@ class EgoBridge extends EventEmitter {
           }
           return;
         }
-        const fallback = await worker.captureOnce(agentSpace.id, this.state.selectedTabLabel || undefined);
+        const fallback = await worker.captureOnce(targetSpaceId, this.state.selectedTabLabel || undefined);
+        if (isStale()) {
+          nextDelay = 10;
+          return;
+        }
         if (fallback.ok && fallback.data) {
           this.applyTabsAndMeta(fallback.tabs, fallback.label, fallback.title, fallback.url);
           this.acceptFrameBase64(fallback.data, fallback.width ?? 0, fallback.height ?? 0, Date.now());
@@ -36210,6 +36347,10 @@ class EgoBridge extends EventEmitter {
         return;
       }
       const polled = await worker.pollFrames();
+      if (isStale()) {
+        nextDelay = 10;
+        return;
+      }
       if (!polled.ok) {
         this.castSpaceId = null;
         this.castTabLabel = null;
@@ -36431,6 +36572,67 @@ class PipWindowManager {
   }
 }
 
+// src/ui/frame-buffer.ts
+function createFrameBuffer(front, back, frameUrl, onShown) {
+  let shown = 0;
+  let latest = 0;
+  let busy = false;
+  let generation = 0;
+  async function load(seq) {
+    if (seq <= latest)
+      return;
+    latest = seq;
+    if (busy)
+      return;
+    busy = true;
+    const current = generation;
+    try {
+      while (current === generation) {
+        const target = latest;
+        back.src = frameUrl(target);
+        try {
+          await back.decode();
+        } catch {
+          if (current !== generation)
+            return;
+          if (target !== latest)
+            continue;
+          latest = shown;
+          return;
+        }
+        if (current !== generation)
+          return;
+        back.classList.add("visible");
+        front.classList.remove("visible");
+        [front, back] = [back, front];
+        shown = target;
+        onShown();
+        if (target === latest)
+          return;
+      }
+    } finally {
+      if (current === generation)
+        busy = false;
+    }
+  }
+  return {
+    load,
+    get image() {
+      return front;
+    },
+    get ready() {
+      return shown > 0;
+    },
+    reset() {
+      generation++;
+      latest = shown = 0;
+      busy = false;
+      front.classList.remove("visible");
+      back.removeAttribute("src");
+    }
+  };
+}
+
 // src/preview-http.ts
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer as createServer2 } from "node:http";
@@ -36516,16 +36718,11 @@ function renderPipHtml(token) {
   .dot.working {
     background: #10b981;
     box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-    animation: pulse 1.6s infinite;
   }
   .dot.waiting_user { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, 0.7); }
   .dot.paused { background: #94a3b8; }
   .dot.error, .dot.disconnected { background: #ef4444; }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
-    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-  }
+
   .meta {
     flex: 1; min-width: 0;
     display: flex; align-items: center; gap: 6px;
@@ -36595,11 +36792,10 @@ function renderPipHtml(token) {
     position: absolute; inset: 0;
     width: 100%; height: 100%;
     object-fit: contain;
-    opacity: 0;
-    transition: opacity 80ms linear;
+    visibility: hidden;
     pointer-events: none;
   }
-  .frame.visible { opacity: 1; }
+  .frame.visible { visibility: visible; }
   .empty {
     padding: 16px; text-align: center;
     color: #94a3b8; font-size: 12px; line-height: 1.5;
@@ -36632,7 +36828,7 @@ function renderPipHtml(token) {
       <span class="host" id="hostText"></span>
     </div>
     <div class="actions" id="actions">
-      <button class="btn" id="btnInteract" title="开启后可在小窗内直接点击和滚动画面（默认关闭防误触）">\uD83D\uDD90</button>
+      <button class="btn" id="btnInteract" title="开启后可在小窗内直接点击和滚动画面（默认关闭防误触）">互动</button>
       <button class="btn" id="btnDock" title="复位到右下角">↘</button>
       <button class="btn" id="btnSize" title="放大/缩小小窗">⤢</button>
       <button class="btn" id="btnOpacity" title="切换半透明">◐</button>
@@ -36645,8 +36841,8 @@ function renderPipHtml(token) {
     <img class="frame" id="imgA" alt="" />
     <img class="frame" id="imgB" alt="" />
     <div class="empty" id="emptyState">
-      <strong>等待 ego-browser 任务…</strong>
-      Agent 启动任务空间后自动直播画面
+      <strong>等待浏览器任务</strong>
+      任务开始后会自动显示画面
     </div>
     <div class="badge-wait" id="waitBadge">等你人工接管中</div>
     <div class="fps-pill" id="fpsPill"></div>
@@ -36669,9 +36865,12 @@ function renderPipHtml(token) {
   const imgA = document.getElementById('imgA');
   const imgB = document.getElementById('imgB');
 
-  let activeImg = 'A';
-  let loadingSeq = 0;
-  let lastShownSeq = 0;
+  const frames = (${createFrameBuffer.toString()})(imgA, imgB,
+    seq => '/api/frame?token=' + encodeURIComponent(TOKEN) + '&seq=' + seq,
+    () => { emptyState.style.display = 'none'; });
+  let hasSpace = false;
+  let lastSpaceId = null;
+  let trackableSpaces = [];
   let expanded = false;
   let translucent = false;
   let interacting = false;
@@ -36696,18 +36895,43 @@ function renderPipHtml(token) {
 
   function applyState(st) {
     dot.className = 'dot ' + (st.status || 'idle');
+    if (st.activeSpaceId !== lastSpaceId) {
+      lastSpaceId = st.activeSpaceId;
+      frames.reset();
+    }
+    trackableSpaces = (st.spaces || []).filter(
+      (s) => s.ownership === 'agent' || s.ownership === 'agentDelegatedToUser'
+    );
     if (st.activeSpaceId !== null) {
-      spaceName.textContent = st.activeSpaceName || ('任务 #' + st.activeSpaceId);
+      const baseName = st.activeSpaceName || ('任务 #' + st.activeSpaceId);
+      if (trackableSpaces.length > 1) {
+        const idx = trackableSpaces.findIndex((s) => s.id === st.activeSpaceId);
+        const pos = idx >= 0 ? idx + 1 : 1;
+        spaceName.textContent = baseName + ' (' + pos + '/' + trackableSpaces.length + ')';
+        spaceName.style.cursor = 'pointer';
+        spaceName.style.textDecoration = 'underline dotted rgba(226,232,240,0.45)';
+        spaceName.title = '点击切换下一个任务空间';
+      } else {
+        spaceName.textContent = baseName;
+        spaceName.style.cursor = '';
+        spaceName.style.textDecoration = '';
+        spaceName.title = '';
+      }
       hostText.textContent = extractHost(st.url) || st.title || '';
       btnHandOff.style.display = st.status === 'working' || st.status === 'waiting_user' ? 'inline-flex' : 'none';
       btnHandOff.textContent = st.status === 'waiting_user' ? '去操作' : '接管';
     } else {
       spaceName.textContent = 'Ego 待机中';
+      spaceName.style.cursor = '';
+      spaceName.style.textDecoration = '';
+      spaceName.title = '';
       hostText.textContent = st.status === 'disconnected' ? '未连接' : '';
       btnHandOff.style.display = 'none';
     }
     waitBadge.classList.toggle('show', st.status === 'waiting_user');
-    const hasFrame = st.frameSeq > 0 && st.activeSpaceId !== null;
+    hasSpace = st.activeSpaceId !== null;
+    if (!hasSpace) frames.reset();
+    const hasFrame = hasSpace && frames.ready;
     emptyState.style.display = hasFrame ? 'none' : 'block';
     if (st.status === 'working' && st.fps > 0) {
       fpsPill.textContent = st.fps.toFixed(1) + ' FPS';
@@ -36715,29 +36939,7 @@ function renderPipHtml(token) {
     } else {
       fpsPill.classList.remove('show');
     }
-    if (st.frameSeq > lastShownSeq) {
-      loadFrame(st.frameSeq);
-    }
-  }
-
-  async function loadFrame(seq) {
-    if (seq <= loadingSeq) return;
-    loadingSeq = seq;
-    const nextKey = activeImg === 'A' ? 'B' : 'A';
-    const nextEl = nextKey === 'A' ? imgA : imgB;
-    const curEl = activeImg === 'A' ? imgA : imgB;
-    const probe = new Image();
-    probe.src = '/api/frame?token=' + encodeURIComponent(TOKEN) + '&seq=' + seq;
-    try {
-      await probe.decode();
-      if (seq < lastShownSeq) return;
-      nextEl.src = probe.src;
-      nextEl.classList.add('visible');
-      curEl.classList.remove('visible');
-      activeImg = nextKey;
-      lastShownSeq = seq;
-      emptyState.style.display = 'none';
-    } catch {}
+    if (hasSpace) frames.load(st.frameSeq);
   }
 
   async function sendAction(payload) {
@@ -36749,7 +36951,8 @@ function renderPipHtml(token) {
   }
 
   function getRenderedRect() {
-    const img = activeImg === 'A' ? imgA : imgB;
+    if (!frames.ready) return null;
+    const img = frames.image;
     if (!img.naturalWidth || !img.naturalHeight) return null;
     const box = stage.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return null;
@@ -36771,8 +36974,17 @@ function renderPipHtml(token) {
     setTimeout(() => el.remove(), 320);
   }
 
-  // 阻止按钮区域触发背景拖动
+  // 阻止按钮与可点击空间名区域触发背景拖动
   document.getElementById('actions').addEventListener('mousedown', (e) => e.stopPropagation());
+  spaceName.addEventListener('mousedown', (e) => {
+    if (trackableSpaces.length > 1) e.stopPropagation();
+  });
+  spaceName.addEventListener('click', () => {
+    if (trackableSpaces.length <= 1) return;
+    const idx = trackableSpaces.findIndex((s) => s.id === lastSpaceId);
+    const next = trackableSpaces[(idx + 1) % trackableSpaces.length];
+    if (next) sendAction({ action: 'selectSpace', spaceId: next.id });
+  });
   btnInteract.addEventListener('click', () => {
     interacting = !interacting;
     btnInteract.classList.toggle('interact-on', interacting);
@@ -36837,7 +37049,7 @@ function renderPipHtml(token) {
   es.addEventListener('frame', (ev) => {
     try {
       const f = JSON.parse(ev.data);
-      if (f && f.seq) loadFrame(f.seq);
+      if (hasSpace && f && f.seq) frames.load(f.seq);
     } catch {}
   });
 })();
@@ -36880,9 +37092,17 @@ data: ${JSON.stringify(data)}
   const executeAction = async (payload) => {
     switch (payload.action) {
       case "selectSpace":
-        if (typeof payload.spaceId === "number")
+        if (typeof payload.spaceId === "number") {
           bridge.selectSpace(payload.spaceId);
+        } else if (typeof payload.spaceName === "string" && payload.spaceName.trim()) {
+          bridge.selectSpaceByName(payload.spaceName.trim());
+        }
         return { ok: true, state: bridge.getState() };
+      case "autoFollow": {
+        bridge.setAutoFollow();
+        const st = await bridge.refreshSpaces().catch(() => bridge.getState());
+        return { ok: true, state: st };
+      }
       case "selectTab":
         if (typeof payload.tabLabel === "string")
           bridge.selectTab(payload.tabLabel);
@@ -37098,8 +37318,19 @@ data: ${JSON.stringify(bridge.getState())}
 
 // src/mcp-server.ts
 var SERVER_NAME = "ego-browser-preview";
-var SERVER_VERSION = "1.0.0";
+var SERVER_VERSION = "1.2.1";
 var APP_URI = "ui://ego-browser-preview/app.html";
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err?.code;
+    return code === "EPERM";
+  }
+}
 function parseDataDirArg(argv) {
   for (let i = 0;i < argv.length; i += 1) {
     const arg = argv[i];
@@ -37201,7 +37432,29 @@ async function createEgoPreviewRuntime(options = {}) {
       }
     } catch {}
   };
+  const ensureRuntimeFile = (force = false) => {
+    try {
+      if (!existsSync4(runtimeFilePath)) {
+        writeRuntimeFile();
+        return;
+      }
+      const raw = JSON.parse(readFileSync(runtimeFilePath, "utf-8"));
+      if (force) {
+        if (raw.pid !== process.pid || raw.port !== previewHttp.port || raw.token !== previewHttp.token) {
+          writeRuntimeFile();
+        }
+        return;
+      }
+      if (!raw.pid || !isProcessAlive(raw.pid)) {
+        writeRuntimeFile();
+      }
+    } catch {
+      writeRuntimeFile();
+    }
+  };
   writeRuntimeFile();
+  const runtimeGuardTimer = setInterval(() => ensureRuntimeFile(false), 30000);
+  runtimeGuardTimer.unref?.();
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
   const uiResourceMeta = {
     prefersBorder: false,
@@ -37250,6 +37503,7 @@ async function createEgoPreviewRuntime(options = {}) {
       }
     }
   }, async (args) => {
+    ensureRuntimeFile(true);
     if (args?.spaceName?.trim()) {
       bridge.setPreferredSpaceName(args.spaceName.trim());
     } else {
@@ -37307,6 +37561,7 @@ async function createEgoPreviewRuntime(options = {}) {
     inputSchema: exports_external.object({
       action: exports_external.enum([
         "selectSpace",
+        "autoFollow",
         "selectTab",
         "pause",
         "resume",
@@ -37324,6 +37579,7 @@ async function createEgoPreviewRuntime(options = {}) {
         "navigate"
       ]),
       spaceId: exports_external.number().optional(),
+      spaceName: exports_external.string().optional(),
       tabLabel: exports_external.string().optional(),
       intervalMs: exports_external.number().optional(),
       kind: exports_external.enum(["click", "down", "move", "up", "wheel"]).optional(),
@@ -37344,8 +37600,15 @@ async function createEgoPreviewRuntime(options = {}) {
     let error62 = "";
     switch (args.action) {
       case "selectSpace":
-        if (typeof args.spaceId === "number")
+        if (typeof args.spaceId === "number") {
           bridge.selectSpace(args.spaceId);
+        } else if (args.spaceName?.trim()) {
+          bridge.selectSpaceByName(args.spaceName.trim());
+        }
+        break;
+      case "autoFollow":
+        bridge.setAutoFollow();
+        await bridge.refreshSpaces().catch(() => {});
         break;
       case "selectTab":
         if (typeof args.tabLabel === "string")
@@ -37482,6 +37745,7 @@ async function createEgoPreviewRuntime(options = {}) {
     }
   });
   const close = async () => {
+    clearInterval(runtimeGuardTimer);
     removeRuntimeFile();
     pip.close();
     await previewHttp.close();

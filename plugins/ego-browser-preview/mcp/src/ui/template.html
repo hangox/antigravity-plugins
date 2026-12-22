@@ -6,172 +6,105 @@
 <title>Ego Browser Preview</title>
 <style>
   :root {
-    --bg-primary: var(--color-background-primary, #f8fafc);
-    --bg-secondary: var(--color-background-secondary, #ffffff);
-    --bg-tertiary: var(--color-background-tertiary, #f1f5f9);
-    --text-primary: var(--color-text-primary, #0f172a);
-    --text-secondary: var(--color-text-secondary, #475569);
-    --text-tertiary: var(--color-text-tertiary, #94a3b8);
-    --border-primary: var(--color-border-primary, #e2e8f0);
-    --border-secondary: var(--color-border-secondary, #cbd5e1);
-    --accent: #2563eb;
-    --accent-hover: #1d4ed8;
-    --accent-soft: rgba(37, 99, 235, 0.1);
-    --success: #10b981;
-    --warning: #f59e0b;
-    --danger: #ef4444;
-    --radius: 8px;
+    color-scheme: light dark;
+    --bg-primary: light-dark(#f3f5f7,#181b20);
+    --bg-secondary: light-dark(#fff,#22262c);
+    --text-primary: light-dark(#202934,#edf2f7);
+    --text-secondary: light-dark(#596675,#adb9c7);
+    --border-primary: light-dark(#e2e7ec,#353b44);
+    --border-secondary: light-dark(#cdd5dd,#495260);
+    --accent: light-dark(#067568,#68dfc9);
+    --soft: light-dark(#def4ee,#163f39);
   }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    width: 100%; height: 100%; overflow: hidden;
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
-    font-size: 12px;
-    line-height: 1.4;
+  html, body, .app { height: 100%; overflow: hidden; }
+  body {
+    background: var(--bg-secondary); color: var(--text-primary);
+    font: 12px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   }
-  .app {
-    display: flex; flex-direction: column;
-    width: 100%; height: 100%;
-    overflow: hidden;
+  .app { display: flex; flex-direction: column; }
+  .hidden, .idle .transport, .idle #handOffBtn, .idle #pipBtn,
+  .paused .pause, #pauseBtn:not(.paused) .play { display: none !important; }
+  .spacer { flex: 1; }
+  button, select, input { font: inherit; color: inherit; }
+  button, select {
+    background: transparent; border: 0; border-radius: 7px; cursor: pointer;
+    height: 29px; padding: 0 9px; white-space: nowrap; flex: none;
   }
-  .hidden { display: none !important; }
-
-  /* 顶部主工具栏 */
-  .topbar {
-    display: flex; align-items: center; gap: 6px;
-    padding: 7px 10px;
-    background: var(--bg-secondary);
-    border-bottom: 1px solid var(--border-primary);
-    flex-wrap: wrap;
-    flex-shrink: 0;
+  button:hover:enabled, select:hover { background: var(--bg-primary); }
+  button:disabled { opacity: .46; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .topbar, .transport, .url-row, .space-strip, #spaceChips, .tab-strip, .banner, .btn, .nav-btn {
+    display: flex; align-items: center; gap: 5px;
   }
-  .status-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    font-weight: 600;
-    font-size: 11px;
-    white-space: nowrap;
+  .topbar, .transport { padding: 7px 11px; flex: none; }
+  .topbar { border-bottom: 1px solid var(--border-primary); }
+  .single .space-strip { display: none; }
+  .single .topbar::after {
+    content: attr(data-space); order: 1; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; margin-left: 5px; font-weight: 500;
   }
-  .dot {
-    width: 7px; height: 7px; border-radius: 50%;
-    background: #64748b;
+  .single .topbar :is(.spacer,button) { order: 2; }
+  .topbar > :not(.spacer) { flex-shrink: 0; white-space: nowrap; }
+  .space-chip:disabled { opacity: 1; }
+  .brand { color: var(--accent); width: 21px; height: 21px; }
+  .topbar strong { font-size: 15px; letter-spacing: -.5px; }
+  .dot, .chip-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-secondary); flex: none; }
+  .dot { margin-left: 8px; }
+  .working { background: #10b78c; }
+  .dot.waiting_user, .waiting_user .chip-dot { background: #efa739; }
+  .error, .disconnected { background: #ed6060; }
+  #statusText, .space-strip, .nav-btn, .tab-chip, .fps-stat { color: var(--text-secondary); }
+  .icon, .nav-btn { justify-content: center; width: 28px; padding: 0; }
+  .btn.primary, .pip-btn { background: var(--accent); color: var(--bg-secondary); font-weight: 600; padding: 0 13px; }
+  .btn.primary:hover:enabled, .pip-btn:hover:enabled { background: var(--accent); filter: brightness(.92); }
+  .space-strip, .tab-strip, .transport { overflow-x: auto; scrollbar-width: none; }
+  .space-strip { padding: 6px 11px; gap: 10px; white-space: nowrap; font-size: 11px; }
+  .space-chip { display: flex; gap: 6px; align-items: center; height: 25px; font-size: 12px; }
+  .space-chip span:nth-child(2), .tab-chip { max-width: 155px; overflow: hidden; text-overflow: ellipsis; }
+  .space-chip:not(.waiting_user) .chip-dot { display: none; }
+  .space-chip.waiting_user { background: var(--bg-primary); }
+  .chip-count { font-size: 10px; font-weight: 500; }
+  .follow-btn { height: 23px; font-size: 11px; margin-left: auto; border: 1px solid var(--border-secondary); }
+  .btn.active, .space-chip.active, .interact-active, .annotate-active { color: var(--accent); background: var(--soft); font-weight: 600; }
+  .subbar { background: var(--bg-primary); border-top: 1px solid var(--border-primary); }
+  .tab-strip { padding: 5px 9px 0; gap: 2px; }
+  .tab-strip:empty, .tab-strip:has(> :only-child) { display: none; }
+  .tab-chip { height: 27px; border-radius: 7px 7px 0 0; text-align: left; }
+  .tab-chip.active, .tab-chip:hover:enabled { color: var(--text-primary); background: var(--bg-secondary); }
+  .url-row { padding: 6px 9px; gap: 1px; background: var(--bg-secondary); }
+  .url-input { border: 0; border-radius: 8px; padding: 0 10px; background: var(--bg-primary); flex: 1; min-width: 0; height: 29px; margin-left: 4px; font-size: 11.5px; }
+  .banner { flex-wrap: wrap; padding: 7px 10px; background: var(--soft); overflow-wrap: anywhere; }
+  .banner span { flex: 1 1 135px; }
+  .banner.err { background: light-dark(#ffeded,#53292e); max-height: 25vh; overflow: auto; }
+  .stage-wrap {
+    position: relative; flex: 1; min-height: 0; display: grid; place-items: center;
+    background: var(--bg-primary); border-block: 1px solid var(--border-primary); overflow: hidden;
   }
-  .dot.working {
-    background: var(--success);
-    animation: pulse 1.6s infinite;
+  .frame-box, .frame-img { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .frame-img { object-fit: contain; visibility: hidden; user-select: none; -webkit-user-drag: none; }
+  .frame-img.visible { visibility: visible; }
+  .annotating .frame-img.visible { cursor: crosshair; }
+  .transport { gap: 4px; }
+  .fps-select { font-size: 11px; padding: 0 4px; background: var(--bg-primary); }
+  .fps-stat { font: 10px ui-monospace, monospace; white-space: nowrap; }
+  .empty-state { max-height: 100%; width: 100%; text-align: center; overflow: auto; padding: 24px 14px; }
+  .illustration { width: 100px; height: 76px; color: var(--accent); }
+  .empty-state h2 { font-size: 16px; margin: 13px 0 5px; }
+  .empty-state p { color: var(--text-secondary); margin-bottom: 20px; }
+  .empty-actions { display: flex; justify-content: center; gap: 8px; }
+  #emptyRefreshBtn { border: 1px solid var(--border-secondary); }
+  .user-spaces { max-width: 320px; margin: 20px auto 0; text-align: left; color: var(--text-secondary); }
+  .user-spaces ul { list-style: none; max-height: 100px; overflow: auto; overflow-wrap: anywhere; }
+  @media (max-width: 405px) { .fps-stat { display: none; } }
+  @media (max-width: 340px) {
+    .topbar, .transport { padding-inline: 6px; gap: 2px; }
+    .dot { margin-right: 4px; }
+    .btn.primary { padding-inline: 8px; }
   }
-  .dot.waiting_user { background: var(--warning); }
-  .dot.paused { background: #94a3b8; }
-  .dot.error, .dot.disconnected { background: var(--danger); }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
-    70% { box-shadow: 0 0 0 5px rgba(16, 185, 129, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-  }
-  .space-select {
-    height: 26px;
-    max-width: 180px;
-    padding: 0 6px;
-    border-radius: 6px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    outline: none;
-  }
-  .spacer { flex: 1; min-width: 4px; }
-  .controls {
-    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
-  }
-  .btn {
-    height: 26px; padding: 0 8px;
-    border-radius: 6px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    cursor: pointer;
-    display: inline-flex; align-items: center; gap: 4px;
-    white-space: nowrap;
-    transition: background 120ms, border-color 120ms, color 120ms;
-  }
-  .btn:hover:not(:disabled) {
-    background: var(--bg-tertiary);
-    border-color: var(--border-secondary);
-  }
-  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn.pip-btn {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #ffffff;
-    font-weight: 500;
-  }
-  .btn.pip-btn:hover:not(:disabled) {
-    background: var(--accent-hover);
-    border-color: var(--accent-hover);
-  }
-  .btn.pip-btn.active {
-    background: #0f766e;
-    border-color: #0f766e;
-  }
-  .btn.warn {
-    background: rgba(245, 158, 11, 0.14);
-    border-color: rgba(245, 158, 11, 0.45);
-    color: #b45309;
-    font-weight: 500;
-  }
-  .btn.warn:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); }
-  .btn.annotate-active {
-    background: rgba(239, 68, 68, 0.12);
-    border-color: rgba(239, 68, 68, 0.5);
-    color: #dc2626;
-    font-weight: 600;
-  }
-  .btn.interact-active {
-    background: var(--accent-soft);
-    border-color: rgba(37, 99, 235, 0.48);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .nav-btn {
-    width: 22px; height: 22px; padding: 0;
-    border-radius: 5px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-tertiary);
-    color: var(--text-secondary);
-    font-size: 11px; line-height: 20px;
-    cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center;
-    flex-shrink: 0;
-  }
-  .nav-btn:hover:not(:disabled) {
-    background: var(--bg-secondary);
-    border-color: var(--border-secondary);
-    color: var(--text-primary);
-  }
-  .nav-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-  .url-input {
-    flex: 1; min-width: 0;
-    height: 22px; padding: 0 7px;
-    border-radius: 5px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px;
-    outline: none;
-  }
-  .url-input:focus {
-    border-color: var(--accent);
-    background: var(--bg-secondary);
-  }
-  .stage-wrap.interacting .frame-img.visible { cursor: default; }
-  .stage-wrap.interacting .frame-box { outline: none; }
   .ime-sink {
     position: absolute;
     width: 1px; height: 1px;
@@ -196,223 +129,6 @@
   @keyframes ebp-ripple {
     to { transform: translate(-50%, -50%) scale(1.75); opacity: 0; }
   }
-  .fps-select {
-    height: 26px; padding: 0 4px;
-    border-radius: 6px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    color: var(--text-secondary);
-    font-size: 11px;
-  }
-
-  /* 多 Space 可视标签栏 */
-  .space-strip {
-    display: flex; align-items: center; gap: 5px;
-    padding: 5px 10px;
-    background: var(--bg-primary);
-    border-bottom: 1px solid var(--border-primary);
-    overflow-x: auto;
-    scrollbar-width: none;
-    flex-shrink: 0;
-  }
-  .space-strip::-webkit-scrollbar { display: none; }
-  .space-strip-label {
-    font-size: 10.5px; font-weight: 600; color: var(--text-tertiary);
-    flex-shrink: 0; margin-right: 2px;
-  }
-  .space-chip {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 9px;
-    border-radius: 7px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    flex-shrink: 0;
-    transition: background 120ms, border-color 120ms, color 120ms;
-  }
-  .space-chip:hover {
-    background: var(--bg-tertiary);
-    border-color: var(--border-secondary);
-    color: var(--text-primary);
-  }
-  .space-chip.active {
-    background: var(--accent-soft);
-    border-color: rgba(37, 99, 235, 0.45);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .space-chip .chip-dot {
-    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
-    background: #10b981;
-  }
-  .space-chip.waiting_user .chip-dot {
-    background: var(--warning);
-  }
-  .space-chip .chip-count {
-    font-size: 10px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: var(--bg-tertiary);
-    color: var(--text-tertiary);
-    font-variant-numeric: tabular-nums;
-  }
-  .space-chip.active .chip-count {
-    background: rgba(37, 99, 235, 0.14);
-    color: var(--accent);
-  }
-
-  /* Tab 与地址栏 */
-  .subbar {
-    display: flex; flex-direction: column; gap: 4px;
-    padding: 5px 10px;
-    background: var(--bg-secondary);
-    border-bottom: 1px solid var(--border-primary);
-    flex-shrink: 0;
-  }
-  .tab-strip {
-    display: flex; align-items: center; gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .tab-strip::-webkit-scrollbar { display: none; }
-  .tab-chip {
-    max-width: 200px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border-primary);
-    background: var(--bg-tertiary);
-    color: var(--text-secondary);
-    font-size: 11px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-  .tab-chip.active {
-    background: var(--accent-soft);
-    border-color: rgba(37, 99, 235, 0.35);
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .url-row {
-    display: flex; align-items: center; gap: 8px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    min-width: 0;
-  }
-  .url-text {
-    flex: 1; min-width: 0;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px;
-    color: var(--text-secondary);
-  }
-  .fps-stat {
-    flex-shrink: 0;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-tertiary);
-    font-size: 10.5px;
-  }
-
-  /* 提示条 */
-  .banner {
-    padding: 6px 10px;
-    font-size: 11.5px;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    flex-shrink: 0;
-  }
-  .banner.warn {
-    background: rgba(245, 158, 11, 0.14);
-    border-bottom: 1px solid rgba(245, 158, 11, 0.35);
-    color: #92400e;
-  }
-  .banner.err {
-    background: rgba(239, 68, 68, 0.1);
-    border-bottom: 1px solid rgba(239, 68, 68, 0.3);
-    color: #b91c1c;
-  }
-  .banner.hint {
-    background: rgba(239, 68, 68, 0.08);
-    border-bottom: 1px solid rgba(239, 68, 68, 0.25);
-    color: #dc2626;
-  }
-
-  /* 主画面舞台 */
-  .stage-wrap {
-    position: relative;
-    flex: 1; min-height: 0;
-    background: #0f172a;
-    display: flex; align-items: center; justify-content: center;
-    overflow: hidden;
-  }
-  .frame-box {
-    position: relative;
-    max-width: 100%; max-height: 100%;
-    width: 100%; height: 100%;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .frame-img {
-    position: absolute;
-    max-width: 100%; max-height: 100%;
-    object-fit: contain;
-    opacity: 0;
-    transition: opacity 80ms linear;
-    user-select: none;
-    -webkit-user-drag: none;
-  }
-  .frame-img.visible { opacity: 1; }
-  .stage-wrap.annotating .frame-img.visible { cursor: crosshair; }
-
-  .pin-overlay {
-    position: absolute;
-    pointer-events: none;
-    inset: 0;
-  }
-  .anno-pin {
-    position: absolute;
-    transform: translate(-50%, -50%);
-    width: 22px; height: 22px;
-    border-radius: 50%;
-    background: #ef4444;
-    border: 2px solid #ffffff;
-    color: #ffffff;
-    font-size: 11px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
-  }
-
-  /* 空状态 */
-  .empty-state {
-    position: relative;
-    z-index: 2;
-    max-width: 440px;
-    margin: 20px;
-    padding: 20px 22px;
-    border-radius: 12px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-primary);
-    color: var(--text-primary);
-    text-align: center;
-    box-shadow: 0 6px 24px rgba(15, 23, 42, 0.14);
-  }
-  .empty-state h2 { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
-  .empty-state p { font-size: 12px; color: var(--text-secondary); margin-bottom: 12px; }
-  .user-spaces {
-    margin: 10px 0 14px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--bg-tertiary);
-    text-align: left;
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-  .user-spaces strong { display: block; color: var(--text-primary); margin-bottom: 4px; font-size: 11px; }
-  .user-spaces ul { padding-left: 16px; }
-  .empty-actions { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
-
   /* 批注弹出框 */
   .anno-modal {
     position: fixed; inset: 0; z-index: 50;
@@ -483,54 +199,40 @@
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app idle">
   <header class="topbar">
-    <span class="status-pill">
-      <span class="dot" id="statusDot"></span>
-      <span id="statusText">待机中</span>
-    </span>
-    <span class="hidden" id="activeSpaceBadge" style="font-size:11.5px;font-weight:600;color:var(--text-primary);"></span>
+    <svg class="brand" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 9h18M7 6.5h.2M10 6.5h.2M9 14h6m-3-3 3 3-3 3"/></svg>
+    <strong>Ego</strong>
+    <span class="dot" id="statusDot"></span>
+    <span id="statusText" role="status">待机</span>
     <div class="spacer"></div>
-    <div class="controls">
-      <button class="btn interact-active" id="interactBtn" disabled title="开启后可在预览画面直接点击、拖拽、滚动和输入文字（点击切换为只看防误触）">互动中</button>
-      <button class="btn pip-btn" id="pipBtn" title="在屏幕右下角弹出/收回系统级置顶悬浮小窗">弹出浮窗</button>
-      <button class="btn warn" id="handOffBtn" disabled title="将控制权交给你并切到 ego lite">接管</button>
-      <button class="btn" id="focusBtn" title="激活 ego lite 浏览器窗口">切到 Ego</button>
-      <button class="btn" id="annotateBtn" disabled title="点击画面打红点批注并挂为纠偏 pill (快捷键 C)">批注</button>
-      <button class="btn" id="pauseBtn" disabled title="暂停或恢复画面刷新">暂停</button>
-      <select class="fps-select" id="fpsSelect" title="采样帧率档位">
-        <option value="800">1 FPS</option>
-        <option value="400" selected>2.5 FPS</option>
-        <option value="250">4 FPS</option>
-      </select>
-    </div>
+    <button class="btn icon" id="pipBtn" title="弹出浮窗" aria-label="弹出浮窗"><svg class="" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 9V5H3v14h6m3-7h9v7h-9z"/></svg></button>
+    <button class="btn icon" id="focusBtn" title="切到 Ego 浏览器" aria-label="切到 Ego 浏览器"><svg class="" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14m0-9H4v15h15v-6"/></svg></button>
+    <button class="btn primary" id="handOffBtn" disabled title="接管任务并切到 Ego 浏览器">接管</button>
   </header>
-
   <section class="space-strip hidden" id="spaceStrip">
-    <span class="space-strip-label">Spaces</span>
-    <div id="spaceChips" style="display:flex;align-items:center;gap:5px;"></div>
+    任务<div id="spaceChips"></div>
+    <button class="btn follow-btn hidden" id="autoFollowBtn" title="恢复自动跟随最新活跃任务">自动跟随</button>
   </section>
-
   <section class="subbar hidden" id="subbar">
     <div class="tab-strip" id="tabStrip"></div>
     <div class="url-row">
-      <button class="nav-btn" id="navBackBtn" title="后退">←</button>
-      <button class="nav-btn" id="navForwardBtn" title="前进">→</button>
-      <button class="nav-btn" id="navReloadBtn" title="刷新页面">↻</button>
+      <button class="nav-btn" id="navBackBtn" aria-label="后退"><svg class="" aria-hidden="true" viewBox="0 0 24 24"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
+      <button class="nav-btn" id="navForwardBtn" aria-label="前进"><svg class="" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+      <button class="nav-btn" id="navReloadBtn" aria-label="刷新页面"><svg class="" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg></button>
       <input class="url-input" id="urlInput" type="text" placeholder="输入网址并按 Enter 跳转…" autocomplete="off" spellcheck="false" />
-      <span class="fps-stat" id="fpsStat"></span>
     </div>
   </section>
 
   <div class="banner warn hidden" id="waitBanner">
-    <span>当前任务已交由你人工接管（在 ego lite 操作，或点右侧切回本面板继续操作）</span>
+    <span>你正在 Ego 中操作</span>
     <div style="display:flex;gap:5px;flex-shrink:0;">
-      <button class="btn pip-btn" id="takeOverBtn">切回面板操作</button>
-      <button class="btn" id="waitFocusBtn">打开 ego lite</button>
+      <button class="btn pip-btn" id="takeOverBtn">切回面板</button>
+      <button class="btn" id="waitFocusBtn">打开 Ego</button>
     </div>
   </div>
   <div class="banner hint hidden" id="annotateBanner">
-    <span>批注模式：点击下方画面任意位置打红点并写纠偏意见（按 Esc 退出）</span>
+    <span>点击画面添加批注，按 Esc 退出</span>
     <button class="btn" id="cancelAnnotateBtn">退出</button>
   </div>
   <div class="banner err hidden" id="errBanner">
@@ -547,21 +249,41 @@
     </div>
 
     <div class="empty-state" id="emptyState">
-      <h2>等待 ego-browser 任务…</h2>
-      <p>当 Agent 启动任务空间后，这里会自动实时直播操作画面。<br/>也可以先弹出右下角置顶悬浮小窗，切到其他应用时也能随时盯着它干活。</p>
-      <div class="user-spaces hidden" id="userSpacesBox">
-        <strong>检测到的用户空间（只读展示，不会抓帧或打扰）</strong>
-        <ul id="userSpacesList"></ul>
-      </div>
+      <svg class="illustration" viewBox="0 0 100 76" aria-hidden="true">
+        <rect x="18" y="16" width="76" height="52" rx="8" fill="var(--soft)" stroke="none"/>
+        <rect x="6" y="6" width="76" height="52" rx="8" fill="var(--bg-secondary)"/>
+        <path d="M6 20h76M14 13h1m5 0h1m5 0h1M18 33h25M18 41h15"/>
+        <path d="M55 32l6 32 7-10 10 11 5-5-11-11 11-4z" fill="var(--accent)" stroke="var(--bg-secondary)"/>
+      </svg>
+      <h2 id="emptyTitle">等待浏览器任务</h2>
+      <p id="emptyDesc">任务开始后，画面会自动显示在这里。</p>
       <div class="empty-actions">
-        <button class="btn pip-btn" id="emptyPipBtn">打开右下角浮窗待机</button>
+        <button class="btn pip-btn" id="emptyPipBtn">打开浮窗</button>
         <button class="btn" id="emptyRefreshBtn">刷新状态</button>
+      </div>
+      <div class="user-spaces hidden" id="userSpacesBox">
+        <strong>个人空间 · 仅显示名称和标题</strong>
+        <ul id="userSpacesList"></ul>
       </div>
     </div>
   </main>
+  <div class="transport">
+    <button class="btn" id="interactBtn" disabled title="切换互动与只看模式">互动</button>
+    <button class="btn" id="annotateBtn" disabled title="点击画面添加批注">批注</button>
+    <div class="spacer"></div>
+    <span class="fps-stat" id="fpsStat"></span>
+    <button class="btn icon" id="pauseBtn" disabled title="暂停预览" aria-label="暂停预览">
+      <svg class="pause" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg class="play" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
+    </button>
+    <select class="fps-select" id="fpsSelect" title="采样帧率档位">
+        <option value="800">1 FPS</option>
+        <option value="400" selected>2.5 FPS</option>
+        <option value="250">4 FPS</option>
+      </select>
+  </div>
 
   <footer class="anno-dock hidden" id="annoDock">
-    <span class="anno-dock-title">纠偏批注:</span>
+    <span class="anno-dock-title">批注</span>
     <div id="annoChips" style="display:flex;gap:4px;"></div>
     <div class="spacer"></div>
     <button class="btn hidden" id="sendAllBtn">直接发给 AI</button>
@@ -577,7 +299,7 @@
     <textarea class="anno-textarea" id="annoInput" placeholder="例如：点错了，应该点右上角的登录按钮；或这里报错需要返回上一步"></textarea>
     <div class="anno-card-actions">
       <button class="btn" id="annoCancelBtn">取消</button>
-      <button class="btn pip-btn" id="annoSaveBtn">保存并挂为 pill</button>
+      <button class="btn pip-btn" id="annoSaveBtn">保存批注</button>
     </div>
   </div>
 </div>

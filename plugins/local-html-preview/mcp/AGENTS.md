@@ -7,8 +7,8 @@
 - `plugin.json` / `mcp_config.json`：Antigravity 插件清单与 MCP Server 启动配置（指向 `mcp/dist/mcp-server.mjs`）
 - `rules/AGENTS.md` / `skills/html-preview/SKILL.md`：插件附带的规则与技能说明
 - `mcp/src/mcp-server.ts`：MCP stdio 服务端入口，注册 `ui://local-html-preview/app.html` 与 `preview_html` / `app_*` 工具
-- `mcp/src/preview-http.ts`：内置 `127.0.0.1` 静态站点 HTTP 服务（随机端口与 token 鉴权）
-- `mcp/src/html-rewriter.ts` / `mcp/src/scanner.ts`：HTML 资源令牌重写、布局保护、标注脚本注入与文件扫描
+- `mcp/src/preview-http.ts`：内置 `127.0.0.1` 静态站点 HTTP 服务（随机端口，无 token 鉴权）
+- `mcp/src/html-rewriter.ts` / `mcp/src/scanner.ts`：HTML 布局保护、标注脚本注入与文件扫描
 - `mcp/src/ui/template.html` / `mcp/src/ui/app.ts`：MCP App 前端页面与 `updateModelContext` 批注同步逻辑
 - `mcp/scripts/build.ts`：将前端与服务端打包至 `mcp/dist/`（`dist/ui.html`、`dist/mcp-server.mjs`）
 

@@ -39,6 +39,12 @@ export interface SidecarServerOptions {
   uiHtmlPath?: string;
   bridgeOptions?: EgoBridgeOptions;
   pipHelperPath?: string;
+  upstreamWatchIntervalMs?: number;
+}
+
+/** 生成上游服务唯一标识（端口 + token） */
+function getUpstreamKey(u: UpstreamInfo): string {
+  return `${u.port}:${u.token}`;
 }
 
 export interface SidecarServerHandle {
@@ -189,13 +195,70 @@ export async function startEgoUiSidecarServer(
     http: PreviewHttpHandle;
   } | null = null;
   let fallbackInitPromise: Promise<UpstreamInfo> | null = null;
+  let fallbackWatchTimer: ReturnType<typeof setInterval> | null = null;
+  const activeSse = new Set<{ res: ServerResponse; upstreamKey: string }>();
+  const watchIntervalMs = options.upstreamWatchIntervalMs ?? 3000;
+
+  const stopFallbackWatcher = () => {
+    if (fallbackWatchTimer) {
+      clearInterval(fallbackWatchTimer);
+      fallbackWatchTimer = null;
+    }
+  };
+
+  /** 上游 MCP 恢复后断开指向旧上游的 SSE 并按需释放兜底运行时 */
+  const reconcileUpstream = (live: UpstreamInfo) => {
+    const liveKey = getUpstreamKey(live);
+    for (const entry of activeSse) {
+      if (entry.upstreamKey !== liveKey) {
+        activeSse.delete(entry);
+        try {
+          if (!entry.res.destroyed && !entry.res.writableEnded) {
+            entry.res.end();
+          }
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+    if (fallback && !fallback.pip.isOpen()) {
+      const old = fallback;
+      fallback = null;
+      stopFallbackWatcher();
+      void old.http.close().catch(() => {});
+      void old.bridge.destroy().catch(() => {});
+    }
+  };
+
+  /** 兜底运行期间低频探测 MCP 上游，恢复后自动切换回去 */
+  const ensureFallbackWatcher = () => {
+    if (!fallback || fallbackWatchTimer !== null) return;
+    fallbackWatchTimer = setInterval(() => {
+      if (!fallback) {
+        stopFallbackWatcher();
+        return;
+      }
+      void probeMcpUpstream(runtimeFilePath).then((live) => {
+        if (live) {
+          reconcileUpstream(live);
+        }
+      });
+    }, watchIntervalMs);
+    fallbackWatchTimer.unref?.();
+  };
 
   const ensureUpstream = async (): Promise<UpstreamInfo> => {
     const live = await probeMcpUpstream(runtimeFilePath);
     if (live) {
+      const liveKey = getUpstreamKey(live);
+      const hasStaleSse = [...activeSse].some((entry) => entry.upstreamKey !== liveKey);
+      if (fallback || hasStaleSse) {
+        reconcileUpstream(live);
+      }
       return live;
     }
     if (fallback) {
+      ensureFallbackWatcher();
       return {
         origin: fallback.http.origin,
         port: fallback.http.port,
@@ -221,6 +284,7 @@ export async function startEgoUiSidecarServer(
         },
       });
       fallback = { bridge, pip, http };
+      ensureFallbackWatcher();
       return { origin: http.origin, port: http.port, token: http.token };
     })();
 
@@ -246,6 +310,21 @@ export async function startEgoUiSidecarServer(
     headers['x-ego-token'] = upstream.token;
     delete headers['x-sidecar-token'];
     delete headers.cookie;
+
+    const isSse = reqUrl.pathname === '/api/events';
+    let sseEntry: { res: ServerResponse; upstreamKey: string } | null = null;
+    if (isSse) {
+      sseEntry = { res, upstreamKey: getUpstreamKey(upstream) };
+      activeSse.add(sseEntry);
+      const removeSse = () => {
+        if (sseEntry) {
+          activeSse.delete(sseEntry);
+          sseEntry = null;
+        }
+      };
+      res.once('close', removeSse);
+      res.once('finish', removeSse);
+    }
 
     const proxyReq = httpRequest(
       {
@@ -377,11 +456,23 @@ export async function startEgoUiSidecarServer(
     port: actualPort,
     token: expectedToken,
     async close() {
+      stopFallbackWatcher();
+      for (const entry of activeSse) {
+        try {
+          if (!entry.res.destroyed && !entry.res.writableEnded) {
+            entry.res.end();
+          }
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      activeSse.clear();
       if (fallback) {
-        fallback.pip.close();
-        await fallback.http.close().catch(() => {});
-        await fallback.bridge.destroy().catch(() => {});
+        const old = fallback;
         fallback = null;
+        old.pip.close();
+        await old.http.close().catch(() => {});
+        await old.bridge.destroy().catch(() => {});
       }
       await new Promise<void>((resolvePromise) => {
         server.close(() => resolvePromise());
