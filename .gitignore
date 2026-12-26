@@ -5,3 +5,4 @@ release-artifacts/
 *.log
 .worktrees/
 .tmp/
+output/

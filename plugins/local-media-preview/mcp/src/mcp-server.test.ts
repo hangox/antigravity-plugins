@@ -424,6 +424,108 @@ describe('media-http 基础、项目识别与 Range/CORS 流式测试', () => {
     });
     expect(queryHit.bestPath).toBe(realpathSync(upperMovPath));
     expect(queryHit.strategy).toBe('roots');
+
+    // 7. 回归测试 A：复刻 018 vs 019 同名 animatic.mp4 串片场景（不得因 recentFiles 短路而遮蔽新文件）
+    const repoRoot = join(sandbox, 'repo-animatic');
+    mkdirSync(join(repoRoot, '.git'), { recursive: true });
+    const oldAnimatic = join(repoRoot, 'works', '018-旧作品', 'output', 'animatic.mp4');
+    const newAnimatic = join(repoRoot, 'works', '019-新作品', 'output', 'animatic.mp4');
+    mkdirSync(dirname(oldAnimatic), { recursive: true });
+    mkdirSync(dirname(newAnimatic), { recursive: true });
+    writeFileSync(oldAnimatic, Buffer.alloc(1024, 0x18));
+    writeFileSync(newAnimatic, Buffer.alloc(1024, 0x19));
+    const baseMs = Date.now() - 20_000;
+    utimesSync(oldAnimatic, new Date(baseMs), new Date(baseMs));
+    utimesSync(newAnimatic, new Date(baseMs + 5_000), new Date(baseMs + 5_000));
+
+    // 7a. 传入工作区 roots：必须选中较新的 019 且 candidates 同时包含 019 与 018
+    const animaticWithRoot = await resolveMediaCandidates({
+      fileName: 'animatic.mp4',
+      resourceUri: 'antigravity-file://uuid/animatic.mp4',
+      roots: [repoRoot],
+      recentFiles: [oldAnimatic],
+      brainDir,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(animaticWithRoot.bestPath).toBe(realpathSync(newAnimatic));
+    expect(animaticWithRoot.candidates.map((c) => c.path)).toEqual([
+      realpathSync(newAnimatic),
+      realpathSync(oldAnimatic),
+    ]);
+
+    // 7b. 未传 roots（仅传 recentRoots 或仅靠 recentFiles 推导项目根）：同样必须选中 019
+    const animaticWithRecentRoot = await resolveMediaCandidates({
+      fileName: 'animatic.mp4',
+      resourceUri: 'antigravity-file://uuid/animatic.mp4',
+      roots: [],
+      recentRoots: [repoRoot],
+      recentFiles: [oldAnimatic],
+      brainDir,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(animaticWithRecentRoot.bestPath).toBe(realpathSync(newAnimatic));
+    expect(animaticWithRecentRoot.candidates.map((c) => c.path)).toEqual([
+      realpathSync(newAnimatic),
+      realpathSync(oldAnimatic),
+    ]);
+
+    const animaticDerivedRoot = await resolveMediaCandidates({
+      fileName: 'animatic.mp4',
+      resourceUri: 'antigravity-file://uuid/animatic.mp4',
+      roots: [],
+      recentRoots: [],
+      recentFiles: [oldAnimatic],
+      brainDir,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(animaticDerivedRoot.bestPath).toBe(realpathSync(newAnimatic));
+    expect(animaticDerivedRoot.candidates.map((c) => c.path)).toEqual([
+      realpathSync(newAnimatic),
+      realpathSync(oldAnimatic),
+    ]);
+
+    // 8. 回归测试 B：活跃会话 transcript.jsonl 聊天链接精确置顶 + 更新产出文件自动超越
+    const transcriptPath = join(brainMulti, 'active-conv', '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(dirname(transcriptPath), { recursive: true });
+    writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({ text: `历史对照：[animatic.mp4](${pathToFileURL(oldAnimatic).href})` })}\n`
+    );
+    utimesSync(transcriptPath, new Date(baseMs + 8_000), new Date(baseMs + 8_000));
+
+    const transcriptHit = await resolveMediaCandidates({
+      fileName: 'animatic.mp4',
+      resourceUri: 'antigravity-file://uuid/animatic.mp4',
+      roots: [repoRoot],
+      recentFiles: [newAnimatic],
+      brainDir: brainMulti,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(transcriptHit.bestPath).toBe(realpathSync(oldAnimatic));
+    expect(transcriptHit.strategy).toBe('transcript');
+    expect(transcriptHit.candidates.length).toBe(2);
+
+    // 新产出 020 的 mtime 比 transcript.jsonl 更新 5 秒 -> 自动切到最新 020
+    const newerAnimatic = join(repoRoot, 'works', '020-最新作品', 'output', 'animatic.mp4');
+    mkdirSync(dirname(newerAnimatic), { recursive: true });
+    writeFileSync(newerAnimatic, Buffer.alloc(1024, 0x20));
+    utimesSync(newerAnimatic, new Date(baseMs + 13_000), new Date(baseMs + 13_000));
+
+    const newerOverridesTranscript = await resolveMediaCandidates({
+      fileName: 'animatic.mp4',
+      resourceUri: 'antigravity-file://uuid/animatic.mp4',
+      roots: [repoRoot],
+      recentFiles: [oldAnimatic],
+      brainDir: brainMulti,
+      enableSpotlight: false,
+      includeFallbackRoots: false,
+    });
+    expect(newerOverridesTranscript.bestPath).toBe(realpathSync(newerAnimatic));
+    expect(newerOverridesTranscript.candidates.length).toBe(3);
   });
 
   test('frame-capture PNG 校验与落盘', () => {

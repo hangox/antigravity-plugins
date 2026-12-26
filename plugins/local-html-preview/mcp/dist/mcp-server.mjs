@@ -35144,10 +35144,231 @@ async function copyImageBufferToClipboard(buffer, mimeType = "image/png") {
   }
 }
 
+// ../../../shared/lifecycle-guard.ts
+var DEFAULT_PARENT_CHECK_INTERVAL_MS = 1500;
+var DEFAULT_FORCE_EXIT_TIMEOUT_MS = 2500;
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err?.code;
+    return code === "EPERM";
+  }
+}
+function readEnvPositiveInt(key, fallback) {
+  const raw = process.env[key]?.trim();
+  if (!raw)
+    return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+function setBoundedMapEntry(map3, key, value, maxEntries) {
+  if (maxEntries <= 0)
+    return;
+  if (map3.has(key)) {
+    map3.delete(key);
+  } else {
+    while (map3.size >= maxEntries) {
+      const oldestKey = map3.keys().next().value;
+      if (oldestKey === undefined)
+        break;
+      map3.delete(oldestKey);
+    }
+  }
+  map3.set(key, value);
+}
+function closeHttpServerGracefully(server, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 1500;
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let forceTimer = null;
+    let hardResolveTimer = null;
+    const done = () => {
+      if (settled)
+        return;
+      settled = true;
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+      }
+      if (hardResolveTimer) {
+        clearTimeout(hardResolveTimer);
+        hardResolveTimer = null;
+      }
+      resolvePromise();
+    };
+    try {
+      server.close(() => done());
+    } catch {
+      done();
+      return;
+    }
+    try {
+      server.closeIdleConnections?.();
+    } catch {}
+    if (options.forceImmediately) {
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+      hardResolveTimer = setTimeout(done, 200);
+      hardResolveTimer.unref?.();
+      return;
+    }
+    forceTimer = setTimeout(() => {
+      forceTimer = null;
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+      hardResolveTimer = setTimeout(done, 250);
+      hardResolveTimer.unref?.();
+    }, Math.max(50, timeoutMs));
+    forceTimer.unref?.();
+  });
+}
+function removeEventListenerCompat(emitter, event, listener) {
+  if (typeof emitter.off === "function") {
+    emitter.off(event, listener);
+  } else if (typeof emitter.removeListener === "function") {
+    emitter.removeListener(event, listener);
+  }
+}
+function installProcessLifecycleGuard(options) {
+  const {
+    name,
+    onShutdown,
+    transport,
+    watchStdio = true,
+    watchParent = true
+  } = options;
+  const checkIntervalMs = options.parentCheckIntervalMs ?? readEnvPositiveInt("AGY_PARENT_CHECK_INTERVAL_MS", DEFAULT_PARENT_CHECK_INTERVAL_MS);
+  const forceExitTimeoutMs = options.forceExitTimeoutMs ?? readEnvPositiveInt("AGY_FORCE_EXIT_TIMEOUT_MS", DEFAULT_FORCE_EXIT_TIMEOUT_MS);
+  const exitFn = options.exitFn ?? ((code) => process.exit(code));
+  const getPpid = options.getPpid ?? (() => process.ppid);
+  const checkAlive = options.isPidAlive ?? isProcessAlive;
+  const stdinObj = options.stdin ?? process.stdin;
+  const stdoutObj = options.stdout ?? process.stdout;
+  const allowInitParent = options.allowInitParent ?? (process.env.AGY_ALLOW_PID1_PARENT === "1" || process.platform !== "darwin");
+  const initialPpid = getPpid();
+  let shuttingDown = false;
+  let disposed = false;
+  let parentTimer = null;
+  let forceExitTimer = null;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const signalHandlers = new Map;
+  const onStdinEnd = () => triggerShutdown("stdin:end");
+  const onStdinClose = () => triggerShutdown("stdin:close");
+  const onStdoutError = (err) => {
+    const code = err?.code;
+    if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+      triggerShutdown(`stdout:${code.toLowerCase()}`);
+    }
+  };
+  let restoreTransportOnClose = null;
+  const detachAllListeners = () => {
+    if (parentTimer) {
+      clearInterval(parentTimer);
+      parentTimer = null;
+    }
+    for (const [sig, handler] of signalHandlers) {
+      process.off(sig, handler);
+    }
+    signalHandlers.clear();
+    if (watchStdio) {
+      removeEventListenerCompat(stdinObj, "end", onStdinEnd);
+      removeEventListenerCompat(stdinObj, "close", onStdinClose);
+      removeEventListenerCompat(stdoutObj, "error", onStdoutError);
+    }
+    if (restoreTransportOnClose) {
+      restoreTransportOnClose();
+      restoreTransportOnClose = null;
+    }
+  };
+  const triggerShutdown = (reason) => {
+    if (shuttingDown || disposed)
+      return;
+    shuttingDown = true;
+    detachAllListeners();
+    console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
+    forceExitTimer = setTimeout(() => {
+      forceExitTimer = null;
+      console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
+      exitFn(0);
+    }, Math.max(100, forceExitTimeoutMs));
+    forceExitTimer.unref?.();
+    Promise.resolve().then(() => onShutdown(reason)).catch((err) => {
+      console.error(`${name} 优雅退出清理异常:`, err);
+    }).finally(() => {
+      if (forceExitTimer) {
+        clearTimeout(forceExitTimer);
+        forceExitTimer = null;
+      }
+      exitFn(0);
+    });
+  };
+  for (const sig of signals) {
+    const handler = () => triggerShutdown(`signal:${sig}`);
+    signalHandlers.set(sig, handler);
+    process.once(sig, handler);
+  }
+  if (watchStdio) {
+    stdinObj.once("end", onStdinEnd);
+    stdinObj.once("close", onStdinClose);
+    stdoutObj.on("error", onStdoutError);
+    if (transport) {
+      const prevOnClose = transport.onclose;
+      const wrappedOnClose = () => {
+        try {
+          prevOnClose?.();
+        } finally {
+          triggerShutdown("transport:onclose");
+        }
+      };
+      transport.onclose = wrappedOnClose;
+      restoreTransportOnClose = () => {
+        if (transport.onclose === wrappedOnClose) {
+          transport.onclose = prevOnClose;
+        }
+      };
+    }
+    if (stdinObj.readableEnded || stdinObj.destroyed) {
+      queueMicrotask(() => triggerShutdown("stdin:already-closed"));
+    }
+  }
+  if (watchParent) {
+    if (initialPpid <= 1) {
+      if (!allowInitParent) {
+        queueMicrotask(() => triggerShutdown(`parent:already-orphan(ppid=${initialPpid})`));
+      }
+    } else {
+      parentTimer = setInterval(() => {
+        const currentPpid = getPpid();
+        if (currentPpid <= 1 || currentPpid !== initialPpid || !checkAlive(initialPpid)) {
+          triggerShutdown(`parent:gone(initial=${initialPpid},current=${currentPpid})`);
+        }
+      }, Math.max(100, checkIntervalMs));
+      parentTimer.unref?.();
+    }
+  }
+  return () => {
+    if (disposed)
+      return;
+    disposed = true;
+    detachAllListeners();
+    if (forceExitTimer) {
+      clearTimeout(forceExitTimer);
+      forceExitTimer = null;
+    }
+  };
+}
+
 // src/preview-http.ts
 import { execFile as execFile3 } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createReadStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { createReadStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename2, dirname as dirname3, extname as extname2, join as join3, resolve as resolve2 } from "node:path";
@@ -37136,14 +37357,17 @@ import {
   realpathSync,
   statSync
 } from "node:fs";
+import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { basename, dirname as dirname2, extname, isAbsolute, join as join2, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
-var MAX_SCAN_DEPTH = 6;
+var MAX_SCAN_DEPTH = 10;
 var MAX_RESULT_FILES = 300;
-var MAX_COLLECT_CANDIDATES = 1200;
+var MAX_COLLECT_CANDIDATES = 1e4;
+var INDEX_CACHE_TTL_MS = 30000;
+var MAX_TITLE_CACHE_ENTRIES = 2000;
 var TITLE_READ_BYTES = 8192;
 var MAX_FINGERPRINT_SUBFILES = 100;
 var IGNORED_DIR_NAMES = new Set([
@@ -37347,18 +37571,27 @@ function isPathInsideRoot(targetPath, rootPath) {
   }
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
+function isPathAllowedFast(absPath) {
+  if (!absPath || absPath.includes("\x00")) {
+    return false;
+  }
+  for (const blocked of BLOCKED_PATHS) {
+    if (absPath === blocked || absPath.startsWith(`${blocked}${sep}`)) {
+      return false;
+    }
+  }
+  return true;
+}
 function isPathAllowed(absPath) {
   if (!absPath || typeof absPath !== "string" || absPath.includes("\x00")) {
     return false;
   }
   const resolved = resolve(absPath);
-  const realTarget = resolveRealPathSafely(resolved);
-  for (const blocked of BLOCKED_PATHS) {
-    if (resolved === blocked || resolved.startsWith(`${blocked}${sep}`) || realTarget === blocked || realTarget.startsWith(`${blocked}${sep}`)) {
-      return false;
-    }
+  if (!isPathAllowedFast(resolved)) {
+    return false;
   }
-  return true;
+  const realTarget = resolveRealPathSafely(resolved);
+  return isPathAllowedFast(realTarget);
 }
 function stripOuterQuotes(input2) {
   if (input2.length >= 2) {
@@ -37382,6 +37615,21 @@ function resolveInputPath(rawInput) {
     try {
       const fsPath = fileURLToPath(trimmed);
       return isAbsolute(fsPath) ? resolve(fsPath) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^antigravity-file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      let decodedPath = parsed.pathname;
+      try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+      } catch {}
+      if (!decodedPath || decodedPath.includes("\x00")) {
+        return null;
+      }
+      return isAbsolute(decodedPath) ? resolve(decodedPath) : null;
     } catch {
       return null;
     }
@@ -37433,25 +37681,44 @@ function decodeHtmlEntities(input2) {
     return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
   });
 }
-function extractHtmlTitle(filePath) {
+var titleCache = new Map;
+function extractHtmlTitle(filePath, meta3) {
   const fallback = basename(filePath);
+  let mtimeMs = meta3?.mtimeMs;
+  let size = meta3?.size;
+  if (mtimeMs === undefined || size === undefined) {
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile())
+        return fallback;
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      return fallback;
+    }
+  }
+  const cached2 = titleCache.get(filePath);
+  if (cached2 && cached2.mtimeMs === mtimeMs && cached2.size === size) {
+    return cached2.title;
+  }
   let fd = null;
+  let title = fallback;
   try {
     fd = openSync(filePath, "r");
     const buf = Buffer.allocUnsafe(TITLE_READ_BYTES);
     const bytesRead = readSync(fd, buf, 0, TITLE_READ_BYTES, 0);
-    if (bytesRead <= 0) {
-      return fallback;
+    if (bytesRead > 0) {
+      const snippet = buf.subarray(0, bytesRead).toString("utf-8");
+      const match = snippet.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+      if (match) {
+        const cleaned = decodeHtmlEntities(match[1]).replace(/\s+/g, " ").trim();
+        if (cleaned) {
+          title = cleaned;
+        }
+      }
     }
-    const snippet = buf.subarray(0, bytesRead).toString("utf-8");
-    const match = snippet.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-    if (!match) {
-      return fallback;
-    }
-    const cleaned = decodeHtmlEntities(match[1]).replace(/\s+/g, " ").trim();
-    return cleaned || fallback;
   } catch {
-    return fallback;
+    title = fallback;
   } finally {
     if (fd !== null) {
       try {
@@ -37459,6 +37726,14 @@ function extractHtmlTitle(filePath) {
       } catch {}
     }
   }
+  if (titleCache.size >= MAX_TITLE_CACHE_ENTRIES) {
+    const oldestKey = titleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      titleCache.delete(oldestKey);
+    }
+  }
+  titleCache.set(filePath, { mtimeMs, size, title });
+  return title;
 }
 function computeHtmlPriority(absPath) {
   const norm = absPath.replace(/\\/g, "/").toLowerCase();
@@ -37494,7 +37769,7 @@ function buildHtmlFileRecord(absFilePath, rootDir) {
       relPath,
       name: basename(absFilePath),
       dirGroup,
-      title: extractHtmlTitle(absFilePath),
+      title: extractHtmlTitle(absFilePath, { mtimeMs: st.mtimeMs, size: st.size }),
       size: st.size,
       mtimeMs: st.mtimeMs,
       priority: computeHtmlPriority(absFilePath)
@@ -37503,40 +37778,50 @@ function buildHtmlFileRecord(absFilePath, rootDir) {
     return null;
   }
 }
-function scanHtmlFiles(rawInputs, options = {}) {
-  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
-  const maxResults = options.maxResults ?? MAX_RESULT_FILES;
-  const byRealPath = new Map;
-  const visitedDirs = new Set;
-  const recordFile = (filePath, rootDir) => {
-    if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
-      return false;
-    }
-    if (!isPathAllowed(filePath)) {
-      return false;
-    }
-    const realFile = resolveRealPathSafely(filePath);
-    if (byRealPath.has(realFile)) {
-      return true;
-    }
-    const item = buildHtmlFileRecord(filePath, rootDir);
-    if (item) {
-      byRealPath.set(realFile, item);
-    }
-    return true;
+var MAX_HTML_INDEX_ROOTS = 16;
+var MAX_BRAIN_CACHE_DIRS = 8;
+var htmlIndexCache = new Map;
+var warmingHtmlRoots = new Set;
+function buildLightHtmlRecord(absFilePath, realFilePath, rootDir, relPath, st) {
+  const slashIdx = relPath.lastIndexOf("/");
+  return {
+    path: absFilePath,
+    realPath: realFilePath,
+    root: rootDir,
+    relPath,
+    name: basename(absFilePath),
+    dirGroup: slashIdx > 0 ? relPath.slice(0, slashIdx) : ".",
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    priority: computeHtmlPriority(absFilePath)
   };
-  const walkDirectory = (dirPath, rootDir, depth) => {
-    if (depth > maxDepth || byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+}
+function getHtmlDirectoryIndex(rootDir, maxDepth) {
+  const realRoot = resolveRealPathSafely(rootDir);
+  let rootMtimeMs = 0;
+  try {
+    rootMtimeMs = statSync(realRoot).mtimeMs;
+  } catch {
+    return [];
+  }
+  const cached2 = htmlIndexCache.get(realRoot);
+  if (cached2 && Date.now() - cached2.createdAt < INDEX_CACHE_TTL_MS && cached2.rootMtimeMs === rootMtimeMs && cached2.maxDepth >= maxDepth) {
+    if (cached2.files.length > 0 && cached2.files[0].root !== rootDir) {
+      return cached2.files.map((item) => ({
+        ...item,
+        root: rootDir,
+        path: join2(rootDir, ...item.relPath.split("/"))
+      }));
+    }
+    return cached2.files;
+  }
+  const files = [];
+  const seenFiles = new Set;
+  const visitedSymlinkDirs = new Set([realRoot]);
+  const walk = (dirPath, relPrefix, depth) => {
+    if (depth > maxDepth || files.length >= MAX_COLLECT_CANDIDATES) {
       return;
     }
-    if (!isPathAllowed(dirPath)) {
-      return;
-    }
-    const realDir = resolveRealPathSafely(dirPath);
-    if (visitedDirs.has(realDir)) {
-      return;
-    }
-    visitedDirs.add(realDir);
     let entries;
     try {
       entries = readdirSync(dirPath, { withFileTypes: true });
@@ -37544,37 +37829,171 @@ function scanHtmlFiles(rawInputs, options = {}) {
       return;
     }
     for (const entry of entries) {
-      if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      if (files.length >= MAX_COLLECT_CANDIDATES) {
         break;
       }
       const entryPath = join2(dirPath, entry.name);
+      const entryRelPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         try {
-          const targetStat = statSync(entryPath);
-          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, rootDir)) {
+          const realEntry = realpathSync(entryPath);
+          if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, realRoot)) {
             continue;
           }
-          if (targetStat.isDirectory() && !IGNORED_DIR_NAMES.has(entry.name)) {
-            walkDirectory(entryPath, rootDir, depth + 1);
-          } else if (targetStat.isFile() && isHtmlFilename(entry.name)) {
-            recordFile(entryPath, rootDir);
+          const st = statSync(realEntry);
+          if (st.isDirectory()) {
+            if (!IGNORED_DIR_NAMES.has(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+              visitedSymlinkDirs.add(realEntry);
+              walk(realEntry, entryRelPath, depth + 1);
+            }
+          } else if (st.isFile() && isHtmlFilename(entry.name) && !seenFiles.has(realEntry)) {
+            seenFiles.add(realEntry);
+            files.push(buildLightHtmlRecord(entryPath, realEntry, rootDir, entryRelPath, st));
           }
         } catch {
           continue;
         }
         continue;
       }
+      if (!isPathAllowedFast(entryPath)) {
+        continue;
+      }
       if (entry.isDirectory()) {
-        if (IGNORED_DIR_NAMES.has(entry.name)) {
-          continue;
+        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+          walk(entryPath, entryRelPath, depth + 1);
         }
-        walkDirectory(entryPath, rootDir, depth + 1);
       } else if (entry.isFile() && isHtmlFilename(entry.name)) {
-        recordFile(entryPath, rootDir);
+        try {
+          const st = statSync(entryPath);
+          const realFile = join2(realRoot, ...entryRelPath.split("/"));
+          if (!seenFiles.has(realFile)) {
+            seenFiles.add(realFile);
+            files.push(buildLightHtmlRecord(entryPath, realFile, rootDir, entryRelPath, st));
+          }
+        } catch {}
       }
     }
   };
+  walk(rootDir, "", 0);
+  setBoundedMapEntry(htmlIndexCache, realRoot, {
+    createdAt: Date.now(),
+    rootMtimeMs,
+    maxDepth,
+    files
+  }, MAX_HTML_INDEX_ROOTS);
+  return files;
+}
+async function warmHtmlIndexAsync(rootDir, maxDepth = MAX_SCAN_DEPTH) {
+  const absRoot = resolveInputPath(rootDir) ?? (isAbsolute(rootDir) ? resolve(rootDir) : null);
+  if (!absRoot || !isPathAllowed(absRoot) || !existsSync(absRoot) || isOverlyBroadMountRoot(absRoot)) {
+    return;
+  }
+  const realRoot = resolveRealPathSafely(absRoot);
+  let rootMtimeMs = 0;
+  try {
+    const st = await statAsync(realRoot);
+    if (!st.isDirectory())
+      return;
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return;
+  }
+  const cached2 = htmlIndexCache.get(realRoot);
+  if (cached2 && Date.now() - cached2.createdAt < INDEX_CACHE_TTL_MS && cached2.rootMtimeMs === rootMtimeMs && cached2.maxDepth >= maxDepth) {
+    return;
+  }
+  if (warmingHtmlRoots.has(realRoot)) {
+    return;
+  }
+  warmingHtmlRoots.add(realRoot);
+  try {
+    const files = [];
+    const seenFiles = new Set;
+    const visitedSymlinkDirs = new Set([realRoot]);
+    const queue = [
+      { dirPath: absRoot, relPrefix: "", depth: 0 }
+    ];
+    let processedDirs = 0;
+    while (queue.length > 0 && files.length < MAX_COLLECT_CANDIDATES) {
+      const current = queue.shift();
+      if (current.depth > maxDepth) {
+        continue;
+      }
+      let entries;
+      try {
+        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (files.length >= MAX_COLLECT_CANDIDATES)
+          break;
+        const entryPath = join2(current.dirPath, entry.name);
+        const entryRelPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink()) {
+          try {
+            const realEntry = await realpathAsync(entryPath);
+            if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, realRoot)) {
+              continue;
+            }
+            const st = await statAsync(realEntry);
+            if (st.isDirectory()) {
+              if (!IGNORED_DIR_NAMES.has(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+                visitedSymlinkDirs.add(realEntry);
+                queue.push({ dirPath: realEntry, relPrefix: entryRelPath, depth: current.depth + 1 });
+              }
+            } else if (st.isFile() && isHtmlFilename(entry.name) && !seenFiles.has(realEntry)) {
+              seenFiles.add(realEntry);
+              files.push(buildLightHtmlRecord(entryPath, realEntry, absRoot, entryRelPath, st));
+            }
+          } catch {
+            continue;
+          }
+          continue;
+        }
+        if (!isPathAllowedFast(entryPath)) {
+          continue;
+        }
+        if (entry.isDirectory()) {
+          if (!IGNORED_DIR_NAMES.has(entry.name)) {
+            queue.push({ dirPath: entryPath, relPrefix: entryRelPath, depth: current.depth + 1 });
+          }
+        } else if (entry.isFile() && isHtmlFilename(entry.name)) {
+          try {
+            const st = await statAsync(entryPath);
+            const realFile = join2(realRoot, ...entryRelPath.split("/"));
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              files.push(buildLightHtmlRecord(entryPath, realFile, absRoot, entryRelPath, st));
+            }
+          } catch {}
+        }
+      }
+      processedDirs += 1;
+      if (processedDirs % 16 === 0) {
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    setBoundedMapEntry(htmlIndexCache, realRoot, {
+      createdAt: Date.now(),
+      rootMtimeMs,
+      maxDepth,
+      files
+    }, MAX_HTML_INDEX_ROOTS);
+  } catch (err) {
+    console.error("[local-html-preview] 异步预热 HTML 索引失败:", err);
+  } finally {
+    warmingHtmlRoots.delete(realRoot);
+  }
+}
+function scanHtmlFiles(rawInputs, options = {}) {
+  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxResults = options.maxResults ?? MAX_RESULT_FILES;
+  const byRealPath = new Map;
   for (const rawInput of rawInputs) {
+    if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      break;
+    }
     const resolved = resolveInputPath(rawInput) ?? (isAbsolute(rawInput) ? resolve(rawInput) : null);
     if (!resolved || !isPathAllowed(resolved) || !existsSync(resolved)) {
       continue;
@@ -37583,9 +38002,19 @@ function scanHtmlFiles(rawInputs, options = {}) {
       const st = lstatSync(resolved);
       const realSt = st.isSymbolicLink() ? statSync(resolved) : st;
       if (realSt.isDirectory()) {
-        walkDirectory(resolved, resolved, 0);
+        const indexed = getHtmlDirectoryIndex(resolved, maxDepth);
+        for (const item of indexed) {
+          if (byRealPath.size >= MAX_COLLECT_CANDIDATES)
+            break;
+          if (!byRealPath.has(item.realPath)) {
+            byRealPath.set(item.realPath, item);
+          }
+        }
       } else if (realSt.isFile() && isHtmlFilename(resolved)) {
-        recordFile(resolved, dirname2(resolved));
+        const realFile = resolveRealPathSafely(resolved);
+        if (!byRealPath.has(realFile)) {
+          byRealPath.set(realFile, buildLightHtmlRecord(resolved, realFile, dirname2(resolved), basename(resolved), realSt));
+        }
       }
     } catch {}
   }
@@ -37597,7 +38026,17 @@ function scanHtmlFiles(rawInputs, options = {}) {
       return b.mtimeMs - a.mtimeMs;
     }
     return a.relPath.localeCompare(b.relPath);
-  }).slice(0, maxResults);
+  }).slice(0, maxResults).map((item) => ({
+    path: item.path,
+    root: item.root,
+    relPath: item.relPath,
+    name: item.name,
+    dirGroup: item.dirGroup,
+    title: extractHtmlTitle(item.path, { mtimeMs: item.mtimeMs, size: item.size }),
+    size: item.size,
+    mtimeMs: item.mtimeMs,
+    priority: item.priority
+  }));
 }
 var WATCH_SUBDIRS = ["images", "img", "screenshots", "qa-shots", "assets", "css", "js", "media", "static"];
 function computePreviewFingerprint(htmlPath) {
@@ -37657,23 +38096,20 @@ function computePreviewFingerprint(htmlPath) {
     return { exists: false, mtimeMs: 0, fingerprint: "missing" };
   }
 }
-function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth = 5) {
-  const MAX_HITS = 200;
-  if (!brainDir || !targetName || targetSize !== undefined && targetSize < 0) {
-    return [];
-  }
-  const hasTargetSize = typeof targetSize === "number" && Number.isFinite(targetSize) && targetSize >= 0;
-  const isIgnoredInBrain = (dirName) => dirName !== ".user_uploaded" && IGNORED_DIR_NAMES.has(dirName);
-  const absBrainDir = resolve(brainDir);
-  if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
-    return [];
-  }
+var brainConvDirsCache = new Map;
+function getSortedBrainConvDirs(absBrainDir) {
+  let brainMtimeMs = 0;
   try {
-    if (!statSync(absBrainDir).isDirectory()) {
+    const st = statSync(absBrainDir);
+    if (!st.isDirectory())
       return [];
-    }
+    brainMtimeMs = st.mtimeMs;
   } catch {
     return [];
+  }
+  const cached2 = brainConvDirsCache.get(absBrainDir);
+  if (cached2 && Date.now() - cached2.createdAt < INDEX_CACHE_TTL_MS && cached2.brainMtimeMs === brainMtimeMs) {
+    return cached2.dirs;
   }
   let topEntries;
   try {
@@ -37687,12 +38123,12 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
       continue;
     }
     const convPath = join2(absBrainDir, entry.name);
-    if (!isPathAllowed(convPath)) {
+    if (!isPathAllowedFast(convPath)) {
       continue;
     }
     try {
       if (entry.isSymbolicLink()) {
-        if (!isPathInsideRoot(convPath, absBrainDir)) {
+        if (!isPathAllowed(convPath) || !isPathInsideRoot(convPath, absBrainDir)) {
           continue;
         }
         const st = statSync(convPath);
@@ -37706,11 +38142,30 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
     } catch {}
   }
   convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  setBoundedMapEntry(brainConvDirsCache, absBrainDir, {
+    createdAt: Date.now(),
+    brainMtimeMs,
+    dirs: convDirs
+  }, MAX_BRAIN_CACHE_DIRS);
+  return convDirs;
+}
+function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth = 5) {
+  const MAX_HITS = 200;
+  if (!brainDir || !targetName || targetSize !== undefined && targetSize < 0) {
+    return [];
+  }
+  const hasTargetSize = typeof targetSize === "number" && Number.isFinite(targetSize) && targetSize >= 0;
+  const isIgnoredInBrain = (dirName) => dirName !== ".user_uploaded" && IGNORED_DIR_NAMES.has(dirName);
+  const absBrainDir = resolve(brainDir);
+  if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
+    return [];
+  }
+  const convDirs = getSortedBrainConvDirs(absBrainDir);
   const hits = [];
   const seenFiles = new Set;
-  const visitedDirs = new Set;
+  const visitedSymlinkDirs = new Set;
   const pushMatchedFile = (filePath) => {
-    if (hits.length >= MAX_HITS || !isPathAllowed(filePath)) {
+    if (hits.length >= MAX_HITS || !isPathAllowedFast(filePath)) {
       return;
     }
     try {
@@ -37729,14 +38184,6 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
     if (depth > maxDepth || hits.length >= MAX_HITS) {
       return;
     }
-    if (!isPathAllowed(dirPath)) {
-      return;
-    }
-    const realDir = resolveRealPathSafely(dirPath);
-    if (visitedDirs.has(realDir)) {
-      return;
-    }
-    visitedDirs.add(realDir);
     let entries;
     try {
       entries = readdirSync(dirPath, { withFileTypes: true });
@@ -37750,13 +38197,15 @@ function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth
       const entryPath = join2(dirPath, entry.name);
       if (entry.isSymbolicLink()) {
         try {
-          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, convRoot)) {
+          const realEntry = realpathSync(entryPath);
+          if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, convRoot)) {
             continue;
           }
-          const st = statSync(entryPath);
+          const st = statSync(realEntry);
           if (st.isDirectory()) {
-            if (!isIgnoredInBrain(entry.name)) {
-              walkConvDir(entryPath, convRoot, depth + 1);
+            if (!isIgnoredInBrain(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+              visitedSymlinkDirs.add(realEntry);
+              walkConvDir(realEntry, convRoot, depth + 1);
             }
           } else if (st.isFile() && isSameFilename(entry.name, targetName)) {
             pushMatchedFile(entryPath);
@@ -37926,6 +38375,7 @@ function createDefaultState() {
     findBarPos: null
   };
 }
+var lastSavedStateJson = new Map;
 function loadPersistedState(statePath) {
   const fallback = createDefaultState();
   try {
@@ -37933,7 +38383,7 @@ function loadPersistedState(statePath) {
       return fallback;
     }
     const parsed = JSON.parse(readFileSync2(statePath, "utf-8"));
-    return {
+    const loaded = {
       recentRoots: Array.isArray(parsed.recentRoots) ? parsed.recentRoots.filter((r) => typeof r === "string") : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles.filter((f) => typeof f === "string") : [],
       lastFile: typeof parsed.lastFile === "string" ? parsed.lastFile : "",
@@ -37945,6 +38395,8 @@ function loadPersistedState(statePath) {
         top: Math.round(parsed.findBarPos.top)
       } : null
     };
+    lastSavedStateJson.set(statePath, JSON.stringify(loaded, null, 2));
+    return loaded;
   } catch (err) {
     console.error("[local-html-preview] 读取状态文件失败，使用默认状态:", err);
     return fallback;
@@ -37952,8 +38404,15 @@ function loadPersistedState(statePath) {
 }
 function savePersistedState(statePath, state) {
   try {
+    const serialized = JSON.stringify(state, null, 2);
+    if (lastSavedStateJson.get(statePath) === serialized) {
+      return;
+    }
     mkdirSync2(dirname3(statePath), { recursive: true });
-    writeFileSync2(statePath, JSON.stringify(state, null, 2), "utf-8");
+    const tempPath = `${statePath}.${process.pid}.tmp`;
+    writeFileSync2(tempPath, serialized, "utf-8");
+    renameSync(tempPath, statePath);
+    lastSavedStateJson.set(statePath, serialized);
   } catch (err) {
     console.error("[local-html-preview] 保存状态文件失败:", err);
   }
@@ -38135,6 +38594,9 @@ class InlineHtmlStore {
     this.#entries.set(slotId, val);
     return val;
   }
+  clear() {
+    this.#entries.clear();
+  }
 }
 function resolveSiteAssetPath(registry2, pathname, options = {}) {
   if (!pathname.startsWith("/site/")) {
@@ -38301,10 +38763,10 @@ async function startPreviewHttpServer(options = {}) {
     const slotId = inlineStore.put(html);
     return `/inline/${slotId}`;
   };
-  const close = () => new Promise((resolveClose) => {
-    server.close(() => resolveClose());
-    server.closeAllConnections?.();
-  });
+  const close = async () => {
+    inlineStore.clear();
+    await closeHttpServerGracefully(server, { timeoutMs: 1500, forceImmediately: true });
+  };
   return {
     server,
     port: listeningPort,
@@ -38317,7 +38779,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.5";
+var SERVER_VERSION = "2.4.6";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -38384,6 +38846,32 @@ async function createPreviewMcpRuntime(options = {}) {
     port: options.previewPort ?? 0
   });
   let state = loadPersistedState(statePath);
+  let cachedUiHtml = null;
+  const loadUiHtml = () => {
+    if (!existsSync3(uiHtmlPath)) {
+      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
+    }
+    const st = statSync3(uiHtmlPath);
+    if (!cachedUiHtml || cachedUiHtml.path !== uiHtmlPath || cachedUiHtml.mtimeMs !== st.mtimeMs || cachedUiHtml.size !== st.size) {
+      cachedUiHtml = {
+        path: uiHtmlPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        html: readFileSync3(uiHtmlPath, "utf-8")
+      };
+    }
+    return cachedUiHtml.html;
+  };
+  const scheduleWarmRoots = (roots) => {
+    const targets = roots.filter((r) => r && !isOverlyBroadMountRoot(r) && !(brainDir && isPathInsideRoot(r, brainDir)));
+    if (targets.length === 0)
+      return;
+    setImmediate(() => {
+      for (const root of targets) {
+        warmHtmlIndexAsync(root);
+      }
+    });
+  };
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
   async function getClientRootPaths() {
     try {
@@ -38573,6 +39061,7 @@ async function createPreviewMcpRuntime(options = {}) {
       mountId: mounted.entry.mountId,
       previewUrl
     } : null;
+    scheduleWarmRoots([mounted.rootDir]);
     return {
       file: file2,
       previewUrl,
@@ -38596,10 +39085,7 @@ async function createPreviewMcpRuntime(options = {}) {
     mimeType: L,
     _meta: { ui: uiResourceMeta }
   }, async () => {
-    if (!existsSync3(uiHtmlPath)) {
-      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
-    }
-    const html = readFileSync3(uiHtmlPath, "utf-8");
+    const html = loadUiHtml();
     return {
       contents: [
         {
@@ -38630,6 +39116,7 @@ async function createPreviewMcpRuntime(options = {}) {
       workspaceDir: args?.workspaceDir,
       rememberCustom: true
     });
+    scheduleWarmRoots(payload.roots);
     const summary = payload.currentFile ? `已在 Local HTML Preview 打开：${payload.currentFile.path}（共扫描到 ${payload.files.length} 个 HTML 文件）` : `已打开 Local HTML Preview（当前工作区暂未扫描到 HTML 文件，可在面板顶部输入路径打开）`;
     return {
       content: [{ type: "text", text: summary }],
@@ -38949,6 +39436,7 @@ async function createPreviewMcpRuntime(options = {}) {
       customPath: args?.customPath,
       rememberCustom: args?.rememberCustom
     });
+    scheduleWarmRoots(payload.roots);
     return {
       content: [{ type: "text", text: `scanned ${payload.files.length} files` }],
       structuredContent: {
@@ -39155,6 +39643,7 @@ async function createPreviewMcpRuntime(options = {}) {
     };
   });
   const close = async () => {
+    cachedUiHtml = null;
     try {
       await server.close();
     } catch {}
@@ -39169,17 +39658,14 @@ if (invokedPath && resolveRealPathSafely(invokedPath) === resolveRealPathSafely(
   createPreviewMcpRuntime({ dataDir }).then(async (runtime) => {
     const transport = new StdioServerTransport;
     await runtime.server.connect(transport);
+    installProcessLifecycleGuard({
+      name: "[local-html-preview]",
+      transport,
+      watchStdio: true,
+      watchParent: true,
+      onShutdown: () => runtime.close()
+    });
     console.error(`[local-html-preview] MCP Server v${SERVER_VERSION} 已就绪 (dataDir=${dataDir})`);
-    const shutdown = async (sig) => {
-      console.error(`[local-html-preview] 收到信号 ${sig}，正在关闭服务...`);
-      await runtime.close();
-      process.exit(0);
-    };
-    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-      process.on(sig, () => {
-        shutdown(sig);
-      });
-    }
   }).catch((err) => {
     console.error("[local-html-preview] MCP Server 启动失败:", err);
     process.exit(1);

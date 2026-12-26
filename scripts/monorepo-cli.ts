@@ -134,6 +134,12 @@ function runTestAll(plugins: DiscoveredPlugin[]): void {
     }
     execFileSync('bun', ['test'], { cwd: mcpDir, env: cleanEnv, stdio: 'inherit' });
   }
+
+  const sharedDir = join(REPO_ROOT, 'shared');
+  if (existsSync(sharedDir)) {
+    console.log('\n==> 测试 仓库共享守护与全插件孤儿回归 (shared)');
+    execFileSync('bun', ['test', sharedDir], { cwd: REPO_ROOT, env: cleanEnv, stdio: 'inherit' });
+  }
 }
 
 function runValidateAll(plugins: DiscoveredPlugin[]): void {

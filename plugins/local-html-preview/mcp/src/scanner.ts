@@ -15,21 +15,29 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
+import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { setBoundedMapEntry } from '../../../../shared/lifecycle-guard.ts';
 
 const execFileAsync = promisify(execFile);
 
 /** 扫描单个目录时的最大递归深度 */
-const MAX_SCAN_DEPTH = 6;
+const MAX_SCAN_DEPTH = 10;
 
 /** 单次扫描最终返回的最大文件数量 */
 const MAX_RESULT_FILES = 300;
 
 /** 排序前最多收集的候选文件上限，避免高优先级目录靠后被过早截断 */
-const MAX_COLLECT_CANDIDATES = 1200;
+const MAX_COLLECT_CANDIDATES = 10000;
+
+/** 目录级 HTML 索引与会话目录缓存 TTL（30s，同时校验根目录 mtimeMs） */
+const INDEX_CACHE_TTL_MS = 30_000;
+
+/** <title> 缓存条目上限 */
+const MAX_TITLE_CACHE_ENTRIES = 2000;
 
 /** 提取 HTML title 时读取的最大文件前缀字节数 */
 const TITLE_READ_BYTES = 8192;
@@ -276,24 +284,30 @@ export function isPathInsideRoot(targetPath: string, rootPath: string): boolean 
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+/** 仅做纯字符串前缀判断敏感路径（供热循环快速过滤非符号链接路径） */
+function isPathAllowedFast(absPath: string): boolean {
+  if (!absPath || absPath.includes('\0')) {
+    return false;
+  }
+  for (const blocked of BLOCKED_PATHS) {
+    if (absPath === blocked || absPath.startsWith(`${blocked}${sep}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** 校验路径是否处于允许访问的安全范围内 */
 export function isPathAllowed(absPath: string): boolean {
   if (!absPath || typeof absPath !== 'string' || absPath.includes('\0')) {
     return false;
   }
   const resolved = resolve(absPath);
-  const realTarget = resolveRealPathSafely(resolved);
-  for (const blocked of BLOCKED_PATHS) {
-    if (
-      resolved === blocked ||
-      resolved.startsWith(`${blocked}${sep}`) ||
-      realTarget === blocked ||
-      realTarget.startsWith(`${blocked}${sep}`)
-    ) {
-      return false;
-    }
+  if (!isPathAllowedFast(resolved)) {
+    return false;
   }
-  return true;
+  const realTarget = resolveRealPathSafely(resolved);
+  return isPathAllowedFast(realTarget);
 }
 
 /** 归一化单引号/双引号包裹的本地路径（剥离成对首尾引号） */
@@ -322,6 +336,24 @@ export function resolveInputPath(rawInput: string): string | null {
     try {
       const fsPath = fileURLToPath(trimmed);
       return isAbsolute(fsPath) ? resolve(fsPath) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (/^antigravity-file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      let decodedPath = parsed.pathname;
+      try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+      } catch {
+        // 保留原始 pathname 容错
+      }
+      if (!decodedPath || decodedPath.includes('\0')) {
+        return null;
+      }
+      return isAbsolute(decodedPath) ? resolve(decodedPath) : null;
     } catch {
       return null;
     }
@@ -394,26 +426,50 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
-/** 从 HTML 文件前 8KB 快速提取 <title> 文本，缺失时回退为文件名 */
-export function extractHtmlTitle(filePath: string): string {
+const titleCache = new Map<string, { mtimeMs: number; size: number; title: string }>();
+
+/** 从 HTML 文件前 8KB 快速提取 <title> 文本（带 mtimeMs+size 缓存），缺失时回退为文件名 */
+export function extractHtmlTitle(
+  filePath: string,
+  meta?: { mtimeMs: number; size: number }
+): string {
   const fallback = basename(filePath);
+  let mtimeMs = meta?.mtimeMs;
+  let size = meta?.size;
+  if (mtimeMs === undefined || size === undefined) {
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile()) return fallback;
+      mtimeMs = st.mtimeMs;
+      size = st.size;
+    } catch {
+      return fallback;
+    }
+  }
+
+  const cached = titleCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.title;
+  }
+
   let fd: number | null = null;
+  let title = fallback;
   try {
     fd = openSync(filePath, 'r');
     const buf = Buffer.allocUnsafe(TITLE_READ_BYTES);
     const bytesRead = readSync(fd, buf, 0, TITLE_READ_BYTES, 0);
-    if (bytesRead <= 0) {
-      return fallback;
+    if (bytesRead > 0) {
+      const snippet = buf.subarray(0, bytesRead).toString('utf-8');
+      const match = snippet.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+      if (match) {
+        const cleaned = decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
+        if (cleaned) {
+          title = cleaned;
+        }
+      }
     }
-    const snippet = buf.subarray(0, bytesRead).toString('utf-8');
-    const match = snippet.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-    if (!match) {
-      return fallback;
-    }
-    const cleaned = decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
-    return cleaned || fallback;
   } catch {
-    return fallback;
+    title = fallback;
   } finally {
     if (fd !== null) {
       try {
@@ -423,6 +479,15 @@ export function extractHtmlTitle(filePath: string): string {
       }
     }
   }
+
+  if (titleCache.size >= MAX_TITLE_CACHE_ENTRIES) {
+    const oldestKey = titleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      titleCache.delete(oldestKey);
+    }
+  }
+  titleCache.set(filePath, { mtimeMs, size, title });
+  return title;
 }
 
 /** 根据相对路径与绝对路径估算 HTML 展示优先级（越高越靠前） */
@@ -479,7 +544,7 @@ export function buildHtmlFileRecord(absFilePath: string, rootDir: string): Scann
       relPath,
       name: basename(absFilePath),
       dirGroup,
-      title: extractHtmlTitle(absFilePath),
+      title: extractHtmlTitle(absFilePath, { mtimeMs: st.mtimeMs, size: st.size }),
       size: st.size,
       mtimeMs: st.mtimeMs,
       priority: computeHtmlPriority(absFilePath),
@@ -489,47 +554,99 @@ export function buildHtmlFileRecord(absFilePath: string, rootDir: string): Scann
   }
 }
 
-/**
- * 扫描多个目录或单文件入口下的 HTML 文件，按设计稿/报告优先及修改时间降序返回
- */
-export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}): ScannedHtmlFile[] {
-  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
-  const maxResults = options.maxResults ?? MAX_RESULT_FILES;
+interface IndexedHtmlFile {
+  path: string;
+  realPath: string;
+  root: string;
+  relPath: string;
+  name: string;
+  dirGroup: string;
+  size: number;
+  mtimeMs: number;
+  priority: number;
+}
 
-  const byRealPath = new Map<string, ScannedHtmlFile>();
-  const visitedDirs = new Set<string>();
+interface HtmlIndexCacheEntry {
+  createdAt: number;
+  rootMtimeMs: number;
+  maxDepth: number;
+  files: IndexedHtmlFile[];
+}
 
-  const recordFile = (filePath: string, rootDir: string): boolean => {
-    if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
-      return false;
-    }
-    if (!isPathAllowed(filePath)) {
-      return false;
-    }
-    const realFile = resolveRealPathSafely(filePath);
-    if (byRealPath.has(realFile)) {
-      return true;
-    }
-    const item = buildHtmlFileRecord(filePath, rootDir);
-    if (item) {
-      byRealPath.set(realFile, item);
-    }
-    return true;
+const MAX_HTML_INDEX_ROOTS = 16;
+const MAX_BRAIN_CACHE_DIRS = 8;
+
+const htmlIndexCache = new Map<string, HtmlIndexCacheEntry>();
+const warmingHtmlRoots = new Set<string>();
+
+/** 清理指定根目录（或全部）的 HTML 索引缓存 */
+export function invalidateHtmlIndex(rootDir?: string): void {
+  if (!rootDir) {
+    htmlIndexCache.clear();
+    return;
+  }
+  const realRoot = resolveRealPathSafely(rootDir);
+  htmlIndexCache.delete(realRoot);
+}
+
+/** 构造轻量 IndexedHtmlFile（不读取 <title>，留到排序截断后懒提取） */
+function buildLightHtmlRecord(
+  absFilePath: string,
+  realFilePath: string,
+  rootDir: string,
+  relPath: string,
+  st: { size: number; mtimeMs: number }
+): IndexedHtmlFile {
+  const slashIdx = relPath.lastIndexOf('/');
+  return {
+    path: absFilePath,
+    realPath: realFilePath,
+    root: rootDir,
+    relPath,
+    name: basename(absFilePath),
+    dirGroup: slashIdx > 0 ? relPath.slice(0, slashIdx) : '.',
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    priority: computeHtmlPriority(absFilePath),
   };
+}
 
-  const walkDirectory = (dirPath: string, rootDir: string, depth: number): void => {
-    if (depth > maxDepth || byRealPath.size >= MAX_COLLECT_CANDIDATES) {
-      return;
-    }
-    if (!isPathAllowed(dirPath)) {
-      return;
-    }
-    const realDir = resolveRealPathSafely(dirPath);
-    if (visitedDirs.has(realDir)) {
-      return;
-    }
-    visitedDirs.add(realDir);
+/** 高速同步构建并缓存单个根目录的轻量 HTML 索引（校验 TTL 与根目录 mtimeMs） */
+function getHtmlDirectoryIndex(rootDir: string, maxDepth: number): IndexedHtmlFile[] {
+  const realRoot = resolveRealPathSafely(rootDir);
+  let rootMtimeMs = 0;
+  try {
+    rootMtimeMs = statSync(realRoot).mtimeMs;
+  } catch {
+    return [];
+  }
 
+  const cached = htmlIndexCache.get(realRoot);
+  if (
+    cached &&
+    Date.now() - cached.createdAt < INDEX_CACHE_TTL_MS &&
+    cached.rootMtimeMs === rootMtimeMs &&
+    cached.maxDepth >= maxDepth
+  ) {
+    // 复用缓存时重映射 root/path 以保留调用方原始前缀
+    if (cached.files.length > 0 && cached.files[0].root !== rootDir) {
+      return cached.files.map((item) => ({
+        ...item,
+        root: rootDir,
+        path: join(rootDir, ...item.relPath.split('/')),
+      }));
+    }
+    return cached.files;
+  }
+
+  const files: IndexedHtmlFile[] = [];
+  const seenFiles = new Set<string>();
+  const visitedSymlinkDirs = new Set<string>([realRoot]);
+
+  const walk = (dirPath: string, relPrefix: string, depth: number): void => {
+    if (depth > maxDepth || files.length >= MAX_COLLECT_CANDIDATES) {
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(dirPath, { withFileTypes: true });
@@ -538,21 +655,27 @@ export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}
     }
 
     for (const entry of entries) {
-      if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      if (files.length >= MAX_COLLECT_CANDIDATES) {
         break;
       }
       const entryPath = join(dirPath, entry.name);
+      const entryRelPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+
       if (entry.isSymbolicLink()) {
-        // 对符号链接仅在明确处于安全边界且不指向敏感路径时继续探测
         try {
-          const targetStat = statSync(entryPath);
-          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, rootDir)) {
+          const realEntry = realpathSync(entryPath);
+          if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, realRoot)) {
             continue;
           }
-          if (targetStat.isDirectory() && !IGNORED_DIR_NAMES.has(entry.name)) {
-            walkDirectory(entryPath, rootDir, depth + 1);
-          } else if (targetStat.isFile() && isHtmlFilename(entry.name)) {
-            recordFile(entryPath, rootDir);
+          const st = statSync(realEntry);
+          if (st.isDirectory()) {
+            if (!IGNORED_DIR_NAMES.has(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+              visitedSymlinkDirs.add(realEntry);
+              walk(realEntry, entryRelPath, depth + 1);
+            }
+          } else if (st.isFile() && isHtmlFilename(entry.name) && !seenFiles.has(realEntry)) {
+            seenFiles.add(realEntry);
+            files.push(buildLightHtmlRecord(entryPath, realEntry, rootDir, entryRelPath, st));
           }
         } catch {
           continue;
@@ -560,18 +683,180 @@ export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}
         continue;
       }
 
+      if (!isPathAllowedFast(entryPath)) {
+        continue;
+      }
+
       if (entry.isDirectory()) {
-        if (IGNORED_DIR_NAMES.has(entry.name)) {
-          continue;
+        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+          walk(entryPath, entryRelPath, depth + 1);
         }
-        walkDirectory(entryPath, rootDir, depth + 1);
       } else if (entry.isFile() && isHtmlFilename(entry.name)) {
-        recordFile(entryPath, rootDir);
+        try {
+          const st = statSync(entryPath);
+          const realFile = join(realRoot, ...entryRelPath.split('/'));
+          if (!seenFiles.has(realFile)) {
+            seenFiles.add(realFile);
+            files.push(buildLightHtmlRecord(entryPath, realFile, rootDir, entryRelPath, st));
+          }
+        } catch {
+          // 忽略无法读取的文件
+        }
       }
     }
   };
 
+  walk(rootDir, '', 0);
+  setBoundedMapEntry(
+    htmlIndexCache,
+    realRoot,
+    {
+      createdAt: Date.now(),
+      rootMtimeMs,
+      maxDepth,
+      files,
+    },
+    MAX_HTML_INDEX_ROOTS
+  );
+  return files;
+}
+
+/** 异步分片静默预热根目录 HTML 索引（每 16 个目录让出事件循环，防并发重复预热） */
+export async function warmHtmlIndexAsync(rootDir: string, maxDepth = MAX_SCAN_DEPTH): Promise<void> {
+  const absRoot = resolveInputPath(rootDir) ?? (isAbsolute(rootDir) ? resolve(rootDir) : null);
+  if (!absRoot || !isPathAllowed(absRoot) || !existsSync(absRoot) || isOverlyBroadMountRoot(absRoot)) {
+    return;
+  }
+  const realRoot = resolveRealPathSafely(absRoot);
+  let rootMtimeMs = 0;
+  try {
+    const st = await statAsync(realRoot);
+    if (!st.isDirectory()) return;
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return;
+  }
+
+  const cached = htmlIndexCache.get(realRoot);
+  if (
+    cached &&
+    Date.now() - cached.createdAt < INDEX_CACHE_TTL_MS &&
+    cached.rootMtimeMs === rootMtimeMs &&
+    cached.maxDepth >= maxDepth
+  ) {
+    return;
+  }
+  if (warmingHtmlRoots.has(realRoot)) {
+    return;
+  }
+
+  warmingHtmlRoots.add(realRoot);
+  try {
+    const files: IndexedHtmlFile[] = [];
+    const seenFiles = new Set<string>();
+    const visitedSymlinkDirs = new Set<string>([realRoot]);
+    const queue: Array<{ dirPath: string; relPrefix: string; depth: number }> = [
+      { dirPath: absRoot, relPrefix: '', depth: 0 },
+    ];
+    let processedDirs = 0;
+
+    while (queue.length > 0 && files.length < MAX_COLLECT_CANDIDATES) {
+      const current = queue.shift()!;
+      if (current.depth > maxDepth) {
+        continue;
+      }
+      let entries;
+      try {
+        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (files.length >= MAX_COLLECT_CANDIDATES) break;
+        const entryPath = join(current.dirPath, entry.name);
+        const entryRelPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
+
+        if (entry.isSymbolicLink()) {
+          try {
+            const realEntry = await realpathAsync(entryPath);
+            if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, realRoot)) {
+              continue;
+            }
+            const st = await statAsync(realEntry);
+            if (st.isDirectory()) {
+              if (!IGNORED_DIR_NAMES.has(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+                visitedSymlinkDirs.add(realEntry);
+                queue.push({ dirPath: realEntry, relPrefix: entryRelPath, depth: current.depth + 1 });
+              }
+            } else if (st.isFile() && isHtmlFilename(entry.name) && !seenFiles.has(realEntry)) {
+              seenFiles.add(realEntry);
+              files.push(buildLightHtmlRecord(entryPath, realEntry, absRoot, entryRelPath, st));
+            }
+          } catch {
+            continue;
+          }
+          continue;
+        }
+
+        if (!isPathAllowedFast(entryPath)) {
+          continue;
+        }
+
+        if (entry.isDirectory()) {
+          if (!IGNORED_DIR_NAMES.has(entry.name)) {
+            queue.push({ dirPath: entryPath, relPrefix: entryRelPath, depth: current.depth + 1 });
+          }
+        } else if (entry.isFile() && isHtmlFilename(entry.name)) {
+          try {
+            const st = await statAsync(entryPath);
+            const realFile = join(realRoot, ...entryRelPath.split('/'));
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              files.push(buildLightHtmlRecord(entryPath, realFile, absRoot, entryRelPath, st));
+            }
+          } catch {
+            // 忽略异常文件
+          }
+        }
+      }
+
+      processedDirs += 1;
+      if (processedDirs % 16 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+
+    setBoundedMapEntry(
+      htmlIndexCache,
+      realRoot,
+      {
+        createdAt: Date.now(),
+        rootMtimeMs,
+        maxDepth,
+        files,
+      },
+      MAX_HTML_INDEX_ROOTS
+    );
+  } catch (err) {
+    console.error('[local-html-preview] 异步预热 HTML 索引失败:', err);
+  } finally {
+    warmingHtmlRoots.delete(realRoot);
+  }
+}
+
+/**
+ * 扫描多个目录或单文件入口下的 HTML 文件，先按轻量元数据排序截断，再仅对最终返回项懒提取 <title>
+ */
+export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}): ScannedHtmlFile[] {
+  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxResults = options.maxResults ?? MAX_RESULT_FILES;
+  const byRealPath = new Map<string, IndexedHtmlFile>();
+
   for (const rawInput of rawInputs) {
+    if (byRealPath.size >= MAX_COLLECT_CANDIDATES) {
+      break;
+    }
     const resolved = resolveInputPath(rawInput) ?? (isAbsolute(rawInput) ? resolve(rawInput) : null);
     if (!resolved || !isPathAllowed(resolved) || !existsSync(resolved)) {
       continue;
@@ -580,9 +865,21 @@ export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}
       const st = lstatSync(resolved);
       const realSt = st.isSymbolicLink() ? statSync(resolved) : st;
       if (realSt.isDirectory()) {
-        walkDirectory(resolved, resolved, 0);
+        const indexed = getHtmlDirectoryIndex(resolved, maxDepth);
+        for (const item of indexed) {
+          if (byRealPath.size >= MAX_COLLECT_CANDIDATES) break;
+          if (!byRealPath.has(item.realPath)) {
+            byRealPath.set(item.realPath, item);
+          }
+        }
       } else if (realSt.isFile() && isHtmlFilename(resolved)) {
-        recordFile(resolved, dirname(resolved));
+        const realFile = resolveRealPathSafely(resolved);
+        if (!byRealPath.has(realFile)) {
+          byRealPath.set(
+            realFile,
+            buildLightHtmlRecord(resolved, realFile, dirname(resolved), basename(resolved), realSt)
+          );
+        }
       }
     } catch {
       // 忽略无权访问或失效的入口路径
@@ -599,7 +896,18 @@ export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}
       }
       return a.relPath.localeCompare(b.relPath);
     })
-    .slice(0, maxResults);
+    .slice(0, maxResults)
+    .map((item) => ({
+      path: item.path,
+      root: item.root,
+      relPath: item.relPath,
+      name: item.name,
+      dirGroup: item.dirGroup,
+      title: extractHtmlTitle(item.path, { mtimeMs: item.mtimeMs, size: item.size }),
+      size: item.size,
+      mtimeMs: item.mtimeMs,
+      priority: item.priority,
+    }));
 }
 
 export interface PreviewFingerprint {
@@ -680,9 +988,82 @@ export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint 
   }
 }
 
+const brainConvDirsCache = new Map<
+  string,
+  { createdAt: number; brainMtimeMs: number; dirs: Array<{ path: string; mtimeMs: number }> }
+>();
+
+/** 缓存获取按 mtime 降序排列的 brain 一级会话目录列表（30s TTL + mtimeMs 校验） */
+function getSortedBrainConvDirs(absBrainDir: string): Array<{ path: string; mtimeMs: number }> {
+  let brainMtimeMs = 0;
+  try {
+    const st = statSync(absBrainDir);
+    if (!st.isDirectory()) return [];
+    brainMtimeMs = st.mtimeMs;
+  } catch {
+    return [];
+  }
+
+  const cached = brainConvDirsCache.get(absBrainDir);
+  if (
+    cached &&
+    Date.now() - cached.createdAt < INDEX_CACHE_TTL_MS &&
+    cached.brainMtimeMs === brainMtimeMs
+  ) {
+    return cached.dirs;
+  }
+
+  let topEntries;
+  try {
+    topEntries = readdirSync(absBrainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const convDirs: Array<{ path: string; mtimeMs: number }> = [];
+  for (const entry of topEntries) {
+    if (IGNORED_DIR_NAMES.has(entry.name)) {
+      continue;
+    }
+    const convPath = join(absBrainDir, entry.name);
+    if (!isPathAllowedFast(convPath)) {
+      continue;
+    }
+    try {
+      if (entry.isSymbolicLink()) {
+        if (!isPathAllowed(convPath) || !isPathInsideRoot(convPath, absBrainDir)) {
+          continue;
+        }
+        const st = statSync(convPath);
+        if (st.isDirectory()) {
+          convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+        }
+      } else if (entry.isDirectory()) {
+        const st = statSync(convPath);
+        convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // 忽略无法访问的一级会话目录
+    }
+  }
+
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  setBoundedMapEntry(
+    brainConvDirsCache,
+    absBrainDir,
+    {
+      createdAt: Date.now(),
+      brainMtimeMs,
+      dirs: convDirs,
+    },
+    MAX_BRAIN_CACHE_DIRS
+  );
+  return convDirs;
+}
+
 /**
  * 在 Antigravity 对话产物目录（brain）中按文件名与可选字节大小快速查找候选 HTML 文件。
- * 一级会话目录按 mtime 降序排列，并优先直查每个会话的 .user_uploaded 目录。
+ * 一级会话目录按 mtime 降序排列（30s TTL 缓存），并优先直查每个会话的 .user_uploaded 目录。
  */
 export function findHtmlCandidatesInBrainDir(
   brainDir: string,
@@ -702,56 +1083,14 @@ export function findHtmlCandidatesInBrainDir(
   if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
     return [];
   }
-  try {
-    if (!statSync(absBrainDir).isDirectory()) {
-      return [];
-    }
-  } catch {
-    return [];
-  }
 
-  let topEntries;
-  try {
-    topEntries = readdirSync(absBrainDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const convDirs: Array<{ path: string; mtimeMs: number }> = [];
-  for (const entry of topEntries) {
-    if (IGNORED_DIR_NAMES.has(entry.name)) {
-      continue;
-    }
-    const convPath = join(absBrainDir, entry.name);
-    if (!isPathAllowed(convPath)) {
-      continue;
-    }
-    try {
-      if (entry.isSymbolicLink()) {
-        if (!isPathInsideRoot(convPath, absBrainDir)) {
-          continue;
-        }
-        const st = statSync(convPath);
-        if (st.isDirectory()) {
-          convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
-        }
-      } else if (entry.isDirectory()) {
-        const st = statSync(convPath);
-        convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
-      }
-    } catch {
-      // 忽略无法访问的一级会话目录
-    }
-  }
-
-  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
+  const convDirs = getSortedBrainConvDirs(absBrainDir);
   const hits: string[] = [];
   const seenFiles = new Set<string>();
-  const visitedDirs = new Set<string>();
+  const visitedSymlinkDirs = new Set<string>();
 
   const pushMatchedFile = (filePath: string): void => {
-    if (hits.length >= MAX_HITS || !isPathAllowed(filePath)) {
+    if (hits.length >= MAX_HITS || !isPathAllowedFast(filePath)) {
       return;
     }
     try {
@@ -773,14 +1112,6 @@ export function findHtmlCandidatesInBrainDir(
     if (depth > maxDepth || hits.length >= MAX_HITS) {
       return;
     }
-    if (!isPathAllowed(dirPath)) {
-      return;
-    }
-    const realDir = resolveRealPathSafely(dirPath);
-    if (visitedDirs.has(realDir)) {
-      return;
-    }
-    visitedDirs.add(realDir);
 
     let entries;
     try {
@@ -796,13 +1127,15 @@ export function findHtmlCandidatesInBrainDir(
       const entryPath = join(dirPath, entry.name);
       if (entry.isSymbolicLink()) {
         try {
-          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, convRoot)) {
+          const realEntry = realpathSync(entryPath);
+          if (!isPathAllowedFast(realEntry) || !isPathInsideRoot(realEntry, convRoot)) {
             continue;
           }
-          const st = statSync(entryPath);
+          const st = statSync(realEntry);
           if (st.isDirectory()) {
-            if (!isIgnoredInBrain(entry.name)) {
-              walkConvDir(entryPath, convRoot, depth + 1);
+            if (!isIgnoredInBrain(entry.name) && !visitedSymlinkDirs.has(realEntry)) {
+              visitedSymlinkDirs.add(realEntry);
+              walkConvDir(realEntry, convRoot, depth + 1);
             }
           } else if (st.isFile() && isSameFilename(entry.name, targetName)) {
             pushMatchedFile(entryPath);

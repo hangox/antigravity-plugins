@@ -9,25 +9,43 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
   createReadStream,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { readdir as readdirAsync, realpath as realpathAsync } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  closeHttpServerGracefully,
+  setBoundedMapEntry,
+} from '../../../../shared/lifecycle-guard.ts';
 import type { VideoProgressStore } from './video-progress.ts';
+
+const MAX_MEDIA_INDEX_ROOTS = 16;
+const MAX_BRAIN_CONV_CACHE_ENTRIES = 8;
 
 const execFileAsync = promisify(execFile);
 const BIND_HOST = '127.0.0.1';
 const MAX_SCAN_DEPTH = 6;
+const MAX_INDEX_DEPTH = 10;
+const MAX_INDEX_FILES = 40_000;
+const MAX_TRACKED_DIRS = 64;
+const MEDIA_INDEX_TTL_MS = 30_000;
+const BRAIN_CACHE_TTL_MS = 30_000;
 const MAX_CANDIDATES = 20;
 export const MAX_RECENT_FILES = 20;
 export const MAX_RECENT_ROOTS = 16;
@@ -36,15 +54,56 @@ const MAX_SIBLING_FILES = 200;
 const MEDIA_CACHE_CONTROL = 'private, max-age=300';
 
 const metadataCache = new Map<string, MediaMetadata>();
+const lastSavedStateJsonByPath = new Map<string, string>();
+
+interface IndexedMediaEntry {
+  path: string;
+  name: string;
+  depth: number;
+}
+
+interface MediaIndexCacheEntry {
+  rootReal: string;
+  rootMtimeMs: number;
+  /** 记录浅层（或小仓库全量）目录 mtime，确保子目录新建作品/产物时立即感知失效 */
+  dirMtimes: Array<{ dir: string; mtimeMs: number }>;
+  builtAt: number;
+  maxDepth: number;
+  byBaseName: Map<string, IndexedMediaEntry[]>;
+  totalFiles: number;
+}
+
+interface BrainConvEntry {
+  dir: string;
+  mtimeMs: number;
+  uploadedDir: string | null;
+  transcriptPath: string | null;
+}
+
+interface BrainConvCacheEntry {
+  brainReal: string;
+  rootMtimeMs: number;
+  builtAt: number;
+  convDirs: BrainConvEntry[];
+}
+
+const mediaIndexCache = new Map<string, MediaIndexCacheEntry>();
+const warmingMediaRoots = new Set<string>();
+const brainConvCache = new Map<string, BrainConvCacheEntry>();
 
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
+  '.worktrees',
+  '.specstory',
   '.stversions',
   '.stfolder',
+  '.trash',
   'dist',
   'build',
   '.cache',
+  'local_cache',
+  'browser_sandbox',
   '.next',
   '.venv',
   'venv',
@@ -178,11 +237,11 @@ export interface MediaCandidate {
   name: string;
   size: number;
   mtimeMs: number;
-  source: 'uri' | 'recent' | 'roots' | 'brain' | 'spotlight';
+  source: 'uri' | 'transcript' | 'recent' | 'roots' | 'brain' | 'spotlight';
 }
 
 export interface ResolveMediaResult {
-  strategy: 'uri' | 'recent' | 'roots' | 'brain' | 'spotlight' | 'none';
+  strategy: 'uri' | 'transcript' | 'recent' | 'roots' | 'brain' | 'spotlight' | 'none';
   bestPath: string;
   candidates: MediaCandidate[];
 }
@@ -278,12 +337,27 @@ export function loadPersistedState(statePath: string): PersistedState {
   }
 }
 
-/** 保存持久化状态 */
+/** 保存持久化状态（内容去重跳过无变化写盘 + 临时文件原子替换） */
 export function savePersistedState(statePath: string, state: PersistedState): void {
+  let tmpPath = '';
   try {
+    const serialized = JSON.stringify(state, null, 2);
+    if (lastSavedStateJsonByPath.get(statePath) === serialized && existsSync(statePath)) {
+      return;
+    }
     mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8');
+    tmpPath = `${statePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    writeFileSync(tmpPath, serialized, 'utf-8');
+    renameSync(tmpPath, statePath);
+    lastSavedStateJsonByPath.set(statePath, serialized);
   } catch (err) {
+    if (tmpPath) {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        // 忽略临时文件清理失败
+      }
+    }
     console.error('[local-media-preview] 保存状态文件失败:', err);
   }
 }
@@ -1025,10 +1099,7 @@ export async function startMediaHttpServer(options: {
   });
 
   const close = (): Promise<void> =>
-    new Promise((resolveClose) => {
-      server.close(() => resolveClose());
-      server.closeAllConnections?.();
-    });
+    closeHttpServerGracefully(server, { timeoutMs: 1500, forceImmediately: true });
 
   return {
     server,
@@ -1110,6 +1181,443 @@ function isSameFilename(a: string, b: string): boolean {
   return a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 }
 
+function normalizeBaseNameKey(fileName: string): string {
+  return fileName.normalize('NFC').toLowerCase();
+}
+
+/** 轻量路径敏感前缀检查（热循环零 realpathSync） */
+function isPathAllowedFast(absPath: string): boolean {
+  const blocked = getBlockedPrefixes();
+  for (const prefix of blocked) {
+    if (isPathInsideRoot(absPath, prefix)) {
+      return false;
+    }
+  }
+  if (absPath.split(sep).includes('.system_generated')) {
+    return false;
+  }
+  return true;
+}
+
+/** 显式失效指定根目录或全部根目录的媒体索引缓存 */
+export function invalidateMediaIndex(rootDir?: string): void {
+  if (!rootDir) {
+    mediaIndexCache.clear();
+    return;
+  }
+  const realRoot = resolveRealPathSafely(resolve(rootDir));
+  mediaIndexCache.delete(realRoot);
+  mediaIndexCache.delete(resolve(rootDir));
+}
+
+function getFreshMediaIndex(rootReal: string, requiredDepth: number): MediaIndexCacheEntry | null {
+  const cached = mediaIndexCache.get(rootReal);
+  if (!cached) return null;
+  if (Date.now() - cached.builtAt > MEDIA_INDEX_TTL_MS) {
+    mediaIndexCache.delete(rootReal);
+    return null;
+  }
+  if (cached.maxDepth < requiredDepth) {
+    return null;
+  }
+  try {
+    const st = statSync(rootReal);
+    if (!st.isDirectory() || st.mtimeMs !== cached.rootMtimeMs) {
+      mediaIndexCache.delete(rootReal);
+      return null;
+    }
+    for (const item of cached.dirMtimes) {
+      const dst = statSync(item.dir);
+      if (dst.mtimeMs !== item.mtimeMs) {
+        mediaIndexCache.delete(rootReal);
+        return null;
+      }
+    }
+  } catch {
+    mediaIndexCache.delete(rootReal);
+    return null;
+  }
+  return cached;
+}
+
+function pushIndexEntry(
+  byBaseName: Map<string, IndexedMediaEntry[]>,
+  entry: IndexedMediaEntry
+): void {
+  const key = normalizeBaseNameKey(entry.name);
+  let bucket = byBaseName.get(key);
+  if (!bucket) {
+    bucket = [];
+    byBaseName.set(key, bucket);
+  }
+  bucket.push(entry);
+}
+
+/** 同步构建指定根目录的媒体索引（仅在 symlink 时调用 realpathSync；超预算返回 null 不落脏缓存） */
+function buildMediaIndexSync(
+  rootReal: string,
+  maxDepth = MAX_INDEX_DEPTH,
+  deadlineMs?: number
+): MediaIndexCacheEntry | null {
+  if (!isPathAllowedFast(rootReal)) return null;
+  let rootMtimeMs = 0;
+  try {
+    const st = statSync(rootReal);
+    if (!st.isDirectory()) return null;
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return null;
+  }
+
+  const byBaseName = new Map<string, IndexedMediaEntry[]>();
+  const dirMtimes: Array<{ dir: string; mtimeMs: number }> = [];
+  const visitedDirs = new Set<string>([rootReal]);
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
+  let totalFiles = 0;
+  let completed = true;
+
+  while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      completed = false;
+      break;
+    }
+    const current = stack.pop();
+    if (!current) continue;
+    if (
+      current.dir !== rootReal &&
+      dirMtimes.length < MAX_TRACKED_DIRS &&
+      (current.depth <= 1 || visitedDirs.size <= MAX_TRACKED_DIRS)
+    ) {
+      try {
+        dirMtimes.push({ dir: current.dir, mtimeMs: statSync(current.dir).mtimeMs });
+      } catch {
+        // 忽略目录 stat 异常
+      }
+    }
+    let entries;
+    try {
+      entries = readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (totalFiles >= MAX_INDEX_FILES) {
+        completed = false;
+        break;
+      }
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        completed = false;
+        break;
+      }
+      const name = entry.name;
+      const fullPath = join(current.dir, name);
+
+      if (entry.isSymbolicLink()) {
+        // 仅对符号链接做 realpath 越界与安全校验
+        const resolvedLink = resolveRealPathSafely(fullPath);
+        if (!isPathInsideRoot(resolvedLink, rootReal) || !isPathAllowed(resolvedLink)) {
+          continue;
+        }
+        try {
+          const linkStat = statSync(resolvedLink);
+          if (linkStat.isDirectory()) {
+            if (current.depth < maxDepth && !SKIP_DIRS.has(name) && !visitedDirs.has(resolvedLink)) {
+              visitedDirs.add(resolvedLink);
+              stack.push({ dir: resolvedLink, depth: current.depth + 1 });
+            }
+          } else if (linkStat.isFile() && isMediaFilename(name)) {
+            totalFiles += 1;
+            pushIndexEntry(byBaseName, { path: resolvedLink, name, depth: current.depth });
+          }
+        } catch {
+          // 忽略坏软链
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        if (current.depth < maxDepth && !SKIP_DIRS.has(name) && isPathAllowedFast(fullPath)) {
+          stack.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+
+      if (entry.isFile() && isMediaFilename(name)) {
+        totalFiles += 1;
+        pushIndexEntry(byBaseName, { path: fullPath, name, depth: current.depth });
+      }
+    }
+  }
+
+  if (!completed) {
+    return null;
+  }
+
+  const record: MediaIndexCacheEntry = {
+    rootReal,
+    rootMtimeMs,
+    dirMtimes,
+    builtAt: Date.now(),
+    maxDepth,
+    byBaseName,
+    totalFiles,
+  };
+  setBoundedMapEntry(mediaIndexCache, rootReal, record, MAX_MEDIA_INDEX_ROOTS);
+  return record;
+}
+
+/** 异步分片预热指定根目录的媒体索引（防并发重复，每 16 目录让出事件循环） */
+export async function warmMediaIndexAsync(
+  rootDir: string,
+  maxDepth = MAX_INDEX_DEPTH
+): Promise<void> {
+  const trimmed = rootDir.trim();
+  if (!trimmed || !isAbsolute(trimmed)) return;
+  let rootReal: string;
+  try {
+    rootReal = await realpathAsync(resolve(trimmed));
+  } catch {
+    return;
+  }
+  if (!isPathAllowedFast(rootReal)) return;
+  if (warmingMediaRoots.has(rootReal)) return;
+  if (getFreshMediaIndex(rootReal, maxDepth)) return;
+
+  warmingMediaRoots.add(rootReal);
+  try {
+    let rootMtimeMs = 0;
+    try {
+      const st = statSync(rootReal);
+      if (!st.isDirectory()) return;
+      rootMtimeMs = st.mtimeMs;
+    } catch {
+      return;
+    }
+
+    const byBaseName = new Map<string, IndexedMediaEntry[]>();
+    const dirMtimes: Array<{ dir: string; mtimeMs: number }> = [];
+    const visitedDirs = new Set<string>([rootReal]);
+    const stack: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
+    let totalFiles = 0;
+    let dirCount = 0;
+
+    while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+      const current = stack.pop();
+      if (!current) continue;
+      dirCount += 1;
+      if (dirCount % 16 === 0) {
+        await new Promise<void>((resolveTick) => setImmediate(resolveTick));
+      }
+      if (
+        current.dir !== rootReal &&
+        dirMtimes.length < MAX_TRACKED_DIRS &&
+        (current.depth <= 1 || visitedDirs.size <= MAX_TRACKED_DIRS)
+      ) {
+        try {
+          dirMtimes.push({ dir: current.dir, mtimeMs: statSync(current.dir).mtimeMs });
+        } catch {
+          // 忽略目录 stat 异常
+        }
+      }
+
+      let entries;
+      try {
+        entries = await readdirAsync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (totalFiles >= MAX_INDEX_FILES) break;
+        const name = entry.name;
+        const fullPath = join(current.dir, name);
+
+        if (entry.isSymbolicLink()) {
+          let resolvedLink: string;
+          try {
+            resolvedLink = await realpathAsync(fullPath);
+          } catch {
+            continue;
+          }
+          if (!isPathInsideRoot(resolvedLink, rootReal) || !isPathAllowed(resolvedLink)) {
+            continue;
+          }
+          try {
+            const linkStat = statSync(resolvedLink);
+            if (linkStat.isDirectory()) {
+              if (current.depth < maxDepth && !SKIP_DIRS.has(name) && !visitedDirs.has(resolvedLink)) {
+                visitedDirs.add(resolvedLink);
+                stack.push({ dir: resolvedLink, depth: current.depth + 1 });
+              }
+            } else if (linkStat.isFile() && isMediaFilename(name)) {
+              totalFiles += 1;
+              pushIndexEntry(byBaseName, { path: resolvedLink, name, depth: current.depth });
+            }
+          } catch {
+            // 忽略坏软链
+          }
+          continue;
+        }
+
+        if (entry.isDirectory()) {
+          if (current.depth < maxDepth && !SKIP_DIRS.has(name) && isPathAllowedFast(fullPath)) {
+            stack.push({ dir: fullPath, depth: current.depth + 1 });
+          }
+          continue;
+        }
+
+        if (entry.isFile() && isMediaFilename(name)) {
+          totalFiles += 1;
+          pushIndexEntry(byBaseName, { path: fullPath, name, depth: current.depth });
+        }
+      }
+    }
+
+    setBoundedMapEntry(
+      mediaIndexCache,
+      rootReal,
+      {
+        rootReal,
+        rootMtimeMs,
+        dirMtimes,
+        builtAt: Date.now(),
+        maxDepth,
+        byBaseName,
+        totalFiles,
+      },
+      MAX_MEDIA_INDEX_ROOTS
+    );
+  } finally {
+    warmingMediaRoots.delete(rootReal);
+  }
+}
+
+/** 从 O(1) 目录媒体索引中查找同名候选（未缓存则有界构建并尝试写入缓存） */
+function lookupMediaInDir(
+  rootDir: string,
+  targetName: string,
+  source: MediaCandidate['source'],
+  maxDepth = MAX_SCAN_DEPTH,
+  deadlineMs?: number
+): MediaCandidate[] {
+  const rootAbs = resolve(rootDir);
+  if (!isPathAllowedFast(rootAbs) || !existsSync(rootAbs)) {
+    return [];
+  }
+  const rootReal = resolveRealPathSafely(rootAbs);
+  if (!isPathAllowed(rootReal)) {
+    return [];
+  }
+
+  const cached = getFreshMediaIndex(rootReal, maxDepth);
+  if (cached) {
+    const key = normalizeBaseNameKey(targetName);
+    const bucket = cached.byBaseName.get(key);
+    if (!bucket || bucket.length === 0) return [];
+    const hits: MediaCandidate[] = [];
+    for (const entry of bucket) {
+      if (hits.length >= MAX_CANDIDATES) break;
+      if (entry.depth > maxDepth) continue;
+      const candidate = toMediaCandidate(entry.path, source);
+      if (candidate) hits.push(candidate);
+    }
+    return hits;
+  }
+
+  // 缓存未命中：尝试在时间预算内完成同步构建以供后续 O(1) 命中；若超时则回退有界直扫
+  const built = buildMediaIndexSync(rootReal, Math.max(maxDepth, MAX_INDEX_DEPTH), deadlineMs);
+  if (built) {
+    const key = normalizeBaseNameKey(targetName);
+    const bucket = built.byBaseName.get(key);
+    if (!bucket || bucket.length === 0) return [];
+    const hits: MediaCandidate[] = [];
+    for (const entry of bucket) {
+      if (hits.length >= MAX_CANDIDATES) break;
+      if (entry.depth > maxDepth) continue;
+      const candidate = toMediaCandidate(entry.path, source);
+      if (candidate) hits.push(candidate);
+    }
+    return hits;
+  }
+
+  return scanMatchingMediaInDir(rootReal, targetName, source, maxDepth, deadlineMs);
+}
+
+/** 获取 30s TTL 缓存的 brainDir 会话目录列表（按 mtimeMs 降序） */
+function getBrainConvIndex(brainDir: string): BrainConvEntry[] {
+  const rootAbs = resolve(brainDir);
+  if (!isPathAllowedFast(rootAbs) || !existsSync(rootAbs)) {
+    return [];
+  }
+  const brainReal = resolveRealPathSafely(rootAbs);
+  if (!isPathAllowed(brainReal)) {
+    return [];
+  }
+
+  let rootMtimeMs = 0;
+  try {
+    const st = statSync(brainReal);
+    if (!st.isDirectory()) return [];
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return [];
+  }
+
+  const cached = brainConvCache.get(brainReal);
+  if (
+    cached &&
+    Date.now() - cached.builtAt <= BRAIN_CACHE_TTL_MS &&
+    cached.rootMtimeMs === rootMtimeMs
+  ) {
+    return cached.convDirs;
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(brainReal, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const convDirs: BrainConvEntry[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (SKIP_DIRS.has(entry.name) || entry.name === 'tempmediaStorage') continue;
+    const convDir = join(brainReal, entry.name);
+    if (!isPathAllowedFast(convDir)) continue;
+    try {
+      const convStat = statSync(convDir);
+      const uploadedDir = join(convDir, '.user_uploaded');
+      const hasUploaded = existsSync(uploadedDir);
+      const tp = join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
+      const hasTranscript = existsSync(tp);
+      convDirs.push({
+        dir: convDir,
+        mtimeMs: convStat.mtimeMs,
+        uploadedDir: hasUploaded ? uploadedDir : null,
+        transcriptPath: hasTranscript ? tp : null,
+      });
+    } catch {
+      // 忽略不可访问会话目录
+    }
+  }
+
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  setBoundedMapEntry(
+    brainConvCache,
+    brainReal,
+    {
+      brainReal,
+      rootMtimeMs,
+      builtAt: Date.now(),
+      convDirs,
+    },
+    MAX_BRAIN_CONV_CACHE_ENTRIES
+  );
+  return convDirs;
+}
+
 /** 在指定根目录内有界深度扫描同名音视频文件（支持时间预算 deadlineMs，不跳过 .tmp 等临时工作目录） */
 function scanMatchingMediaInDir(
   rootDir: string,
@@ -1120,7 +1628,7 @@ function scanMatchingMediaInDir(
 ): MediaCandidate[] {
   const hits: MediaCandidate[] = [];
   const rootAbs = resolve(rootDir);
-  if (!isPathAllowed(rootAbs) || !existsSync(rootAbs)) {
+  if (!isPathAllowedFast(rootAbs) || !existsSync(rootAbs)) {
     return hits;
   }
 
@@ -1142,7 +1650,7 @@ function scanMatchingMediaInDir(
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       const fullPath = join(current.dir, entry.name);
       if (entry.isDirectory()) {
-        if (current.depth < maxDepth && !SKIP_DIRS.has(entry.name)) {
+        if (current.depth < maxDepth && !SKIP_DIRS.has(entry.name) && isPathAllowedFast(fullPath)) {
           stack.push({ dir: fullPath, depth: current.depth + 1 });
         }
         continue;
@@ -1158,39 +1666,17 @@ function scanMatchingMediaInDir(
   return hits;
 }
 
-/** 按会话目录最近修改时间降序扫描 brainDir，优先直查 .user_uploaded/<targetName> */
+/** 按会话目录最近修改时间降序扫描 brainDir，优先直查 .user_uploaded/<targetName>（复用 30s TTL 会话缓存） */
 function scanBrainMediaCandidates(
   brainDir: string,
   targetName: string,
   deadlineMs: number
 ): MediaCandidate[] {
   const hits: MediaCandidate[] = [];
-  const rootAbs = resolve(brainDir);
-  if (!isPathAllowed(rootAbs) || !existsSync(rootAbs)) {
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
     return hits;
   }
-
-  let entries;
-  try {
-    entries = readdirSync(rootAbs, { withFileTypes: true });
-  } catch {
-    return hits;
-  }
-
-  const convDirs: Array<{ dir: string; mtimeMs: number }> = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (SKIP_DIRS.has(entry.name) || entry.name === 'tempmediaStorage') continue;
-    const convDir = join(rootAbs, entry.name);
-    if (!isPathAllowed(convDir)) continue;
-    try {
-      convDirs.push({ dir: convDir, mtimeMs: statSync(convDir).mtimeMs });
-    } catch {
-      // 忽略不可访问会话目录
-    }
-  }
-
-  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   const seenPaths = new Set<string>();
   const pushHit = (candidate: MediaCandidate | null): void => {
@@ -1201,21 +1687,19 @@ function scanBrainMediaCandidates(
   };
 
   // 1. 优先直查全部会话的 .user_uploaded 目录；命中即返回，避免继续递归扫描数百个历史会话
-  for (const { dir: convDir } of convDirs) {
+  for (const { uploadedDir } of convDirs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    const uploadedDir = join(convDir, '.user_uploaded');
-    if (existsSync(uploadedDir)) {
-      try {
-        for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
-          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
-            pushHit(toMediaCandidate(join(uploadedDir, entry.name), 'brain'));
-          }
+    if (!uploadedDir) continue;
+    try {
+      for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
+        if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+          pushHit(toMediaCandidate(join(uploadedDir, entry.name), 'brain'));
         }
-      } catch {
-        // 忽略无权访问的 .user_uploaded 目录
       }
+    } catch {
+      // 忽略无权访问的 .user_uploaded 目录
     }
   }
   if (hits.length > 0) {
@@ -1266,6 +1750,145 @@ async function findViaSpotlight(targetName: string): Promise<MediaCandidate[]> {
     console.error('[local-media-preview] Spotlight 查询失败:', err);
     return [];
   }
+}
+
+/** 判断目录是否为宽泛个人根目录或位于 brainDir 内部（区分活跃项目根与宽泛回退目录） */
+function isBroadSystemDir(dirPath: string, brainDir?: string): boolean {
+  const realDir = resolveRealPathSafely(dirPath);
+  const home = homedir();
+  const broadRoots = [
+    home,
+    join(home, 'Desktop'),
+    join(home, 'Documents'),
+    join(home, 'Downloads'),
+    join(home, 'Movies'),
+    join(home, 'Music'),
+  ].map((d) => resolveRealPathSafely(d));
+  if (broadRoots.includes(realDir)) {
+    return true;
+  }
+  if (brainDir) {
+    const realBrain = resolveRealPathSafely(brainDir);
+    if (realDir === realBrain || realDir.startsWith(`${realBrain}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 仅直查 brainDir/<convId>/.user_uploaded/<targetName>（复用 30s TTL 会话缓存，按修改时间降序毫秒级返回） */
+function scanBrainUploadedCandidates(
+  brainDir: string,
+  targetName: string,
+  deadlineMs: number
+): MediaCandidate[] {
+  const hits: MediaCandidate[] = [];
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
+    return hits;
+  }
+
+  const seenPaths = new Set<string>();
+  for (const { uploadedDir } of convDirs) {
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) break;
+    if (!uploadedDir) continue;
+    try {
+      for (const entry of readdirSync(uploadedDir, { withFileTypes: true })) {
+        if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+          const candidate = toMediaCandidate(join(uploadedDir, entry.name), 'brain');
+          if (candidate && !seenPaths.has(candidate.path)) {
+            seenPaths.add(candidate.path);
+            hits.push(candidate);
+          }
+        }
+      }
+    } catch {
+      // 忽略无权访问的 .user_uploaded 目录
+    }
+  }
+  return hits;
+}
+
+/** 从最近活跃会话 transcript.jsonl 末尾精确提取聊天里引用的 file:// 同名媒体链接（复用 30s TTL 会话列表缓存） */
+function scanTranscriptMediaReferences(
+  brainDir: string,
+  targetName: string
+): {
+  preferred: { candidate: MediaCandidate; transcriptMtimeMs: number } | null;
+  hits: MediaCandidate[];
+} {
+  const hits: MediaCandidate[] = [];
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
+    return { preferred: null, hits };
+  }
+
+  // 仅对最近活跃的前 30 个会话实时 statSync transcript.jsonl，避免扫描上千历史会话
+  const transcripts: Array<{ path: string; mtimeMs: number; size: number }> = [];
+  for (const entry of convDirs.slice(0, 30)) {
+    const tp = entry.transcriptPath;
+    if (!tp) continue;
+    try {
+      const st = statSync(tp);
+      if (st.isFile() && st.size > 0) {
+        transcripts.push({ path: tp, mtimeMs: st.mtimeMs, size: st.size });
+      }
+    } catch {
+      // 忽略不存在或不可访问的日志文件
+    }
+  }
+
+  transcripts.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const topTranscripts = transcripts.slice(0, 10);
+  const seenPaths = new Set<string>();
+  let preferred: { candidate: MediaCandidate; transcriptMtimeMs: number } | null = null;
+  const maxTailBytes = 128 * 1024;
+  // 先在字符集层面保留合法路径字符，再由 resolveInputPath 去除成对/尾部引号与括号
+  const fileUriRe = /file:\/\/\/[^\s"'<>\\\]]+/g;
+
+  for (const item of topTranscripts) {
+    if (hits.length >= MAX_CANDIDATES) break;
+    const readLen = Math.min(item.size, maxTailBytes);
+    const startOffset = item.size - readLen;
+    let tailText = '';
+    let fd: number | null = null;
+    try {
+      fd = openSync(item.path, 'r');
+      const buf = Buffer.alloc(readLen);
+      readSync(fd, buf, 0, readLen, startOffset);
+      tailText = buf.toString('utf-8');
+    } catch {
+      continue;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+
+    const matches = tailText.match(fileUriRe);
+    if (!matches || matches.length === 0) continue;
+    for (let i = matches.length - 1; i >= 0; i -= 1) {
+      if (hits.length >= MAX_CANDIDATES) break;
+      const rawMatch = matches[i].replace(/\)+$/, '');
+      const decodedPath = resolveInputPath(rawMatch);
+      if (!decodedPath || !isSameFilename(basename(decodedPath), targetName)) continue;
+      const candidate = toMediaCandidate(decodedPath, 'transcript');
+      if (!candidate) continue;
+      if (!preferred) {
+        preferred = { candidate, transcriptMtimeMs: item.mtimeMs };
+      }
+      if (!seenPaths.has(candidate.path)) {
+        seenPaths.add(candidate.path);
+        hits.push(candidate);
+      }
+    }
+  }
+
+  return { preferred, hits };
 }
 
 /** 按优先级去重反查音视频文件路径（绝不依赖 readServerResource 读取文件字节） */
@@ -1324,7 +1947,18 @@ export async function resolveMediaCandidates(params: {
     return { strategy: 'none', bestPath: '', candidates: [] };
   }
 
-  // 2. 检查最近打开文件及其同目录兄弟文件（命中即短路返回，跳过慢速扫描）
+  // 2. 多源收集活跃上下文候选（废除盲目单源短路，避免同名旧 recent 遮蔽新文件）
+  // 2a. 从活跃会话 transcript.jsonl 末尾精确反查聊天里引用的 file:// 链接
+  let preferredTranscript: { candidate: MediaCandidate; transcriptMtimeMs: number } | null = null;
+  if (params.brainDir && existsSync(params.brainDir)) {
+    const transcriptRes = scanTranscriptMediaReferences(params.brainDir, targetName);
+    preferredTranscript = transcriptRes.preferred;
+    for (const hit of transcriptRes.hits) {
+      addCandidate(hit);
+    }
+  }
+
+  // 2b. 检查最近打开文件及其同目录兄弟文件（仅纳入候选集合，不提前短路）
   const recentFiles = params.recentFiles ?? [];
   const checkedDirs = new Set<string>();
   for (const recent of recentFiles) {
@@ -1337,96 +1971,140 @@ export async function resolveMediaCandidates(params: {
       addCandidate(toMediaCandidate(join(dir, targetName), 'recent'));
     }
   }
-  if (deduped.size > 0) {
-    const sorted = [...deduped.values()]
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, MAX_CANDIDATES);
-    return {
-      strategy: 'recent',
-      bestPath: sorted[0]?.path || '',
-      candidates: sorted,
-    };
+
+  // 2c. 活跃项目根目录有界快扫（覆盖刚生成未进 Spotlight 索引的新文件与 .tmp 隐藏目录）
+  const explicitRoots = params.roots ?? [];
+  const activeProjectRoots: string[] = [];
+  const seenActiveRoots = new Set<string>();
+  const pushActiveRoot = (rootDir: string) => {
+    const trimmed = rootDir.trim();
+    if (!trimmed) return;
+    const real = resolveRealPathSafely(trimmed);
+    if (seenActiveRoots.has(real) || !isPathAllowed(real) || !existsSync(real)) return;
+    try {
+      if (!statSync(real).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seenActiveRoots.add(real);
+    activeProjectRoots.push(real);
+  };
+
+  for (const rootDir of explicitRoots) {
+    pushActiveRoot(rootDir);
+  }
+  const nonBroadRecentRoots = (params.recentRoots ?? [])
+    .filter((r) => !isBroadSystemDir(r, params.brainDir))
+    .slice(0, 3);
+  for (const rootDir of nonBroadRecentRoots) {
+    pushActiveRoot(rootDir);
+  }
+  for (const recent of recentFiles) {
+    if (!isSameFilename(basename(recent), targetName)) continue;
+    const projectKey = detectProjectForFile(recent, explicitRoots).projectKey;
+    if (projectKey && !isBroadSystemDir(projectKey, params.brainDir)) {
+      pushActiveRoot(projectKey);
+    }
   }
 
-  // 3. macOS Spotlight 优先（走系统索引，命中即短路返回，跳过同步磁盘遍历）
-  if (params.enableSpotlight !== false && process.platform === 'darwin') {
+  if (activeProjectRoots.length > 0) {
+    const rootsDeadline = Date.now() + 250;
+    for (const rootDir of activeProjectRoots) {
+      if (Date.now() >= rootsDeadline) break;
+      const hits = lookupMediaInDir(rootDir, targetName, 'roots', MAX_SCAN_DEPTH, rootsDeadline);
+      for (const hit of hits) {
+        addCandidate(hit);
+      }
+    }
+  }
+
+  // 2d. 快速检查 brainDir 各会话 .user_uploaded 目录
+  if (params.brainDir && existsSync(params.brainDir)) {
+    const uploadedHits = scanBrainUploadedCandidates(params.brainDir, targetName, Date.now() + 120);
+    for (const hit of uploadedHits) {
+      addCandidate(hit);
+    }
+  }
+
+  // 2e. 无显式 roots 且无 transcript 命中时，补充 Spotlight 检索防止漏检全新项目同名文件
+  if (
+    deduped.size > 0 &&
+    explicitRoots.length === 0 &&
+    !preferredTranscript &&
+    params.enableSpotlight !== false &&
+    process.platform === 'darwin'
+  ) {
     const spotlightHits = await findViaSpotlight(targetName);
     for (const hit of spotlightHits) {
       addCandidate(hit);
     }
-    if (deduped.size > 0) {
-      const sorted = [...deduped.values()]
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, MAX_CANDIDATES);
-      return {
-        strategy: 'spotlight',
-        bestPath: sorted[0]?.path || '',
-        candidates: sorted,
-      };
-    }
   }
 
-  // 4. 检查客户端显式传入的工作区 roots 与 brain 目录（各带 200ms 预算，覆盖 .tmp 等未索引隐藏目录）
-  const explicitRoots = params.roots ?? [];
-  if (explicitRoots.length > 0) {
-    const rootsDeadline = Date.now() + 200;
-    const seenExplicit = new Set<string>();
-    for (const rootDir of explicitRoots) {
-      if (Date.now() >= rootsDeadline) break;
-      const real = resolveRealPathSafely(rootDir);
-      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync(real)) continue;
-      seenExplicit.add(real);
-      const hits = scanMatchingMediaInDir(real, targetName, 'roots', MAX_SCAN_DEPTH, rootsDeadline);
-      for (const hit of hits) {
-        addCandidate(hit);
-      }
-    }
-  }
-
-  if (params.brainDir && existsSync(params.brainDir)) {
-    const brainDeadline = Date.now() + 400;
-    const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, brainDeadline);
-    for (const hit of brainHits) {
-      addCandidate(hit);
-    }
-  }
-
-  // 5. 仅当以上高速路径未命中任何候选时，才降级扫描 recentRoots 与常用回退根目录（总预算 300ms）
+  // 3. 仅当活跃上下文零命中时，才执行全局降级兜底（Spotlight -> brain 深扫 -> recentRoots + fallbackRoots）
   if (deduped.size === 0) {
-    const fallbackDeadline = Date.now() + 300;
-    const scanSpecs: RootScanSpec[] = [];
-    const seenRoots = new Set<string>();
-    const pushSpec = (dir: string, maxDepth: number) => {
-      const real = resolveRealPathSafely(dir);
-      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync(real)) {
-        seenRoots.add(real);
-        scanSpecs.push({ dir: real, maxDepth });
-      }
-    };
-
-    for (const savedRoot of params.recentRoots ?? []) {
-      pushSpec(savedRoot, 5);
-    }
-    if (params.includeFallbackRoots !== false) {
-      for (const fallback of getDefaultFallbackRoots()) {
-        pushSpec(fallback.dir, fallback.maxDepth);
-      }
-    }
-
-    for (const spec of scanSpecs) {
-      if (Date.now() >= fallbackDeadline) break;
-      const hits = scanMatchingMediaInDir(spec.dir, targetName, 'roots', spec.maxDepth, fallbackDeadline);
-      for (const hit of hits) {
+    if (params.enableSpotlight !== false && process.platform === 'darwin') {
+      const spotlightHits = await findViaSpotlight(targetName);
+      for (const hit of spotlightHits) {
         addCandidate(hit);
+      }
+    }
+
+    if (deduped.size === 0 && params.brainDir && existsSync(params.brainDir)) {
+      const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, Date.now() + 300);
+      for (const hit of brainHits) {
+        addCandidate(hit);
+      }
+    }
+
+    if (deduped.size === 0) {
+      const fallbackDeadline = Date.now() + 300;
+      const scanSpecs: RootScanSpec[] = [];
+      const seenRoots = new Set<string>();
+      const pushSpec = (dir: string, maxDepth: number) => {
+        const real = resolveRealPathSafely(dir);
+        if (!seenRoots.has(real) && isPathAllowed(real) && existsSync(real)) {
+          seenRoots.add(real);
+          scanSpecs.push({ dir: real, maxDepth });
+        }
+      };
+
+      for (const savedRoot of params.recentRoots ?? []) {
+        pushSpec(savedRoot, 5);
+      }
+      if (params.includeFallbackRoots !== false) {
+        for (const fallback of getDefaultFallbackRoots()) {
+          pushSpec(fallback.dir, fallback.maxDepth);
+        }
+      }
+
+      for (const spec of scanSpecs) {
+        if (Date.now() >= fallbackDeadline) break;
+        const hits = lookupMediaInDir(spec.dir, targetName, 'roots', spec.maxDepth, fallbackDeadline);
+        for (const hit of hits) {
+          addCandidate(hit);
+        }
       }
     }
   }
 
-  const sorted = [...deduped.values()]
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, MAX_CANDIDATES);
+  // 4. 智能排序：活跃会话最近引用的链接仅在无更新产出文件时置顶，否则按 mtime 降序
+  const allCandidates = [...deduped.values()];
+  const maxMtimeMs = allCandidates.reduce((m, c) => Math.max(m, c.mtimeMs), 0);
+  const pinPath =
+    preferredTranscript && maxMtimeMs <= preferredTranscript.transcriptMtimeMs + 2000
+      ? preferredTranscript.candidate.path
+      : '';
 
-  // 修复：以最终胜出候选的真实 source 作为 strategy，不再误报首个命中源
+  allCandidates.sort((a, b) => {
+    if (pinPath) {
+      if (a.path === pinPath && b.path !== pinPath) return -1;
+      if (b.path === pinPath && a.path !== pinPath) return 1;
+    }
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  const sorted = allCandidates.slice(0, MAX_CANDIDATES);
+
   return {
     strategy: sorted[0]?.source ?? 'none',
     bestPath: sorted[0]?.path || '',

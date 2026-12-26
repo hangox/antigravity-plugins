@@ -35084,27 +35084,261 @@ class VideoProgressStore {
   }
 }
 
+// ../../../shared/lifecycle-guard.ts
+var DEFAULT_PARENT_CHECK_INTERVAL_MS = 1500;
+var DEFAULT_FORCE_EXIT_TIMEOUT_MS = 2500;
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err?.code;
+    return code === "EPERM";
+  }
+}
+function readEnvPositiveInt(key, fallback) {
+  const raw = process.env[key]?.trim();
+  if (!raw)
+    return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+function setBoundedMapEntry(map3, key, value, maxEntries) {
+  if (maxEntries <= 0)
+    return;
+  if (map3.has(key)) {
+    map3.delete(key);
+  } else {
+    while (map3.size >= maxEntries) {
+      const oldestKey = map3.keys().next().value;
+      if (oldestKey === undefined)
+        break;
+      map3.delete(oldestKey);
+    }
+  }
+  map3.set(key, value);
+}
+function closeHttpServerGracefully(server, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 1500;
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let forceTimer = null;
+    let hardResolveTimer = null;
+    const done = () => {
+      if (settled)
+        return;
+      settled = true;
+      if (forceTimer) {
+        clearTimeout(forceTimer);
+        forceTimer = null;
+      }
+      if (hardResolveTimer) {
+        clearTimeout(hardResolveTimer);
+        hardResolveTimer = null;
+      }
+      resolvePromise();
+    };
+    try {
+      server.close(() => done());
+    } catch {
+      done();
+      return;
+    }
+    try {
+      server.closeIdleConnections?.();
+    } catch {}
+    if (options.forceImmediately) {
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+      hardResolveTimer = setTimeout(done, 200);
+      hardResolveTimer.unref?.();
+      return;
+    }
+    forceTimer = setTimeout(() => {
+      forceTimer = null;
+      try {
+        server.closeAllConnections?.();
+      } catch {}
+      hardResolveTimer = setTimeout(done, 250);
+      hardResolveTimer.unref?.();
+    }, Math.max(50, timeoutMs));
+    forceTimer.unref?.();
+  });
+}
+function removeEventListenerCompat(emitter, event, listener) {
+  if (typeof emitter.off === "function") {
+    emitter.off(event, listener);
+  } else if (typeof emitter.removeListener === "function") {
+    emitter.removeListener(event, listener);
+  }
+}
+function installProcessLifecycleGuard(options) {
+  const {
+    name,
+    onShutdown,
+    transport,
+    watchStdio = true,
+    watchParent = true
+  } = options;
+  const checkIntervalMs = options.parentCheckIntervalMs ?? readEnvPositiveInt("AGY_PARENT_CHECK_INTERVAL_MS", DEFAULT_PARENT_CHECK_INTERVAL_MS);
+  const forceExitTimeoutMs = options.forceExitTimeoutMs ?? readEnvPositiveInt("AGY_FORCE_EXIT_TIMEOUT_MS", DEFAULT_FORCE_EXIT_TIMEOUT_MS);
+  const exitFn = options.exitFn ?? ((code) => process.exit(code));
+  const getPpid = options.getPpid ?? (() => process.ppid);
+  const checkAlive = options.isPidAlive ?? isProcessAlive;
+  const stdinObj = options.stdin ?? process.stdin;
+  const stdoutObj = options.stdout ?? process.stdout;
+  const allowInitParent = options.allowInitParent ?? (process.env.AGY_ALLOW_PID1_PARENT === "1" || process.platform !== "darwin");
+  const initialPpid = getPpid();
+  let shuttingDown = false;
+  let disposed = false;
+  let parentTimer = null;
+  let forceExitTimer = null;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const signalHandlers = new Map;
+  const onStdinEnd = () => triggerShutdown("stdin:end");
+  const onStdinClose = () => triggerShutdown("stdin:close");
+  const onStdoutError = (err) => {
+    const code = err?.code;
+    if (code === "EPIPE" || code === "ERR_STREAM_DESTROYED") {
+      triggerShutdown(`stdout:${code.toLowerCase()}`);
+    }
+  };
+  let restoreTransportOnClose = null;
+  const detachAllListeners = () => {
+    if (parentTimer) {
+      clearInterval(parentTimer);
+      parentTimer = null;
+    }
+    for (const [sig, handler] of signalHandlers) {
+      process.off(sig, handler);
+    }
+    signalHandlers.clear();
+    if (watchStdio) {
+      removeEventListenerCompat(stdinObj, "end", onStdinEnd);
+      removeEventListenerCompat(stdinObj, "close", onStdinClose);
+      removeEventListenerCompat(stdoutObj, "error", onStdoutError);
+    }
+    if (restoreTransportOnClose) {
+      restoreTransportOnClose();
+      restoreTransportOnClose = null;
+    }
+  };
+  const triggerShutdown = (reason) => {
+    if (shuttingDown || disposed)
+      return;
+    shuttingDown = true;
+    detachAllListeners();
+    console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
+    forceExitTimer = setTimeout(() => {
+      forceExitTimer = null;
+      console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
+      exitFn(0);
+    }, Math.max(100, forceExitTimeoutMs));
+    forceExitTimer.unref?.();
+    Promise.resolve().then(() => onShutdown(reason)).catch((err) => {
+      console.error(`${name} 优雅退出清理异常:`, err);
+    }).finally(() => {
+      if (forceExitTimer) {
+        clearTimeout(forceExitTimer);
+        forceExitTimer = null;
+      }
+      exitFn(0);
+    });
+  };
+  for (const sig of signals) {
+    const handler = () => triggerShutdown(`signal:${sig}`);
+    signalHandlers.set(sig, handler);
+    process.once(sig, handler);
+  }
+  if (watchStdio) {
+    stdinObj.once("end", onStdinEnd);
+    stdinObj.once("close", onStdinClose);
+    stdoutObj.on("error", onStdoutError);
+    if (transport) {
+      const prevOnClose = transport.onclose;
+      const wrappedOnClose = () => {
+        try {
+          prevOnClose?.();
+        } finally {
+          triggerShutdown("transport:onclose");
+        }
+      };
+      transport.onclose = wrappedOnClose;
+      restoreTransportOnClose = () => {
+        if (transport.onclose === wrappedOnClose) {
+          transport.onclose = prevOnClose;
+        }
+      };
+    }
+    if (stdinObj.readableEnded || stdinObj.destroyed) {
+      queueMicrotask(() => triggerShutdown("stdin:already-closed"));
+    }
+  }
+  if (watchParent) {
+    if (initialPpid <= 1) {
+      if (!allowInitParent) {
+        queueMicrotask(() => triggerShutdown(`parent:already-orphan(ppid=${initialPpid})`));
+      }
+    } else {
+      parentTimer = setInterval(() => {
+        const currentPpid = getPpid();
+        if (currentPpid <= 1 || currentPpid !== initialPpid || !checkAlive(initialPpid)) {
+          triggerShutdown(`parent:gone(initial=${initialPpid},current=${currentPpid})`);
+        }
+      }, Math.max(100, checkIntervalMs));
+      parentTimer.unref?.();
+    }
+  }
+  return () => {
+    if (disposed)
+      return;
+    disposed = true;
+    detachAllListeners();
+    if (forceExitTimer) {
+      clearTimeout(forceExitTimer);
+      forceExitTimer = null;
+    }
+  };
+}
+
 // src/media-http.ts
 import { execFile as execFile2 } from "node:child_process";
 import { createHash, randomBytes as randomBytes2 } from "node:crypto";
 import {
+  closeSync,
   createReadStream,
   existsSync as existsSync3,
   mkdirSync as mkdirSync3,
+  openSync,
   readdirSync as readdirSync2,
   readFileSync as readFileSync2,
+  readSync,
   realpathSync,
+  renameSync as renameSync2,
   statSync as statSync2,
+  unlinkSync as unlinkSync2,
   writeFileSync as writeFileSync3
 } from "node:fs";
+import { readdir as readdirAsync, realpath as realpathAsync } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { basename as basename2, delimiter, dirname as dirname2, extname as extname2, isAbsolute, join as join2, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify as promisify2 } from "node:util";
+var MAX_MEDIA_INDEX_ROOTS = 16;
+var MAX_BRAIN_CONV_CACHE_ENTRIES = 8;
 var execFileAsync2 = promisify2(execFile2);
 var BIND_HOST = "127.0.0.1";
 var MAX_SCAN_DEPTH = 6;
+var MAX_INDEX_DEPTH = 10;
+var MAX_INDEX_FILES = 40000;
+var MAX_TRACKED_DIRS = 64;
+var MEDIA_INDEX_TTL_MS = 30000;
+var BRAIN_CACHE_TTL_MS = 30000;
 var MAX_CANDIDATES = 20;
 var MAX_RECENT_FILES = 20;
 var MAX_RECENT_ROOTS = 16;
@@ -35112,14 +35346,23 @@ var MAX_METADATA_CACHE_ENTRIES = 256;
 var MAX_SIBLING_FILES = 200;
 var MEDIA_CACHE_CONTROL = "private, max-age=300";
 var metadataCache = new Map;
+var lastSavedStateJsonByPath = new Map;
+var mediaIndexCache = new Map;
+var warmingMediaRoots = new Set;
+var brainConvCache = new Map;
 var SKIP_DIRS = new Set([
   "node_modules",
   ".git",
+  ".worktrees",
+  ".specstory",
   ".stversions",
   ".stfolder",
+  ".trash",
   "dist",
   "build",
   ".cache",
+  "local_cache",
+  "browser_sandbox",
   ".next",
   ".venv",
   "venv",
@@ -35239,10 +35482,24 @@ function loadPersistedState(statePath) {
   }
 }
 function savePersistedState(statePath, state) {
+  let tmpPath = "";
   try {
+    const serialized = JSON.stringify(state, null, 2);
+    if (lastSavedStateJsonByPath.get(statePath) === serialized && existsSync3(statePath)) {
+      return;
+    }
     mkdirSync3(dirname2(statePath), { recursive: true });
-    writeFileSync3(statePath, JSON.stringify(state, null, 2), "utf-8");
+    tmpPath = `${statePath}.tmp-${process.pid}-${randomBytes2(4).toString("hex")}`;
+    writeFileSync3(tmpPath, serialized, "utf-8");
+    renameSync2(tmpPath, statePath);
+    lastSavedStateJsonByPath.set(statePath, serialized);
   } catch (err) {
+    if (tmpPath) {
+      try {
+        if (existsSync3(tmpPath))
+          unlinkSync2(tmpPath);
+      } catch {}
+    }
     console.error("[local-media-preview] 保存状态文件失败:", err);
   }
 }
@@ -35833,10 +36090,7 @@ async function startMediaHttpServer(options = {}) {
       resolveListen();
     });
   });
-  const close = () => new Promise((resolveClose) => {
-    server.close(() => resolveClose());
-    server.closeAllConnections?.();
-  });
+  const close = () => closeHttpServerGracefully(server, { timeoutMs: 1500, forceImmediately: true });
   return {
     server,
     port: listeningPort,
@@ -35906,10 +36160,371 @@ function getDefaultFallbackRoots() {
 function isSameFilename(a, b) {
   return a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase();
 }
+function normalizeBaseNameKey(fileName) {
+  return fileName.normalize("NFC").toLowerCase();
+}
+function isPathAllowedFast(absPath) {
+  const blocked = getBlockedPrefixes();
+  for (const prefix of blocked) {
+    if (isPathInsideRoot(absPath, prefix)) {
+      return false;
+    }
+  }
+  if (absPath.split(sep).includes(".system_generated")) {
+    return false;
+  }
+  return true;
+}
+function getFreshMediaIndex(rootReal, requiredDepth) {
+  const cached2 = mediaIndexCache.get(rootReal);
+  if (!cached2)
+    return null;
+  if (Date.now() - cached2.builtAt > MEDIA_INDEX_TTL_MS) {
+    mediaIndexCache.delete(rootReal);
+    return null;
+  }
+  if (cached2.maxDepth < requiredDepth) {
+    return null;
+  }
+  try {
+    const st = statSync2(rootReal);
+    if (!st.isDirectory() || st.mtimeMs !== cached2.rootMtimeMs) {
+      mediaIndexCache.delete(rootReal);
+      return null;
+    }
+    for (const item of cached2.dirMtimes) {
+      const dst = statSync2(item.dir);
+      if (dst.mtimeMs !== item.mtimeMs) {
+        mediaIndexCache.delete(rootReal);
+        return null;
+      }
+    }
+  } catch {
+    mediaIndexCache.delete(rootReal);
+    return null;
+  }
+  return cached2;
+}
+function pushIndexEntry(byBaseName, entry) {
+  const key = normalizeBaseNameKey(entry.name);
+  let bucket = byBaseName.get(key);
+  if (!bucket) {
+    bucket = [];
+    byBaseName.set(key, bucket);
+  }
+  bucket.push(entry);
+}
+function buildMediaIndexSync(rootReal, maxDepth = MAX_INDEX_DEPTH, deadlineMs) {
+  if (!isPathAllowedFast(rootReal))
+    return null;
+  let rootMtimeMs = 0;
+  try {
+    const st = statSync2(rootReal);
+    if (!st.isDirectory())
+      return null;
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return null;
+  }
+  const byBaseName = new Map;
+  const dirMtimes = [];
+  const visitedDirs = new Set([rootReal]);
+  const stack = [{ dir: rootReal, depth: 0 }];
+  let totalFiles = 0;
+  let completed = true;
+  while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      completed = false;
+      break;
+    }
+    const current = stack.pop();
+    if (!current)
+      continue;
+    if (current.dir !== rootReal && dirMtimes.length < MAX_TRACKED_DIRS && (current.depth <= 1 || visitedDirs.size <= MAX_TRACKED_DIRS)) {
+      try {
+        dirMtimes.push({ dir: current.dir, mtimeMs: statSync2(current.dir).mtimeMs });
+      } catch {}
+    }
+    let entries;
+    try {
+      entries = readdirSync2(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (totalFiles >= MAX_INDEX_FILES) {
+        completed = false;
+        break;
+      }
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        completed = false;
+        break;
+      }
+      const name = entry.name;
+      const fullPath = join2(current.dir, name);
+      if (entry.isSymbolicLink()) {
+        const resolvedLink = resolveRealPathSafely(fullPath);
+        if (!isPathInsideRoot(resolvedLink, rootReal) || !isPathAllowed(resolvedLink)) {
+          continue;
+        }
+        try {
+          const linkStat = statSync2(resolvedLink);
+          if (linkStat.isDirectory()) {
+            if (current.depth < maxDepth && !SKIP_DIRS.has(name) && !visitedDirs.has(resolvedLink)) {
+              visitedDirs.add(resolvedLink);
+              stack.push({ dir: resolvedLink, depth: current.depth + 1 });
+            }
+          } else if (linkStat.isFile() && isMediaFilename(name)) {
+            totalFiles += 1;
+            pushIndexEntry(byBaseName, { path: resolvedLink, name, depth: current.depth });
+          }
+        } catch {}
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (current.depth < maxDepth && !SKIP_DIRS.has(name) && isPathAllowedFast(fullPath)) {
+          stack.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+      if (entry.isFile() && isMediaFilename(name)) {
+        totalFiles += 1;
+        pushIndexEntry(byBaseName, { path: fullPath, name, depth: current.depth });
+      }
+    }
+  }
+  if (!completed) {
+    return null;
+  }
+  const record3 = {
+    rootReal,
+    rootMtimeMs,
+    dirMtimes,
+    builtAt: Date.now(),
+    maxDepth,
+    byBaseName,
+    totalFiles
+  };
+  setBoundedMapEntry(mediaIndexCache, rootReal, record3, MAX_MEDIA_INDEX_ROOTS);
+  return record3;
+}
+async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
+  const trimmed = rootDir.trim();
+  if (!trimmed || !isAbsolute(trimmed))
+    return;
+  let rootReal;
+  try {
+    rootReal = await realpathAsync(resolve(trimmed));
+  } catch {
+    return;
+  }
+  if (!isPathAllowedFast(rootReal))
+    return;
+  if (warmingMediaRoots.has(rootReal))
+    return;
+  if (getFreshMediaIndex(rootReal, maxDepth))
+    return;
+  warmingMediaRoots.add(rootReal);
+  try {
+    let rootMtimeMs = 0;
+    try {
+      const st = statSync2(rootReal);
+      if (!st.isDirectory())
+        return;
+      rootMtimeMs = st.mtimeMs;
+    } catch {
+      return;
+    }
+    const byBaseName = new Map;
+    const dirMtimes = [];
+    const visitedDirs = new Set([rootReal]);
+    const stack = [{ dir: rootReal, depth: 0 }];
+    let totalFiles = 0;
+    let dirCount = 0;
+    while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+      const current = stack.pop();
+      if (!current)
+        continue;
+      dirCount += 1;
+      if (dirCount % 16 === 0) {
+        await new Promise((resolveTick) => setImmediate(resolveTick));
+      }
+      if (current.dir !== rootReal && dirMtimes.length < MAX_TRACKED_DIRS && (current.depth <= 1 || visitedDirs.size <= MAX_TRACKED_DIRS)) {
+        try {
+          dirMtimes.push({ dir: current.dir, mtimeMs: statSync2(current.dir).mtimeMs });
+        } catch {}
+      }
+      let entries;
+      try {
+        entries = await readdirAsync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (totalFiles >= MAX_INDEX_FILES)
+          break;
+        const name = entry.name;
+        const fullPath = join2(current.dir, name);
+        if (entry.isSymbolicLink()) {
+          let resolvedLink;
+          try {
+            resolvedLink = await realpathAsync(fullPath);
+          } catch {
+            continue;
+          }
+          if (!isPathInsideRoot(resolvedLink, rootReal) || !isPathAllowed(resolvedLink)) {
+            continue;
+          }
+          try {
+            const linkStat = statSync2(resolvedLink);
+            if (linkStat.isDirectory()) {
+              if (current.depth < maxDepth && !SKIP_DIRS.has(name) && !visitedDirs.has(resolvedLink)) {
+                visitedDirs.add(resolvedLink);
+                stack.push({ dir: resolvedLink, depth: current.depth + 1 });
+              }
+            } else if (linkStat.isFile() && isMediaFilename(name)) {
+              totalFiles += 1;
+              pushIndexEntry(byBaseName, { path: resolvedLink, name, depth: current.depth });
+            }
+          } catch {}
+          continue;
+        }
+        if (entry.isDirectory()) {
+          if (current.depth < maxDepth && !SKIP_DIRS.has(name) && isPathAllowedFast(fullPath)) {
+            stack.push({ dir: fullPath, depth: current.depth + 1 });
+          }
+          continue;
+        }
+        if (entry.isFile() && isMediaFilename(name)) {
+          totalFiles += 1;
+          pushIndexEntry(byBaseName, { path: fullPath, name, depth: current.depth });
+        }
+      }
+    }
+    setBoundedMapEntry(mediaIndexCache, rootReal, {
+      rootReal,
+      rootMtimeMs,
+      dirMtimes,
+      builtAt: Date.now(),
+      maxDepth,
+      byBaseName,
+      totalFiles
+    }, MAX_MEDIA_INDEX_ROOTS);
+  } finally {
+    warmingMediaRoots.delete(rootReal);
+  }
+}
+function lookupMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH, deadlineMs) {
+  const rootAbs = resolve(rootDir);
+  if (!isPathAllowedFast(rootAbs) || !existsSync3(rootAbs)) {
+    return [];
+  }
+  const rootReal = resolveRealPathSafely(rootAbs);
+  if (!isPathAllowed(rootReal)) {
+    return [];
+  }
+  const cached2 = getFreshMediaIndex(rootReal, maxDepth);
+  if (cached2) {
+    const key = normalizeBaseNameKey(targetName);
+    const bucket = cached2.byBaseName.get(key);
+    if (!bucket || bucket.length === 0)
+      return [];
+    const hits = [];
+    for (const entry of bucket) {
+      if (hits.length >= MAX_CANDIDATES)
+        break;
+      if (entry.depth > maxDepth)
+        continue;
+      const candidate = toMediaCandidate(entry.path, source);
+      if (candidate)
+        hits.push(candidate);
+    }
+    return hits;
+  }
+  const built = buildMediaIndexSync(rootReal, Math.max(maxDepth, MAX_INDEX_DEPTH), deadlineMs);
+  if (built) {
+    const key = normalizeBaseNameKey(targetName);
+    const bucket = built.byBaseName.get(key);
+    if (!bucket || bucket.length === 0)
+      return [];
+    const hits = [];
+    for (const entry of bucket) {
+      if (hits.length >= MAX_CANDIDATES)
+        break;
+      if (entry.depth > maxDepth)
+        continue;
+      const candidate = toMediaCandidate(entry.path, source);
+      if (candidate)
+        hits.push(candidate);
+    }
+    return hits;
+  }
+  return scanMatchingMediaInDir(rootReal, targetName, source, maxDepth, deadlineMs);
+}
+function getBrainConvIndex(brainDir) {
+  const rootAbs = resolve(brainDir);
+  if (!isPathAllowedFast(rootAbs) || !existsSync3(rootAbs)) {
+    return [];
+  }
+  const brainReal = resolveRealPathSafely(rootAbs);
+  if (!isPathAllowed(brainReal)) {
+    return [];
+  }
+  let rootMtimeMs = 0;
+  try {
+    const st = statSync2(brainReal);
+    if (!st.isDirectory())
+      return [];
+    rootMtimeMs = st.mtimeMs;
+  } catch {
+    return [];
+  }
+  const cached2 = brainConvCache.get(brainReal);
+  if (cached2 && Date.now() - cached2.builtAt <= BRAIN_CACHE_TTL_MS && cached2.rootMtimeMs === rootMtimeMs) {
+    return cached2.convDirs;
+  }
+  let entries;
+  try {
+    entries = readdirSync2(brainReal, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const convDirs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory())
+      continue;
+    if (SKIP_DIRS.has(entry.name) || entry.name === "tempmediaStorage")
+      continue;
+    const convDir = join2(brainReal, entry.name);
+    if (!isPathAllowedFast(convDir))
+      continue;
+    try {
+      const convStat = statSync2(convDir);
+      const uploadedDir = join2(convDir, ".user_uploaded");
+      const hasUploaded = existsSync3(uploadedDir);
+      const tp = join2(convDir, ".system_generated", "logs", "transcript.jsonl");
+      const hasTranscript = existsSync3(tp);
+      convDirs.push({
+        dir: convDir,
+        mtimeMs: convStat.mtimeMs,
+        uploadedDir: hasUploaded ? uploadedDir : null,
+        transcriptPath: hasTranscript ? tp : null
+      });
+    } catch {}
+  }
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  setBoundedMapEntry(brainConvCache, brainReal, {
+    brainReal,
+    rootMtimeMs,
+    builtAt: Date.now(),
+    convDirs
+  }, MAX_BRAIN_CONV_CACHE_ENTRIES);
+  return convDirs;
+}
 function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN_DEPTH, deadlineMs) {
   const hits = [];
   const rootAbs = resolve(rootDir);
-  if (!isPathAllowed(rootAbs) || !existsSync3(rootAbs)) {
+  if (!isPathAllowedFast(rootAbs) || !existsSync3(rootAbs)) {
     return hits;
   }
   const stack = [{ dir: rootAbs, depth: 0 }];
@@ -35933,7 +36548,7 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
         break;
       const fullPath = join2(current.dir, entry.name);
       if (entry.isDirectory()) {
-        if (current.depth < maxDepth && !SKIP_DIRS.has(entry.name)) {
+        if (current.depth < maxDepth && !SKIP_DIRS.has(entry.name) && isPathAllowedFast(fullPath)) {
           stack.push({ dir: fullPath, depth: current.depth + 1 });
         }
         continue;
@@ -35950,30 +36565,10 @@ function scanMatchingMediaInDir(rootDir, targetName, source, maxDepth = MAX_SCAN
 }
 function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
   const hits = [];
-  const rootAbs = resolve(brainDir);
-  if (!isPathAllowed(rootAbs) || !existsSync3(rootAbs)) {
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
     return hits;
   }
-  let entries;
-  try {
-    entries = readdirSync2(rootAbs, { withFileTypes: true });
-  } catch {
-    return hits;
-  }
-  const convDirs = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory())
-      continue;
-    if (SKIP_DIRS.has(entry.name) || entry.name === "tempmediaStorage")
-      continue;
-    const convDir = join2(rootAbs, entry.name);
-    if (!isPathAllowed(convDir))
-      continue;
-    try {
-      convDirs.push({ dir: convDir, mtimeMs: statSync2(convDir).mtimeMs });
-    } catch {}
-  }
-  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const seenPaths = new Set;
   const pushHit = (candidate) => {
     if (candidate && !seenPaths.has(candidate.path)) {
@@ -35981,20 +36576,19 @@ function scanBrainMediaCandidates(brainDir, targetName, deadlineMs) {
       hits.push(candidate);
     }
   };
-  for (const { dir: convDir } of convDirs) {
+  for (const { uploadedDir } of convDirs) {
     if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs) {
       break;
     }
-    const uploadedDir = join2(convDir, ".user_uploaded");
-    if (existsSync3(uploadedDir)) {
-      try {
-        for (const entry of readdirSync2(uploadedDir, { withFileTypes: true })) {
-          if (entry.isFile() && isSameFilename(entry.name, targetName)) {
-            pushHit(toMediaCandidate(join2(uploadedDir, entry.name), "brain"));
-          }
+    if (!uploadedDir)
+      continue;
+    try {
+      for (const entry of readdirSync2(uploadedDir, { withFileTypes: true })) {
+        if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+          pushHit(toMediaCandidate(join2(uploadedDir, entry.name), "brain"));
         }
-      } catch {}
-    }
+      }
+    } catch {}
   }
   if (hits.length > 0) {
     return hits;
@@ -36039,6 +36633,123 @@ async function findViaSpotlight(targetName) {
     return [];
   }
 }
+function isBroadSystemDir(dirPath, brainDir) {
+  const realDir = resolveRealPathSafely(dirPath);
+  const home = homedir();
+  const broadRoots = [
+    home,
+    join2(home, "Desktop"),
+    join2(home, "Documents"),
+    join2(home, "Downloads"),
+    join2(home, "Movies"),
+    join2(home, "Music")
+  ].map((d) => resolveRealPathSafely(d));
+  if (broadRoots.includes(realDir)) {
+    return true;
+  }
+  if (brainDir) {
+    const realBrain = resolveRealPathSafely(brainDir);
+    if (realDir === realBrain || realDir.startsWith(`${realBrain}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function scanBrainUploadedCandidates(brainDir, targetName, deadlineMs) {
+  const hits = [];
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
+    return hits;
+  }
+  const seenPaths = new Set;
+  for (const { uploadedDir } of convDirs) {
+    if (hits.length >= MAX_CANDIDATES || Date.now() >= deadlineMs)
+      break;
+    if (!uploadedDir)
+      continue;
+    try {
+      for (const entry of readdirSync2(uploadedDir, { withFileTypes: true })) {
+        if (entry.isFile() && isSameFilename(entry.name, targetName)) {
+          const candidate = toMediaCandidate(join2(uploadedDir, entry.name), "brain");
+          if (candidate && !seenPaths.has(candidate.path)) {
+            seenPaths.add(candidate.path);
+            hits.push(candidate);
+          }
+        }
+      }
+    } catch {}
+  }
+  return hits;
+}
+function scanTranscriptMediaReferences(brainDir, targetName) {
+  const hits = [];
+  const convDirs = getBrainConvIndex(brainDir);
+  if (convDirs.length === 0) {
+    return { preferred: null, hits };
+  }
+  const transcripts = [];
+  for (const entry of convDirs.slice(0, 30)) {
+    const tp = entry.transcriptPath;
+    if (!tp)
+      continue;
+    try {
+      const st = statSync2(tp);
+      if (st.isFile() && st.size > 0) {
+        transcripts.push({ path: tp, mtimeMs: st.mtimeMs, size: st.size });
+      }
+    } catch {}
+  }
+  transcripts.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const topTranscripts = transcripts.slice(0, 10);
+  const seenPaths = new Set;
+  let preferred = null;
+  const maxTailBytes = 128 * 1024;
+  const fileUriRe = /file:\/\/\/[^\s"'<>\\\]]+/g;
+  for (const item of topTranscripts) {
+    if (hits.length >= MAX_CANDIDATES)
+      break;
+    const readLen = Math.min(item.size, maxTailBytes);
+    const startOffset = item.size - readLen;
+    let tailText = "";
+    let fd = null;
+    try {
+      fd = openSync(item.path, "r");
+      const buf = Buffer.alloc(readLen);
+      readSync(fd, buf, 0, readLen, startOffset);
+      tailText = buf.toString("utf-8");
+    } catch {
+      continue;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    }
+    const matches = tailText.match(fileUriRe);
+    if (!matches || matches.length === 0)
+      continue;
+    for (let i = matches.length - 1;i >= 0; i -= 1) {
+      if (hits.length >= MAX_CANDIDATES)
+        break;
+      const rawMatch = matches[i].replace(/\)+$/, "");
+      const decodedPath = resolveInputPath(rawMatch);
+      if (!decodedPath || !isSameFilename(basename2(decodedPath), targetName))
+        continue;
+      const candidate = toMediaCandidate(decodedPath, "transcript");
+      if (!candidate)
+        continue;
+      if (!preferred) {
+        preferred = { candidate, transcriptMtimeMs: item.mtimeMs };
+      }
+      if (!seenPaths.has(candidate.path)) {
+        seenPaths.add(candidate.path);
+        hits.push(candidate);
+      }
+    }
+  }
+  return { preferred, hits };
+}
 async function resolveMediaCandidates(params) {
   const deduped = new Map;
   const addCandidate = (candidate) => {
@@ -36079,6 +36790,14 @@ async function resolveMediaCandidates(params) {
   if (!targetName || !isSafeFilename(targetName) || !isMediaFilename(targetName)) {
     return { strategy: "none", bestPath: "", candidates: [] };
   }
+  let preferredTranscript = null;
+  if (params.brainDir && existsSync3(params.brainDir)) {
+    const transcriptRes = scanTranscriptMediaReferences(params.brainDir, targetName);
+    preferredTranscript = transcriptRes.preferred;
+    for (const hit of transcriptRes.hits) {
+      addCandidate(hit);
+    }
+  }
   const recentFiles = params.recentFiles ?? [];
   const checkedDirs = new Set;
   for (const recent of recentFiles) {
@@ -36091,81 +36810,118 @@ async function resolveMediaCandidates(params) {
       addCandidate(toMediaCandidate(join2(dir, targetName), "recent"));
     }
   }
-  if (deduped.size > 0) {
-    const sorted2 = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
-    return {
-      strategy: "recent",
-      bestPath: sorted2[0]?.path || "",
-      candidates: sorted2
-    };
-  }
-  if (params.enableSpotlight !== false && process.platform === "darwin") {
-    const spotlightHits = await findViaSpotlight(targetName);
-    for (const hit of spotlightHits) {
-      addCandidate(hit);
-    }
-    if (deduped.size > 0) {
-      const sorted2 = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
-      return {
-        strategy: "spotlight",
-        bestPath: sorted2[0]?.path || "",
-        candidates: sorted2
-      };
-    }
-  }
   const explicitRoots = params.roots ?? [];
-  if (explicitRoots.length > 0) {
-    const rootsDeadline = Date.now() + 200;
-    const seenExplicit = new Set;
-    for (const rootDir of explicitRoots) {
+  const activeProjectRoots = [];
+  const seenActiveRoots = new Set;
+  const pushActiveRoot = (rootDir) => {
+    const trimmed = rootDir.trim();
+    if (!trimmed)
+      return;
+    const real = resolveRealPathSafely(trimmed);
+    if (seenActiveRoots.has(real) || !isPathAllowed(real) || !existsSync3(real))
+      return;
+    try {
+      if (!statSync2(real).isDirectory())
+        return;
+    } catch {
+      return;
+    }
+    seenActiveRoots.add(real);
+    activeProjectRoots.push(real);
+  };
+  for (const rootDir of explicitRoots) {
+    pushActiveRoot(rootDir);
+  }
+  const nonBroadRecentRoots = (params.recentRoots ?? []).filter((r) => !isBroadSystemDir(r, params.brainDir)).slice(0, 3);
+  for (const rootDir of nonBroadRecentRoots) {
+    pushActiveRoot(rootDir);
+  }
+  for (const recent of recentFiles) {
+    if (!isSameFilename(basename2(recent), targetName))
+      continue;
+    const projectKey = detectProjectForFile(recent, explicitRoots).projectKey;
+    if (projectKey && !isBroadSystemDir(projectKey, params.brainDir)) {
+      pushActiveRoot(projectKey);
+    }
+  }
+  if (activeProjectRoots.length > 0) {
+    const rootsDeadline = Date.now() + 250;
+    for (const rootDir of activeProjectRoots) {
       if (Date.now() >= rootsDeadline)
         break;
-      const real = resolveRealPathSafely(rootDir);
-      if (seenExplicit.has(real) || !isPathAllowed(real) || !existsSync3(real))
-        continue;
-      seenExplicit.add(real);
-      const hits = scanMatchingMediaInDir(real, targetName, "roots", MAX_SCAN_DEPTH, rootsDeadline);
+      const hits = lookupMediaInDir(rootDir, targetName, "roots", MAX_SCAN_DEPTH, rootsDeadline);
       for (const hit of hits) {
         addCandidate(hit);
       }
     }
   }
   if (params.brainDir && existsSync3(params.brainDir)) {
-    const brainDeadline = Date.now() + 400;
-    const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, brainDeadline);
-    for (const hit of brainHits) {
+    const uploadedHits = scanBrainUploadedCandidates(params.brainDir, targetName, Date.now() + 120);
+    for (const hit of uploadedHits) {
+      addCandidate(hit);
+    }
+  }
+  if (deduped.size > 0 && explicitRoots.length === 0 && !preferredTranscript && params.enableSpotlight !== false && process.platform === "darwin") {
+    const spotlightHits = await findViaSpotlight(targetName);
+    for (const hit of spotlightHits) {
       addCandidate(hit);
     }
   }
   if (deduped.size === 0) {
-    const fallbackDeadline = Date.now() + 300;
-    const scanSpecs = [];
-    const seenRoots = new Set;
-    const pushSpec = (dir, maxDepth) => {
-      const real = resolveRealPathSafely(dir);
-      if (!seenRoots.has(real) && isPathAllowed(real) && existsSync3(real)) {
-        seenRoots.add(real);
-        scanSpecs.push({ dir: real, maxDepth });
-      }
-    };
-    for (const savedRoot of params.recentRoots ?? []) {
-      pushSpec(savedRoot, 5);
-    }
-    if (params.includeFallbackRoots !== false) {
-      for (const fallback of getDefaultFallbackRoots()) {
-        pushSpec(fallback.dir, fallback.maxDepth);
-      }
-    }
-    for (const spec of scanSpecs) {
-      if (Date.now() >= fallbackDeadline)
-        break;
-      const hits = scanMatchingMediaInDir(spec.dir, targetName, "roots", spec.maxDepth, fallbackDeadline);
-      for (const hit of hits) {
+    if (params.enableSpotlight !== false && process.platform === "darwin") {
+      const spotlightHits = await findViaSpotlight(targetName);
+      for (const hit of spotlightHits) {
         addCandidate(hit);
       }
     }
+    if (deduped.size === 0 && params.brainDir && existsSync3(params.brainDir)) {
+      const brainHits = scanBrainMediaCandidates(params.brainDir, targetName, Date.now() + 300);
+      for (const hit of brainHits) {
+        addCandidate(hit);
+      }
+    }
+    if (deduped.size === 0) {
+      const fallbackDeadline = Date.now() + 300;
+      const scanSpecs = [];
+      const seenRoots = new Set;
+      const pushSpec = (dir, maxDepth) => {
+        const real = resolveRealPathSafely(dir);
+        if (!seenRoots.has(real) && isPathAllowed(real) && existsSync3(real)) {
+          seenRoots.add(real);
+          scanSpecs.push({ dir: real, maxDepth });
+        }
+      };
+      for (const savedRoot of params.recentRoots ?? []) {
+        pushSpec(savedRoot, 5);
+      }
+      if (params.includeFallbackRoots !== false) {
+        for (const fallback of getDefaultFallbackRoots()) {
+          pushSpec(fallback.dir, fallback.maxDepth);
+        }
+      }
+      for (const spec of scanSpecs) {
+        if (Date.now() >= fallbackDeadline)
+          break;
+        const hits = lookupMediaInDir(spec.dir, targetName, "roots", spec.maxDepth, fallbackDeadline);
+        for (const hit of hits) {
+          addCandidate(hit);
+        }
+      }
+    }
   }
-  const sorted = [...deduped.values()].sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
+  const allCandidates = [...deduped.values()];
+  const maxMtimeMs = allCandidates.reduce((m, c) => Math.max(m, c.mtimeMs), 0);
+  const pinPath = preferredTranscript && maxMtimeMs <= preferredTranscript.transcriptMtimeMs + 2000 ? preferredTranscript.candidate.path : "";
+  allCandidates.sort((a, b) => {
+    if (pinPath) {
+      if (a.path === pinPath && b.path !== pinPath)
+        return -1;
+      if (b.path === pinPath && a.path !== pinPath)
+        return 1;
+    }
+    return b.mtimeMs - a.mtimeMs;
+  });
+  const sorted = allCandidates.slice(0, MAX_CANDIDATES);
   return {
     strategy: sorted[0]?.source ?? "none",
     bestPath: sorted[0]?.path || "",
@@ -36283,7 +37039,7 @@ async function openInExternalPlayer(absFilePath, options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-media-preview";
-var SERVER_VERSION = "1.0.5";
+var SERVER_VERSION = "1.0.7";
 var APP_URI = "ui://local-media-preview/app.html";
 var ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 function parseDataDirArg(argv) {
@@ -36393,6 +37149,11 @@ async function createMediaMcpRuntime(options = {}) {
     const audioPref = resolveEffectiveAudioPref(state, projectInfo);
     if (fileInfo.kind === "video")
       fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
+    if (projectInfo.projectKey) {
+      setImmediate(() => {
+        warmMediaIndexAsync(projectInfo.projectKey);
+      });
+    }
     return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
   }
   const uiResourceMeta = {
@@ -36752,7 +37513,8 @@ async function createMediaMcpRuntime(options = {}) {
     };
   });
   const close = async () => {
-    await server.close();
+    cachedUiHtml = null;
+    await server.close().catch(() => {});
     await mediaHttp.close();
   };
   return { server, mediaHttp, debugLogPath, close };
@@ -36761,16 +37523,14 @@ async function main() {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const runtime = await createMediaMcpRuntime({ dataDir });
   const transport = new StdioServerTransport;
-  const shutdown = async () => {
-    try {
-      await runtime.close();
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
   await runtime.server.connect(transport);
+  installProcessLifecycleGuard({
+    name: "[local-media-preview]",
+    transport,
+    watchStdio: true,
+    watchParent: true,
+    onShutdown: () => runtime.close()
+  });
   console.error(`[local-media-preview] MCP stdio server v${SERVER_VERSION} 已就绪 (dataDir=${dataDir})`);
 }
 var isDirectEntry = typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(resolve2(process.argv[1])).href;

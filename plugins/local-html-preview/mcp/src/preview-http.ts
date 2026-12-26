@@ -6,11 +6,12 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { closeHttpServerGracefully } from '../../../../shared/lifecycle-guard.ts';
 import {
   injectPreviewAnnotationBridge,
   injectPreviewLayoutGuard,
@@ -113,6 +114,8 @@ export function createDefaultState(): PersistedState {
   };
 }
 
+const lastSavedStateJson = new Map<string, string>();
+
 /** 从磁盘读取持久化状态，失败时回退默认状态 */
 export function loadPersistedState(statePath: string): PersistedState {
   const fallback = createDefaultState();
@@ -121,7 +124,7 @@ export function loadPersistedState(statePath: string): PersistedState {
       return fallback;
     }
     const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as Partial<PersistedState>;
-    return {
+    const loaded: PersistedState = {
       recentRoots: Array.isArray(parsed.recentRoots)
         ? parsed.recentRoots.filter((r): r is string => typeof r === 'string')
         : [],
@@ -150,17 +153,26 @@ export function loadPersistedState(statePath: string): PersistedState {
             }
           : null,
     };
+    lastSavedStateJson.set(statePath, JSON.stringify(loaded, null, 2));
+    return loaded;
   } catch (err) {
     console.error('[local-html-preview] 读取状态文件失败，使用默认状态:', err);
     return fallback;
   }
 }
 
-/** 将持久化状态写入磁盘 */
+/** 将持久化状态原子写入磁盘（内容无变化时跳过冗余 I/O） */
 export function savePersistedState(statePath: string, state: PersistedState): void {
   try {
+    const serialized = JSON.stringify(state, null, 2);
+    if (lastSavedStateJson.get(statePath) === serialized) {
+      return;
+    }
     mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8');
+    const tempPath = `${statePath}.${process.pid}.tmp`;
+    writeFileSync(tempPath, serialized, 'utf-8');
+    renameSync(tempPath, statePath);
+    lastSavedStateJson.set(statePath, serialized);
   } catch (err) {
     console.error('[local-html-preview] 保存状态文件失败:', err);
   }
@@ -386,6 +398,10 @@ export class InlineHtmlStore {
     this.#entries.delete(slotId);
     this.#entries.set(slotId, val);
     return val;
+  }
+
+  clear(): void {
+    this.#entries.clear();
   }
 }
 
@@ -617,11 +633,10 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     return `/inline/${slotId}`;
   };
 
-  const close = (): Promise<void> =>
-    new Promise((resolveClose) => {
-      server.close(() => resolveClose());
-      server.closeAllConnections?.();
-    });
+  const close = async (): Promise<void> => {
+    inlineStore.clear();
+    await closeHttpServerGracefully(server, { timeoutMs: 1500, forceImmediately: true });
+  };
 
   return {
     server,

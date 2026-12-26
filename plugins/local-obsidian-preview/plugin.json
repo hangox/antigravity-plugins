@@ -1,0 +1,18 @@
+{
+  "name": "local-obsidian-preview",
+  "displayName": "反重力 Obsidian 预览",
+  "version": "1.3.1",
+  "description": "面向 Obsidian Vault 与本地知识库的全格式原地预览工作台：以 .md 为触发入口，流畅畅看 Markdown / HTML / 视频 / 音频 / 图片 / PDF / 代码文本，点 ← 秒回原笔记，并支持独立标签跨插件联动、浮动可调宽目录与划词 Comment (C) / Quote (⌘L) 批注 pill 同步。",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "homepage": "https://github.com/hangox/antigravity-plugins",
+  "repository": "https://github.com/hangox/antigravity-plugins",
+  "suggestedPrompts": [
+    "打开反重力 Obsidian 预览面板浏览当前知识库 Vault",
+    "预览 Obsidian 笔记并渲染其中的 WikiLink、Callout、Mermaid、公式与可见式媒体画廊",
+    "用反重力 Obsidian 预览检查调研总纲并做划词 Comment/Quote 批注"
+  ]
+}

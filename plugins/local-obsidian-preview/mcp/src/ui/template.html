@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
+  <title>反重力 Obsidian 预览</title>
+  <!-- __LMP_APP_CSS__ -->
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 40px 极简磨砂图标化顶栏 -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="sidebar-toggle-btn" class="icon-btn" type="button" title="展开/收起 Vault 目录树 (⌘\)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="2.5" />
+            <line x1="7.5" y1="3.5" x2="7.5" y2="16.5" />
+          </svg>
+        </button>
+
+        <div class="history-nav" role="group" aria-label="历史导航">
+          <button id="nav-back-btn" class="icon-btn" type="button" title="后退 ([ 或 ⌘[)" disabled>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="12.5 5 7.5 10 12.5 15" />
+            </svg>
+          </button>
+          <button id="nav-forward-btn" class="icon-btn" type="button" title="前进 (] 或 ⌘])" disabled>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="7.5 5 12.5 10 7.5 15" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="breadcrumb" id="breadcrumb" title="等待加载文档...">
+          <span id="breadcrumb-vault" class="breadcrumb-vault hidden"></span>
+          <span id="breadcrumb-sep" class="breadcrumb-sep hidden">/</span>
+          <span id="breadcrumb-dir" class="breadcrumb-dir hidden"></span>
+          <span id="breadcrumb-title" class="breadcrumb-title">反重力 Obsidian 预览</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <!-- 阅读 / 源码分段切换 -->
+        <div class="segmented" role="group" aria-label="视图模式">
+          <button id="mode-read-btn" class="seg-btn active" type="button" title="阅读模式">阅读</button>
+          <button id="mode-source-btn" class="seg-btn" type="button" title="源码模式">源码</button>
+        </div>
+
+        <!-- 正文宽度切换 -->
+        <div class="segmented width-segmented" role="group" aria-label="阅读宽度">
+          <button class="seg-btn active" type="button" data-width-mode="comfortable" title="舒适阅读宽度 (820px)">舒适</button>
+          <button class="seg-btn" type="button" data-width-mode="wide" title="宽屏阅读宽度 (1160px)">宽屏</button>
+          <button class="seg-btn" type="button" data-width-mode="full" title="铺满全宽">全宽</button>
+        </div>
+
+        <button id="inline-media-toggle-btn" class="icon-btn active" type="button" title="显示/隐藏正文内联媒体画廊" aria-pressed="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.6" y="3.8" width="14.8" height="12.4" rx="2.2" />
+            <polygon points="8.3 7.5 13 10 8.3 12.5" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+
+        <button id="find-toggle-btn" class="icon-btn" type="button" title="页内查找 (/ 或 ⌘F)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="9" cy="9" r="5.5" />
+            <line x1="13.2" y1="13.2" x2="17" y2="17" />
+          </svg>
+        </button>
+
+        <button id="annotations-toggle-btn" class="icon-btn has-badge" type="button" title="批注与引用抽屉">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 5.5A2 2 0 0 1 5.5 3.5h9a2 2 0 0 1 2 2v6.5a2 2 0 0 1-2 2H9l-3.8 2.8c-.4.3-.9 0-.9-.5V14H5.5a2 2 0 0 1-2-2V5.5Z" />
+          </svg>
+          <span id="annotation-count-badge" class="badge-dot hidden">0</span>
+        </button>
+
+        <button id="theme-toggle-btn" class="icon-btn" type="button" title="切换亮色/暗色主题">
+          <svg class="icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.6" />
+            <line x1="10" y1="2.2" x2="10" y2="4" />
+            <line x1="10" y1="16" x2="10" y2="17.8" />
+            <line x1="2.2" y1="10" x2="4" y2="10" />
+            <line x1="16" y1="10" x2="17.8" y2="10" />
+            <line x1="4.5" y1="4.5" x2="5.8" y2="5.8" />
+            <line x1="14.2" y1="14.2" x2="15.5" y2="15.5" />
+            <line x1="15.5" y1="4.5" x2="14.2" y2="5.8" />
+            <line x1="5.8" y1="14.2" x2="4.5" y2="15.5" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a6.8 6.8 0 1 0 8.8 8.8Z" />
+          </svg>
+        </button>
+
+        <!-- 外部打开 Split Button -->
+        <div class="split-btn" id="external-split-btn">
+          <button id="open-obsidian-btn" class="split-main" type="button" title="用 Obsidian 打开当前文档">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 4h5v5" />
+              <line x1="16" y1="4" x2="9.5" y2="10.5" />
+              <path d="M14.5 11.5v3a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 14.5V7a1.5 1.5 0 0 1 1.5-1.5h3" />
+            </svg>
+            <span class="split-label">Obsidian</span>
+          </button>
+          <button id="open-menu-btn" class="split-caret" type="button" title="更多外部打开方式" aria-haspopup="menu" aria-expanded="false">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4.5 6.5 8 10 11.5 6.5" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 贴在顶栏下沿的阅读进度细线 -->
+      <div class="reading-progress-track" aria-hidden="true">
+        <div id="reading-progress-fill" class="reading-progress-fill"></div>
+      </div>
+    </header>
+
+    <!-- 三栏主工作区 -->
+    <div class="workspace" id="workspace">
+      <div id="drawer-backdrop" class="drawer-backdrop"></div>
+
+      <!-- 浮动模式左侧悬停触发条 -->
+      <div id="sidebar-hover-edge" class="sidebar-hover-edge hidden" title="悬停展开 Vault 目录树" aria-hidden="true">
+        <span class="sidebar-hover-pill"></span>
+      </div>
+
+      <!-- 左侧：可浮动/停靠/拖拽调宽的 Vault 文件树面板 -->
+      <aside id="sidebar" class="sidebar" aria-label="Vault 文档目录树">
+        <div class="sidebar-header">
+          <div class="vault-badge-row">
+            <div class="vault-badge" id="vault-badge" title="当前 Vault">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.8 6A2 2 0 0 1 4.8 4h3.5l1.6 1.8h5.3a2 2 0 0 1 2 2v6.7a2 2 0 0 1-2 2H4.8a2 2 0 0 1-2-2V6Z" />
+              </svg>
+              <span id="vault-name-label" class="vault-name-label">文档库</span>
+              <span id="obsidian-chip" class="obsidian-chip hidden" title="已识别 Obsidian 配置目录 (.obsidian)">Vault</span>
+            </div>
+            <div class="sidebar-header-actions">
+              <button id="sidebar-refresh-btn" class="icon-btn icon-btn-sm" type="button" title="刷新目录树">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.7-4.2L16.5 8" />
+                  <polyline points="16.5 3.8 16.5 8 12.3 8" />
+                </svg>
+              </button>
+              <button id="sidebar-pin-btn" class="icon-btn icon-btn-sm" type="button" title="固定侧栏到左侧（停靠模式）" aria-pressed="false">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12.5 3.5l4 4-1.8 1.8-1-.3-2.9 2.9.6 2.6-1.4 1.4-2.8-2.8-3.7 3.7-1.1-1.1 3.7-3.7L3.3 9.2l1.4-1.4 2.6.6 2.9-2.9-.3-1 2.6-1Z" />
+                </svg>
+              </button>
+              <button id="sidebar-close-btn" class="icon-btn icon-btn-sm sidebar-mobile-close" type="button" title="收起侧栏">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                  <line x1="5" y1="5" x2="15" y2="15" />
+                  <line x1="15" y1="5" x2="5" y2="15" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="tree-scope-bar" role="tablist" aria-label="文件筛选范围">
+            <button class="tree-scope-btn active" type="button" role="tab" data-tree-scope="all" aria-selected="true">全部</button>
+            <button class="tree-scope-btn" type="button" role="tab" data-tree-scope="markdown" aria-selected="false">笔记</button>
+            <button class="tree-scope-btn" type="button" role="tab" data-tree-scope="media" aria-selected="false">媒体</button>
+          </div>
+
+          <div class="search-input-wrap">
+            <svg class="search-input-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="9" cy="9" r="5" />
+              <line x1="13" y1="13" x2="16.5" y2="16.5" />
+            </svg>
+            <input
+              id="tree-filter-input"
+              class="tree-filter-input"
+              type="search"
+              placeholder="全库搜索文件名或路径..."
+              spellcheck="false"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+
+        <div id="vault-tree-container" class="vault-tree-container" role="tree" aria-label="文件树"></div>
+        <div id="sidebar-resizer" class="sidebar-resizer" title="拖拽调整侧栏宽度" aria-hidden="true"></div>
+      </aside>
+
+      <!-- 中间：主阅读视口 -->
+      <main id="main-viewport" class="main-viewport">
+        <!-- 降级/提示轻条 -->
+        <div id="notice-banner" class="notice-banner hidden" role="status">
+          <span id="notice-banner-text" class="notice-banner-text"></span>
+          <button id="notice-banner-close" class="icon-btn icon-btn-sm" type="button" title="关闭提示">✕</button>
+        </div>
+
+        <!-- 浮动页内查找条 -->
+        <div id="find-bar" class="find-bar hidden" role="search" aria-label="页内查找">
+          <span id="find-drag-handle" class="find-drag-handle" title="拖拽移动（双击复位）">⋮⋮</span>
+          <input
+            id="find-input"
+            class="find-input"
+            type="text"
+            placeholder="页内查找... (Enter 下一个)"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <span id="find-count" class="find-count">0 / 0</span>
+          <button id="find-case-btn" class="find-opt-btn" type="button" title="区分大小写" aria-pressed="false">Aa</button>
+          <span class="find-divider"></span>
+          <button id="find-prev-btn" class="find-nav-btn" type="button" title="上一个 (Shift+Enter)" disabled>↑</button>
+          <button id="find-next-btn" class="find-nav-btn" type="button" title="下一个 (Enter)" disabled>↓</button>
+          <button id="find-close-btn" class="find-nav-btn" type="button" title="关闭 (Esc)">✕</button>
+        </div>
+
+        <!-- 阅读视图滚动区 -->
+        <div id="read-scroll" class="read-scroll" data-width="comfortable">
+          <div class="article-shell">
+            <div id="loading-skeleton" class="loading-skeleton hidden" aria-hidden="true">
+              <div class="skel-line skel-title"></div>
+              <div class="skel-line skel-meta"></div>
+              <div class="skel-spacer"></div>
+              <div class="skel-line skel-full"></div>
+              <div class="skel-line skel-wide"></div>
+              <div class="skel-line skel-mid"></div>
+              <div class="skel-block"></div>
+              <div class="skel-line skel-full"></div>
+              <div class="skel-line skel-narrow"></div>
+            </div>
+
+            <article id="md-article" class="md-article"></article>
+
+            <footer id="article-footer" class="article-footer hidden">
+              <span id="article-meta-info" class="article-meta-info"></span>
+            </footer>
+          </div>
+        </div>
+
+        <!-- 源码视图（CodeMirror 6） -->
+        <div id="source-container" class="source-container hidden">
+          <div class="source-toolbar">
+            <div class="source-toolbar-left">
+              <button id="source-back-btn" class="uv-back-btn hidden" type="button" title="返回预览 (Esc)">← 返回预览</button>
+              <span id="source-path-label" class="source-path-label">-</span>
+              <span id="source-size-label" class="source-size-label"></span>
+            </div>
+            <div class="source-toolbar-right">
+              <button id="source-search-btn" class="ghost-btn" type="button" title="在源码中搜索 (⌘/Ctrl+F)">查找</button>
+              <label class="inline-toggle" title="切换长行自动换行">
+                <input id="source-wrap-checkbox" type="checkbox" checked />
+                <span>换行</span>
+              </label>
+              <button id="source-copy-btn" class="ghost-btn" type="button" title="复制完整 Markdown 原文">复制源码</button>
+            </div>
+          </div>
+          <div id="source-editor-host" class="source-editor-host"></div>
+        </div>
+
+        <!-- 全格式原地预览舞台（HTML / 视频 / 音频 / 图片 / PDF / 代码文本 / 二进制兜底） -->
+        <div id="universal-viewer" class="universal-viewer hidden" aria-label="全格式原地预览">
+          <div id="universal-bar" class="universal-bar">
+            <div class="uv-bar-left">
+              <button id="uv-back-btn" class="uv-back-btn hidden" type="button" title="返回上一页 (Esc / ⌘[)">← 返回笔记</button>
+              <span id="uv-kind-badge" class="uv-kind-badge">文件</span>
+              <span id="uv-name" class="uv-name">-</span>
+              <span id="uv-rel" class="uv-rel"></span>
+              <span id="uv-size" class="uv-size"></span>
+            </div>
+            <div id="uv-actions" class="uv-actions"></div>
+          </div>
+          <div id="universal-stage" class="universal-stage"></div>
+        </div>
+
+        <!-- 空状态 -->
+        <div id="empty-state" class="empty-state hidden">
+          <div class="empty-card">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6.5 4h10.2L21.5 8.8V22a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" />
+                <path d="M16.5 4v5h5" />
+                <line x1="8.5" y1="13.5" x2="17.5" y2="13.5" />
+                <line x1="8.5" y1="17.5" x2="14.5" y2="17.5" />
+              </svg>
+            </div>
+            <h2 id="empty-title">暂未打开 Markdown 文档</h2>
+            <p id="empty-desc">从左侧 Vault 目录树选择一篇文档，或在下方粘贴本地 `.md` 文件绝对路径打开。</p>
+            <form id="empty-open-form" class="empty-open-form">
+              <input id="empty-path-input" type="text" placeholder="/path/to/note.md" spellcheck="false" />
+              <button class="primary-btn" type="submit">打开</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- 右侧悬浮动态进度导览线（Progress Rail） -->
+        <nav id="toc-rail" class="toc-rail hidden" aria-label="文档目录导览">
+          <div id="toc-ticks" class="toc-ticks" aria-hidden="true"></div>
+          <div id="toc-card" class="toc-card">
+            <div class="toc-card-head">
+              <span class="toc-card-title">文档目录</span>
+              <button id="toc-pin-btn" class="icon-btn icon-btn-sm" type="button" title="固定/解除目录卡片" aria-pressed="false">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12.5 3.5l4 4-1.8 1.8-1-.3-2.9 2.9.6 2.6-1.4 1.4-2.8-2.8-3.7 3.7-1.1-1.1 3.7-3.7L3.3 9.2l1.4-1.4 2.6.6 2.9-2.9-.3-1 2.6-1Z" />
+                </svg>
+              </button>
+            </div>
+            <div id="toc-list" class="toc-list"></div>
+          </div>
+        </nav>
+      </main>
+
+      <!-- 右侧：可折叠批注抽屉 -->
+      <aside id="annotation-drawer" class="annotation-drawer" aria-label="批注与引用抽屉">
+        <div class="ann-header">
+          <div class="ann-title-row">
+            <span class="ann-title">批注与引用</span>
+            <button id="annotation-close-btn" class="icon-btn icon-btn-sm" type="button" title="收起抽屉">✕</button>
+          </div>
+          <div class="ann-filter-row">
+            <div class="segmented" role="group" aria-label="批注范围">
+              <button id="ann-scope-current-btn" class="seg-btn active" type="button">当前文档</button>
+              <button id="ann-scope-all-btn" class="seg-btn" type="button">全部</button>
+            </div>
+            <span id="ann-scope-count" class="ann-count-text">0 条</span>
+            <button id="ann-clear-btn" class="ghost-btn danger-ghost" type="button" title="清空全部批注">清空</button>
+          </div>
+        </div>
+        <div id="annotation-list" class="annotation-list"></div>
+        <div class="ann-footer">
+          <p id="annotation-host-tip" class="ann-host-tip">正在检测宿主能力...</p>
+          <div class="ann-footer-actions">
+            <button id="ann-copy-md-btn" class="ghost-btn hidden" type="button">复制 Markdown</button>
+            <button id="ann-send-btn" class="primary-btn hidden" type="button">发送给 AGY</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 外部打开 Split Button 下拉菜单 -->
+  <div id="external-menu" class="popover-menu hidden" role="menu" aria-label="外部打开方式">
+    <button class="menu-item" type="button" role="menuitem" data-ext-action="obsidian">
+      <span>用 Obsidian 打开</span>
+    </button>
+    <button class="menu-item" type="button" role="menuitem" data-ext-action="finder">
+      <span>在访达中显示</span>
+    </button>
+    <button class="menu-item" type="button" role="menuitem" data-ext-action="default">
+      <span>用默认应用打开</span>
+    </button>
+    <div class="menu-divider"></div>
+    <button class="menu-item" type="button" role="menuitem" data-ext-action="copy-path">
+      <span>复制文件绝对路径</span>
+    </button>
+  </div>
+
+  <!-- 划词悬浮胶囊：Comment C | Quote ⌘L -->
+  <div id="selection-capsule" class="selection-capsule hidden" role="toolbar" aria-label="选中操作">
+    <button id="capsule-comment-btn" class="capsule-btn" type="button" title="添加批注并挂起到 AGY 输入框 (C)">
+      <span>Comment</span>
+      <kbd class="capsule-kbd">C</kbd>
+    </button>
+    <span class="capsule-divider"></span>
+    <button id="capsule-quote-btn" class="capsule-btn" type="button" title="直接引用并挂起到 AGY 输入框 (⌘L)">
+      <span>Quote</span>
+      <kbd id="capsule-quote-kbd" class="capsule-kbd">⌘L</kbd>
+    </button>
+  </div>
+
+  <!-- 轻量批注输入/编辑弹框 -->
+  <div id="annotation-popover" class="annotation-popover hidden" role="dialog" aria-label="添加批注">
+    <div class="ann-pop-head">
+      <span id="ann-pop-title">添加批注</span>
+      <button id="ann-pop-close-btn" class="icon-btn icon-btn-sm" type="button" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="ann-pop-target">
+      <div class="ann-pop-meta">
+        <span id="ann-pop-tag" class="ann-kind-pill">划词</span>
+        <span id="ann-pop-context" class="ann-pop-context"></span>
+      </div>
+      <div id="ann-pop-quote" class="ann-pop-quote"></div>
+    </div>
+    <textarea
+      id="ann-pop-textarea"
+      class="ann-pop-textarea"
+      placeholder="输入修改建议、疑问或批注内容... (⌘/Ctrl + Enter 提交)"
+    ></textarea>
+    <div class="ann-pop-foot">
+      <span class="ann-pop-hint">⌘/Ctrl + Enter 提交</span>
+      <div class="ann-pop-actions">
+        <button id="ann-pop-quote-btn" class="ghost-btn" type="button">直接引用</button>
+        <button id="ann-pop-cancel-btn" class="ghost-btn" type="button">取消</button>
+        <button id="ann-pop-submit-btn" class="primary-btn" type="button">挂起到输入框</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全屏 Lightbox 灯箱 -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="图片与图表全屏预览">
+    <div class="lightbox-topbar">
+      <div class="lightbox-title-group">
+        <span id="lightbox-title" class="lightbox-title">图片预览</span>
+        <span id="lightbox-kind-badge" class="lightbox-kind-badge hidden"></span>
+      </div>
+      <div class="lightbox-actions">
+        <button id="lightbox-zoom-out-btn" class="lb-btn" type="button" title="缩小 (-)">−</button>
+        <button id="lightbox-zoom-reset-btn" class="lb-btn" type="button" title="适应窗口 (0)">100%</button>
+        <button id="lightbox-zoom-in-btn" class="lb-btn" type="button" title="放大 (+)">+</button>
+        <button id="lightbox-zoom-actual-btn" class="lb-btn" type="button" title="原始尺寸 (1:1)">1:1</button>
+        <button id="lightbox-bg-btn" class="lb-btn active" type="button" title="切换白底 / 棋盘底">白底</button>
+        <button id="lightbox-copy-btn" class="lb-btn" type="button" title="复制高清图片到剪贴板 (⌘C)">复制图片</button>
+        <button id="lightbox-annotate-btn" class="lb-btn" type="button" title="批注此图">批注此图</button>
+        <button id="lightbox-open-tab-btn" class="lb-btn hidden" type="button" title="在反重力新标签页打开">在新标签打开</button>
+        <button id="lightbox-open-default-btn" class="lb-btn hidden" type="button" title="用系统默认应用打开">用默认应用打开</button>
+        <button id="lightbox-close-btn" class="lb-btn lb-btn-close" type="button" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+
+    <div id="lightbox-stage" class="lightbox-stage">
+      <button id="lightbox-prev-btn" class="lightbox-arrow prev hidden" type="button" title="上一张 (←)">‹</button>
+      <div id="lightbox-canvas" class="lightbox-canvas light-bg">
+        <img id="lightbox-img" class="lightbox-img hidden" alt="" draggable="false" />
+        <div id="lightbox-svg-host" class="lightbox-svg-host hidden"></div>
+      </div>
+      <div id="lightbox-media-host" class="lightbox-media-host hidden">
+        <video id="lightbox-video" class="lightbox-video hidden" controls playsinline preload="metadata"></video>
+        <div id="lightbox-audio-card" class="lightbox-audio-card hidden">
+          <div class="lightbox-audio-icon" aria-hidden="true">♪</div>
+          <div id="lightbox-audio-title" class="lightbox-audio-title">音频预览</div>
+          <audio id="lightbox-audio" class="lightbox-audio" controls preload="metadata"></audio>
+        </div>
+        <iframe id="lightbox-pdf-frame" class="lightbox-pdf-frame hidden" title="PDF 文档预览"></iframe>
+      </div>
+      <div id="lightbox-fallback" class="lightbox-fallback hidden"></div>
+      <button id="lightbox-next-btn" class="lightbox-arrow next hidden" type="button" title="下一张 (→)">›</button>
+    </div>
+
+    <div class="lightbox-bottombar">
+      <span id="lightbox-counter" class="lightbox-counter">第 1 / 1 张</span>
+      <span id="lightbox-caption" class="lightbox-caption"></span>
+      <span id="lightbox-hint" class="lightbox-hint">滚轮缩放 · 双击 1×/2× · 拖拽平移 · ←/→ 切图 · Esc 关闭</span>
+    </div>
+  </div>
+
+  <!-- 图片链接悬停预览气泡 -->
+  <div id="img-hover-preview" class="img-hover-preview hidden" aria-hidden="true">
+    <img id="img-hover-preview-img" alt="" />
+    <div id="img-hover-preview-caption" class="img-hover-preview-caption"></div>
+  </div>
+
+  <!-- 轻量 Toast 通知 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- __LMP_APP_SCRIPT__ -->
+</body>
+</html>

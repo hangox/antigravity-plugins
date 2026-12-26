@@ -6,8 +6,9 @@
 
 | 插件 | 目录 / 标识 | 版本 | 支持格式 / 场景 | 一键安装 |
 | :--- | :--- | :--- | :--- | :--- |
-| **反重力网页预览** | [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.4.4` | `.html` / `.htm`、多文件静态站点、设计稿与 QA HTML 报告 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
-| **反重力影音预览** | [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.1` | `.mp4` / `.mov` / `.webm` / `.m4v` / `.mkv` / `.mp3` / `.wav` / `.m4a` / `.aac` / `.flac` / `.ogg`（突破 200 MB） | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
+| **反重力网页预览** | [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.4.6` | `.html` / `.htm`、多文件静态站点、设计稿与 QA HTML 报告 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
+| **反重力影音预览** | [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.7` | `.mp4` / `.mov` / `.webm` / `.m4v` / `.mkv` / `.mp3` / `.wav` / `.m4a` / `.aac` / `.flac` / `.ogg`（突破 200 MB） | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
+| **反重力 Obsidian 预览** | [`plugins/local-obsidian-preview`](plugins/local-obsidian-preview/README.md)<br>`local-obsidian-preview` | `1.3.1` | `.md` / `.markdown` 触发的 Vault 全格式原地预览（Markdown / HTML / 音视频 / 图片 / PDF / 代码） | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-obsidian-preview` |
 | **反重力 Ego 浏览器预览** | [`plugins/ego-browser-preview`](plugins/ego-browser-preview/plugin.json)<br>`ego-browser-preview` | `1.2.0` | `ego-browser` 实时直播、多 Space 切换、面板内鼠标/键盘/导航操作、右下角置顶浮窗（PiP）与精准接管 | `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/ego-browser-preview` |
 
 ---
@@ -31,7 +32,15 @@
 - **时间码批注 + 截帧 Pill 联动**：按 `C` 自动暂停并截取高清 PNG 落盘（抽屉缩略图用轻量 JPEG），通过 `updateModelContext` 挂起为输入框 pill，时间轴渲染琥珀色批注钉；
 - **外部打开 Split Button**：左半一键用默认应用打开，右半 `▾` 枚举本机支持该格式的播放器并支持「在访达中显示」。
 
-### 3. 反重力 Ego 浏览器预览 (`ego-browser-preview`)
+### 3. 反重力 Obsidian 预览 (`local-obsidian-preview`)
+
+面向 Obsidian Vault 与本地知识库的全格式原地预览工作台：以 `.md` / `.markdown` 为触发入口，完全离线零外网。
+
+- **全格式原地预览与秒回原笔记**：点击 HTML、视频、音频、图片、PDF 与代码/文本文件直接在插件主视口流畅渲染，按 `←` / `[` 秒回原笔记并保留精确滚动位置，右上角保留跨插件独立标签联动；
+- **Obsidian 扩展语法与浮动目录树**：完整支持 YAML Frontmatter、WikiLink 双链跳转、嵌入笔记、Callouts、Mermaid、KaTeX 与 GFM 表格；左侧 Vault 目录支持浮动/停靠切换、懒加载与拖拽调宽；
+- **离线资源与轻量单页**：`mermaid`、`katex`、`highlight.js` 与 `CodeMirror 6` 均经本地 `127.0.0.1` HTTP `/__vendor__/` 离线托管，支持划词 `Comment (C)` / `Quote (⌘L)` 批注 pill 实时同步。
+
+### 4. 反重力 Ego 浏览器预览 (`ego-browser-preview`)
 
 在 Antigravity 右侧辅助面板（Sidecar `sidecar://ego-browser-preview/ego_ui/` 或 MCP App）实时直播并直接远程操作 `ego-browser` 的 Agent 任务空间。
 
@@ -53,7 +62,8 @@ antigravity-plugins/
 └── plugins/
     ├── ego-browser-preview/       # 反重力 Ego 浏览器预览
     ├── local-html-preview/        # 反重力网页预览
-    └── local-media-preview/       # 反重力影音预览
+    ├── local-media-preview/       # 反重力影音预览
+    └── local-obsidian-preview/    # 反重力 Obsidian 预览
 ```
 
 ## Marketplace 校验与发版

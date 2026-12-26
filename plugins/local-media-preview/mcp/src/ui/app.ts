@@ -276,7 +276,7 @@ let audioSourceNode: MediaElementAudioSourceNode | null = null;
 let spectrumRafId: number | null = null;
 let spectrumLastDrawTs = 0;
 
-const app = new App({ name: 'Local Media Preview', version: '1.0.5' }, {});
+const app = new App({ name: 'Local Media Preview', version: '1.0.6' }, {});
 
 function getActiveMedia(): HTMLMediaElement {
   return state.currentFile?.kind === 'audio' ? els.audioPlayer : els.videoPlayer;
@@ -424,6 +424,7 @@ function updateCandidateSelector(): void {
   for (const item of list) {
     const opt = document.createElement('option');
     opt.value = item.path;
+    opt.title = item.path;
     const tail = item.path.length > 44 ? `...${item.path.slice(-41)}` : item.path;
     opt.textContent = `${tail} (${formatBytes(item.size)})`;
     if (state.currentFile && item.path === state.currentFile.path) {

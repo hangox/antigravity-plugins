@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { copyPngToClipboard, parsePngBase64, saveFramePng } from './frame-capture.ts';
 import { VideoProgressStore } from './video-progress.ts';
+import { installProcessLifecycleGuard } from '../../../../shared/lifecycle-guard.ts';
 import {
   FILE_VIEWER_EXTENSIONS,
   MAX_RECENT_FILES,
@@ -38,6 +39,7 @@ import {
   resolveMediaCandidates,
   savePersistedState,
   startMediaHttpServer,
+  warmMediaIndexAsync,
   type EffectiveAudioPref,
   type MediaFileInfo,
   type MediaHttpHandle,
@@ -49,7 +51,7 @@ import {
 } from './media-http.ts';
 
 const SERVER_NAME = 'local-media-preview';
-const SERVER_VERSION = '1.0.5';
+const SERVER_VERSION = '1.0.7';
 const APP_URI = 'ui://local-media-preview/app.html';
 const ALL_MEDIA_EXTENSIONS = FILE_VIEWER_EXTENSIONS;
 
@@ -220,6 +222,11 @@ export async function createMediaMcpRuntime(
 
     const audioPref = resolveEffectiveAudioPref(state, projectInfo);
     if (fileInfo.kind === 'video') fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
+    if (projectInfo.projectKey) {
+      setImmediate(() => {
+        void warmMediaIndexAsync(projectInfo.projectKey);
+      });
+    }
     return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
   }
 
@@ -685,7 +692,8 @@ export async function createMediaMcpRuntime(
   );
 
   const close = async (): Promise<void> => {
-    await server.close();
+    cachedUiHtml = null;
+    await server.close().catch(() => {});
     await mediaHttp.close();
   };
 
@@ -698,17 +706,14 @@ async function main(): Promise<void> {
   const runtime = await createMediaMcpRuntime({ dataDir });
   const transport = new StdioServerTransport();
 
-  const shutdown = async () => {
-    try {
-      await runtime.close();
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
-
   await runtime.server.connect(transport);
+  installProcessLifecycleGuard({
+    name: '[local-media-preview]',
+    transport,
+    watchStdio: true,
+    watchParent: true,
+    onShutdown: () => runtime.close(),
+  });
   console.error(`[local-media-preview] MCP stdio server v${SERVER_VERSION} 已就绪 (dataDir=${dataDir})`);
 }
 

@@ -24,6 +24,7 @@ import {
   copyImageBufferToClipboard,
   parseBase64ImageInput,
 } from './clipboard-image.ts';
+import { installProcessLifecycleGuard } from '../../../../shared/lifecycle-guard.ts';
 import {
   MAX_INLINE_HTML_BYTES,
   MAX_RECENT_FILES,
@@ -57,10 +58,11 @@ import {
   resolveRealPathSafely,
   scanHtmlFiles,
   toPosixRelativePath,
+  warmHtmlIndexAsync,
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.4.5';
+const SERVER_VERSION = '2.4.6';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -159,6 +161,42 @@ export async function createPreviewMcpRuntime(
   });
 
   let state: PersistedState = loadPersistedState(statePath);
+  let cachedUiHtml: { path: string; mtimeMs: number; size: number; html: string } | null = null;
+
+  /** 按 mtimeMs+size 缓存读取 ui.html */
+  const loadUiHtml = (): string => {
+    if (!existsSync(uiHtmlPath)) {
+      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
+    }
+    const st = statSync(uiHtmlPath);
+    if (
+      !cachedUiHtml ||
+      cachedUiHtml.path !== uiHtmlPath ||
+      cachedUiHtml.mtimeMs !== st.mtimeMs ||
+      cachedUiHtml.size !== st.size
+    ) {
+      cachedUiHtml = {
+        path: uiHtmlPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        html: readFileSync(uiHtmlPath, 'utf-8'),
+      };
+    }
+    return cachedUiHtml.html;
+  };
+
+  /** 后台静默分片预热根目录 HTML 索引（不阻塞当前 RPC） */
+  const scheduleWarmRoots = (roots: string[]): void => {
+    const targets = roots.filter(
+      (r) => r && !isOverlyBroadMountRoot(r) && !(brainDir && isPathInsideRoot(r, brainDir))
+    );
+    if (targets.length === 0) return;
+    setImmediate(() => {
+      for (const root of targets) {
+        void warmHtmlIndexAsync(root);
+      }
+    });
+  };
 
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -422,6 +460,8 @@ export async function createPreviewMcpRuntime(
         }
       : null;
 
+    scheduleWarmRoots([mounted.rootDir]);
+
     return {
       file,
       previewUrl,
@@ -453,10 +493,7 @@ export async function createPreviewMcpRuntime(
       _meta: { ui: uiResourceMeta },
     },
     async () => {
-      if (!existsSync(uiHtmlPath)) {
-        throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
-      }
-      const html = readFileSync(uiHtmlPath, 'utf-8');
+      const html = loadUiHtml();
       return {
         contents: [
           {
@@ -495,6 +532,7 @@ export async function createPreviewMcpRuntime(
         workspaceDir: args?.workspaceDir,
         rememberCustom: true,
       });
+      scheduleWarmRoots(payload.roots);
 
       const summary = payload.currentFile
         ? `已在 Local HTML Preview 打开：${payload.currentFile.path}（共扫描到 ${payload.files.length} 个 HTML 文件）`
@@ -881,6 +919,7 @@ export async function createPreviewMcpRuntime(
         customPath: args?.customPath,
         rememberCustom: args?.rememberCustom,
       });
+      scheduleWarmRoots(payload.roots);
       return {
         content: [{ type: 'text', text: `scanned ${payload.files.length} files` }],
         structuredContent: {
@@ -1142,6 +1181,7 @@ export async function createPreviewMcpRuntime(
   );
 
   const close = async (): Promise<void> => {
+    cachedUiHtml = null;
     try {
       await server.close();
     } catch {
@@ -1162,18 +1202,14 @@ if (invokedPath && resolveRealPathSafely(invokedPath) === resolveRealPathSafely(
     .then(async (runtime) => {
       const transport = new StdioServerTransport();
       await runtime.server.connect(transport);
+      installProcessLifecycleGuard({
+        name: '[local-html-preview]',
+        transport,
+        watchStdio: true,
+        watchParent: true,
+        onShutdown: () => runtime.close(),
+      });
       console.error(`[local-html-preview] MCP Server v${SERVER_VERSION} 已就绪 (dataDir=${dataDir})`);
-
-      const shutdown = async (sig: string) => {
-        console.error(`[local-html-preview] 收到信号 ${sig}，正在关闭服务...`);
-        await runtime.close();
-        process.exit(0);
-      };
-      for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-        process.on(sig, () => {
-          void shutdown(sig);
-        });
-      }
     })
     .catch((err) => {
       console.error('[local-html-preview] MCP Server 启动失败:', err);
