@@ -5,6 +5,7 @@
 ## 核心能力
 
 - **点击 `.md` / `.markdown` 直接接管预览（自定义文件查看器）**：已实测验证 Antigravity 宿主对 `type: 'file'` + `extensions: ['.md', '.markdown', '.MD', '.MARKDOWN']` 直接接管。前端收到 `args.file`（`antigravity-file://<uuid>/<url-encoded-path>`）后，通过 `app.request({ method: 'resources/read', params: { uri } })` 直接读取原文，计算 SHA-256 并匹配本地 Vault/工作区原路径以挂载完整相对附件与目录树。
+- **四维接力媒体播放（v1.4.0）**：音视频同时支持 **① 卡片原地小播**（滚动离开视口自动吸附进悬浮小窗）、**② 右下角悬浮小窗 `#mini-player`**（横竖屏自适应、S/M/L 尺寸、可拖拽、倍速、系统画中画、切笔记不断流、点击正文音视频链接直接小窗播放）、**③ 一键接力反重力影音预览插件**（自动同步播放秒数到 `local-media-preview` 续播）以及 **④ 选择本机播放器打开**（枚举 IINA / QuickTime Player / VLC 等真实应用并支持访达定位）。
 - **全格式原地预览工作台（v1.3.0）**：以 `.md` 为触发入口，在侧栏或正文点击 HTML、视频、音频、图片、PDF、代码/文本文件时直接于插件主视口原地流畅查看，按 `←` / `[` 即可秒回原笔记（滚动位置与历史栈完整保留，音视频自动停播释放），右上角同时保留独立标签联动（`local-media-preview` / `local-html-preview`）。
 - **浮动 / 停靠可调宽目录与可见式媒体画廊（v1.2.0）**：左侧目录默认采用不挤占正文的浮动抽屉（`floating`），支持一键图钉切换停靠分栏（`docked`）与边缘拖拽调宽（`220–480px`，默认 `280px` 并持久化记忆）；正文自动检测视频/音频/图片/HTML/PDF 链接并生成可见式响应式媒体画廊（`inlineMediaPreview` 默认开启）。
 - **极速懒加载与秒开体验（v1.1.0）**：`app_resolve_file_by_content` 支持 `includeDocument: true` 一次往返直出完整 `DocumentPayload`；左侧 Vault 树采用按需逐级懒加载与异步预热，同 Vault 切文档传 `includeTree: false` 免全量重扫。

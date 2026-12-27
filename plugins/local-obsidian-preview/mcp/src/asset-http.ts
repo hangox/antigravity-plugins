@@ -1,3 +1,5 @@
+import { sendFileStream } from '../../../../shared/send-file-stream';
+import { putRecent } from '../../../../shared/collections';
 /**
  * 本地静态资源、离线 Vendor 与状态持久化 HTTP 服务
  * - 仅监听 127.0.0.1 随机端口
@@ -8,9 +10,8 @@
  * - 严禁向 stdout 打印日志，所有日志统一走 console.error（stderr）
  */
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -27,6 +28,7 @@ import {
   DEFAULT_PERSISTED_STATE,
   VENDOR_URL_PREFIX,
   type PersistedState,
+  type ProgressBeaconPayload,
 } from './types';
 import {
   computeMountId,
@@ -42,10 +44,13 @@ export const MAX_RECENT_FILES = 24;
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Range, Content-Type',
   'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
 };
+
+const MAX_BEACON_BYTES = 32 * 1024;
+const MAX_RPC_BYTES = 2 * 1024 * 1024;
 
 /** 完整静态资源与离线 Vendor MIME 映射表 */
 const MIME_TYPES: Record<string, string> = {
@@ -207,6 +212,12 @@ export function loadPersistedState(statePath: string): PersistedState {
       typeof parsed.inlineMediaPreview === 'boolean'
         ? parsed.inlineMediaPreview
         : fallback.inlineMediaPreview;
+    const validMermaidStyle =
+      parsed.mermaidStyle === 'beautiful' ||
+      parsed.mermaidStyle === 'classic' ||
+      parsed.mermaidStyle === 'handDrawn'
+        ? parsed.mermaidStyle
+        : fallback.mermaidStyle;
     const validFindBarPos =
       parsed.findBarPos &&
       typeof parsed.findBarPos === 'object' &&
@@ -239,6 +250,7 @@ export function loadPersistedState(statePath: string): PersistedState {
       sidebarMode: validSidebarMode,
       sidebarWidth: validSidebarWidth,
       inlineMediaPreview: validInlineMediaPreview,
+      mermaidStyle: validMermaidStyle,
       findBarPos: validFindBarPos,
     };
     lastSavedStateJson.set(statePath, JSON.stringify(loaded, null, 2));
@@ -305,7 +317,7 @@ export class VaultMountRegistry {
       return existing;
     }
     const entry: VaultMountEntry = { mountId, rootPath: absRoot, realRoot };
-    this.#mounts.set(mountId, entry);
+    putRecent(this.#mounts, mountId, entry, 256);
     return entry;
   }
 
@@ -379,7 +391,7 @@ export class VaultMountRegistry {
       return `/file/${existingToken}`;
     }
     const token = randomBytes(16).toString('hex');
-    this.#singleFiles.set(token, realFile);
+    putRecent(this.#singleFiles, token, realFile, 4096, (_, file) => this.#singleFileTokens.delete(file));
     this.#singleFileTokens.set(realFile, token);
     return `/file/${token}`;
   }
@@ -521,6 +533,39 @@ function sendText(res: ServerResponse, status: number, message: string): void {
   res.end(message);
 }
 
+/** 同源安全 JSON 响应（严禁附带 Access-Control-Allow-Origin: *） */
+function sendSameOriginJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+/** 同源安全 HTML 响应（供 /standalone 独立常驻窗口页面使用） */
+function sendSameOriginHtml(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(html);
+}
+
+/** 恒定时间比对 RPC 会话令牌，避免时序侧信道泄露 */
+function verifyRpcToken(provided: string | string[] | undefined, expected: string): boolean {
+  if (typeof provided !== 'string' || !provided || !expected) {
+    return false;
+  }
+  const a = Buffer.from(provided, 'utf-8');
+  const b = Buffer.from(expected, 'utf-8');
+  if (a.length !== b.length) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+
 /** 通用文件流发送（支持 GET / HEAD、Range 206、416 与 CORS *） */
 function streamFileResponse(
   req: IncomingMessage,
@@ -559,20 +604,7 @@ function streamFileResponse(
       res.end();
       return;
     }
-    const stream = createReadStream(realTarget, { start, end });
-    res.on('close', () => {
-      if (!stream.destroyed) {
-        stream.destroy();
-      }
-    });
-    stream.on('error', (err) => {
-      console.error('[local-obsidian-preview] Range 分片流读取失败:', err);
-      if (!res.headersSent) {
-        res.writeHead(500);
-      }
-      res.end();
-    });
-    stream.pipe(res);
+    void sendFileStream(realTarget, res, { start, end });
     return;
   }
 
@@ -590,34 +622,35 @@ function streamFileResponse(
     res.end();
     return;
   }
-  const stream = createReadStream(realTarget);
-  res.on('close', () => {
-    if (!stream.destroyed) {
-      stream.destroy();
-    }
-  });
-  stream.on('error', (err) => {
-    console.error('[local-obsidian-preview] 静态资源流读取失败:', err);
-    if (!res.headersSent) {
-      res.writeHead(500);
-    }
-    res.end();
-  });
-  stream.pipe(res);
+  void sendFileStream(realTarget, res);
 }
 
 /* ========================= HTTP 服务启动 ========================= */
+
+export interface StandaloneRpcResponse {
+  content?: unknown[];
+  structuredContent?: Record<string, unknown>;
+}
 
 export interface AssetHttpOptions {
   port?: number;
   vendorDir?: string;
   registry?: VaultMountRegistry;
+  /** 独立窗口 RPC 鉴权令牌（未传入时随机生成 32 字节 hex） */
+  rpcToken?: string;
+  /** 接收切会话/页面卸载 sendBeacon 的轻量进度保存回调 */
+  onProgressBeacon?: (payload: ProgressBeaconPayload) => void;
+  /** 渲染 /standalone 独立常驻窗口入口 HTML */
+  renderStandaloneHtml?: (params: { file?: string; origin: string; token: string }) => string;
+  /** 处理来自独立常驻窗口同源鉴权后的 /api/rpc 工具调用 */
+  onStandaloneRpc?: (name: string, args: Record<string, unknown>) => Promise<StandaloneRpcResponse>;
 }
 
 export interface AssetHttpHandle {
   server: Server;
   port: number;
   origin: string;
+  rpcToken: string;
   vendorDir: string;
   registry: VaultMountRegistry;
   close: () => Promise<void>;
@@ -628,15 +661,152 @@ export async function startAssetHttpServer(options: AssetHttpOptions = {}): Prom
   const port = options.port ?? 0;
   const vendorDir = resolveRealPathSafely(options.vendorDir ?? resolveDefaultVendorDir());
   const registry = options.registry ?? new VaultMountRegistry();
+  const rpcToken = options.rpcToken || randomBytes(32).toString('hex');
   let listeningPort = port;
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const method = (req.method || 'GET').toUpperCase();
     const rawReqUrl = req.url || '/';
+    const rawPathOnly = rawReqUrl.split('?')[0].split('#')[0];
+    const currentOrigin = `http://${BIND_HOST}:${listeningPort}`;
+
+    // /api/rpc 禁止跨源通配预检
+    if (rawPathOnly === '/api/rpc' && method === 'OPTIONS') {
+      const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+      if (reqOrigin && reqOrigin !== currentOrigin) {
+        sendSameOriginJson(res, 403, { ok: false, error: '拒绝跨源 RPC 预检请求' });
+        return;
+      }
+      res.writeHead(204, {
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-LOP-Token',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
 
     if (method === 'OPTIONS') {
       res.writeHead(204, { ...CORS_HEADERS });
       res.end();
+      return;
+    }
+
+    // 独立常驻窗口同源鉴权 RPC（严格校 Origin + X-LOP-Token，绝不下发 CORS *）
+    if (method === 'POST' && rawPathOnly === '/api/rpc') {
+      const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+      if (reqOrigin && reqOrigin !== currentOrigin) {
+        sendSameOriginJson(res, 403, { ok: false, error: '拒绝非同源的本地 RPC 请求' });
+        return;
+      }
+      if (!verifyRpcToken(req.headers['x-lop-token'], rpcToken)) {
+        sendSameOriginJson(res, 403, { ok: false, error: '未授权的本地 RPC 请求' });
+        return;
+      }
+      if (!options.onStandaloneRpc) {
+        sendSameOriginJson(res, 404, { ok: false, error: '未启用独立窗口 RPC 服务' });
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      req.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_RPC_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (tooLarge) {
+          sendSameOriginJson(res, 413, { ok: false, error: 'RPC 请求体过大' });
+          return;
+        }
+        let body: { name?: unknown; arguments?: unknown };
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}') as {
+            name?: unknown;
+            arguments?: unknown;
+          };
+        } catch {
+          sendSameOriginJson(res, 400, { ok: false, error: '非法 JSON 请求体' });
+          return;
+        }
+        const toolName = typeof body?.name === 'string' ? body.name.trim() : '';
+        if (!toolName) {
+          sendSameOriginJson(res, 400, { ok: false, error: '缺少工具名 name' });
+          return;
+        }
+        const toolArgs =
+          body?.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
+            ? (body.arguments as Record<string, unknown>)
+            : {};
+        void options
+          .onStandaloneRpc!(toolName, toolArgs)
+          .then((result) => {
+            sendSameOriginJson(res, 200, {
+              ok: true,
+              content: result.content ?? [],
+              structuredContent: result.structuredContent ?? {},
+            });
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status = /不在允许|未找到|不支持|未授权|参数/.test(msg) ? 400 : 500;
+            sendSameOriginJson(res, status, { ok: false, error: msg });
+          });
+      });
+      req.on('error', () => {
+        if (!res.headersSent) {
+          sendSameOriginJson(res, 400, { ok: false, error: '读取 RPC 请求体失败' });
+        }
+      });
+      return;
+    }
+
+    // 轻量进度 Beacon（navigator.sendBeacon 使用 text/plain 免预检，卸载瞬间同步落盘）
+    if (method === 'POST' && rawPathOnly === '/api/progress-beacon') {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      req.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_BEACON_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (tooLarge) {
+          sendJson(res, 413, { error: '请求体过大' });
+          return;
+        }
+        const rawText = Buffer.concat(chunks).toString('utf-8').trim();
+        if (!rawText) {
+          res.writeHead(204, { ...CORS_HEADERS });
+          res.end();
+          return;
+        }
+        try {
+          const parsed = JSON.parse(rawText) as ProgressBeaconPayload;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            options.onProgressBeacon?.(parsed);
+          }
+          res.writeHead(204, { ...CORS_HEADERS });
+          res.end();
+        } catch {
+          sendJson(res, 400, { error: '非法 JSON 载荷' });
+        }
+      });
+      req.on('error', () => {
+        if (!res.headersSent) {
+          sendJson(res, 400, { error: '读取请求体失败' });
+        }
+      });
       return;
     }
 
@@ -646,7 +816,6 @@ export async function startAssetHttpServer(options: AssetHttpOptions = {}): Prom
     }
 
     // 在 new URL 归一化前先提取原始 path，拦截未编码的 /../ 路径穿越请求
-    const rawPathOnly = rawReqUrl.split('?')[0].split('#')[0];
     if (
       (rawPathOnly.startsWith('/vault/') || rawPathOnly.startsWith(VENDOR_URL_PREFIX)) &&
       /(?:^|\/)(?:\.\.|%2e%2e)(?:\/|$)/i.test(rawPathOnly)
@@ -656,11 +825,42 @@ export async function startAssetHttpServer(options: AssetHttpOptions = {}): Prom
     }
 
     let pathname = '/';
+    let parsedUrl: URL;
     try {
-      const parsedUrl = new URL(rawReqUrl, `http://${BIND_HOST}:${listeningPort || 80}`);
+      parsedUrl = new URL(rawReqUrl, `http://${BIND_HOST}:${listeningPort || 80}`);
       pathname = parsedUrl.pathname;
     } catch {
       sendText(res, 400, '非法请求 URL');
+      return;
+    }
+
+    // 0. /standalone → 独立常驻窗口入口页（注入随机令牌，绝不下发 CORS *）
+    if (pathname === '/standalone') {
+      if (!options.renderStandaloneHtml) {
+        sendSameOriginJson(res, 404, { ok: false, error: '未启用独立常驻窗口页面' });
+        return;
+      }
+      const fileParam = parsedUrl.searchParams.get('file') || undefined;
+      try {
+        const html = options.renderStandaloneHtml({
+          file: fileParam,
+          origin: currentOrigin,
+          token: rpcToken,
+        });
+        if (method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end();
+          return;
+        }
+        sendSameOriginHtml(res, 200, html);
+      } catch (err) {
+        console.error('[local-obsidian-preview] 渲染 /standalone 页面失败:', err);
+        sendSameOriginJson(res, 500, { ok: false, error: '渲染独立常驻窗口失败' });
+      }
       return;
     }
 
@@ -775,6 +975,7 @@ export async function startAssetHttpServer(options: AssetHttpOptions = {}): Prom
     server,
     port: listeningPort,
     origin: `http://${BIND_HOST}:${listeningPort}`,
+    rpcToken,
     vendorDir,
     registry,
     close,

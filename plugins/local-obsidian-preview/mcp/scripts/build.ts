@@ -1,12 +1,24 @@
 /**
  * 构建反重力 Obsidian 预览 (Local Obsidian Preview) MCP App：
- * 1. 内联 src/ui/styles.css 到 template.html 的 <!-- __LMP_APP_CSS__ -->
- * 2. 打包 src/ui/app.ts 为单段 ESM 脚本并内联到 <!-- __LMP_APP_SCRIPT__ --> 输出 dist/ui.html
- * 3. 打包 src/mcp-server.ts 为 Node.js ESM 模块输出 dist/mcp-server.mjs
- * 4. 复制离线渲染库（mermaid、katex 含 fonts、highlight.js 亮暗主题）到 dist/vendor/
+ * 1. 打包 src/ui/app.ts 与压缩 src/ui/styles.css 到 dist/vendor/app/app.<hash>.{js,css}（immutable 长期缓存）
+ * 2. 将 template.html 精简为超轻量壳 dist/ui.html，通过 __LMP_ASSET_ORIGIN__/__vendor__/app/... 按需引用
+ * 3. 打包 src/ui/hljs-bundle.ts 到 dist/vendor/hljs/hljs-bundle.js（仅含代码块时动态加载）
+ * 4. 打包 src/ui/source-viewer.ts 到 dist/vendor/cm6/source-viewer.js
+ * 5. 打包 src/mcp-server.ts 与 src/tasks.ts 为 Node.js ESM 模块输出 dist/*.mjs
+ * 6. 复制离线渲染库（mermaid、katex 含 fonts、highlight.js 亮暗主题）到 dist/vendor/
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +30,9 @@ const NODE_MODULES = join(MCP_ROOT, 'node_modules');
 
 const CSS_PLACEHOLDER = '<!-- __LMP_APP_CSS__ -->';
 const SCRIPT_PLACEHOLDER = '<!-- __LMP_APP_SCRIPT__ -->';
+const ASSET_ORIGIN_PLACEHOLDER = '__LMP_ASSET_ORIGIN__';
 
+const TARGET_SHELL_MAX_BYTES = 36 * 1024;
 const TARGET_UI_MAX_BYTES = 2 * 1024 * 1024;
 const HARD_UI_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -102,10 +116,69 @@ function ensureEntryExists(label: string, path: string): boolean {
   return true;
 }
 
-async function buildUi(): Promise<number> {
+function shortHash(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex').slice(0, 10);
+}
+
+/**
+ * 压缩 CSS（优先使用 Bun.build；失败或为空时回退安全去注释与折行压缩）
+ */
+async function minifyStylesCss(stylesPath: string): Promise<string> {
+  const rawCss = readFileSync(stylesPath, 'utf-8');
+  try {
+    const cssBuild = await Bun.build({
+      entrypoints: [stylesPath],
+      minify: true,
+    });
+    if (cssBuild.success && cssBuild.outputs.length > 0) {
+      const text = (await cssBuild.outputs[0].text()).trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+  } catch {
+    // 回退至轻量正则压缩
+  }
+  return rawCss
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\r?\n\s*/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function cleanStaleAppAssets(appVendorDir: string, keepFiles: Set<string>): void {
+  if (!existsSync(appVendorDir)) return;
+  for (const name of readdirSync(appVendorDir)) {
+    if (/^app\.[a-f0-9]+\.(js|css)$/i.test(name) && !keepFiles.has(name)) {
+      try {
+        unlinkSync(join(appVendorDir, name));
+      } catch {
+        // 忽略清理失败
+      }
+    }
+  }
+}
+
+function stripHtmlCommentsAndBlankLines(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/^[ \t]+$/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+async function buildUi(): Promise<{
+  shellBytes: number;
+  cssBytes: number;
+  jsBytes: number;
+  cssFile: string;
+  jsFile: string;
+}> {
   const templatePath = join(MCP_ROOT, 'src', 'ui', 'template.html');
   const stylesPath = join(MCP_ROOT, 'src', 'ui', 'styles.css');
   const entryPath = join(MCP_ROOT, 'src', 'ui', 'app.ts');
+  const appVendorDir = join(VENDOR_DIR, 'app');
+  mkdirSync(appVendorDir, { recursive: true });
 
   const uiBuild = await Bun.build({
     entrypoints: [entryPath],
@@ -120,41 +193,111 @@ async function buildUi(): Promise<number> {
   }
 
   const bundleText = await uiBuild.outputs[0].text();
-  // 防止脚本字面量包含 </script> 提前闭合 HTML 标签
-  const safeBundleText = bundleText.replace(/<\/script>/gi, '<\\/script>');
+  const jsHash = shortHash(bundleText);
+  const jsFile = `app.${jsHash}.js`;
+  const jsOutPath = join(appVendorDir, jsFile);
+  writeFileSync(jsOutPath, bundleText, 'utf-8');
+  const jsBytes = Buffer.byteLength(bundleText, 'utf-8');
+
+  if (!existsSync(stylesPath)) {
+    throw new Error(`未找到样式文件: ${stylesPath}`);
+  }
+  const minifiedCss = await minifyStylesCss(stylesPath);
+  const cssHash = shortHash(minifiedCss);
+  const cssFile = `app.${cssHash}.css`;
+  const cssOutPath = join(appVendorDir, cssFile);
+  writeFileSync(cssOutPath, minifiedCss, 'utf-8');
+  const cssBytes = Buffer.byteLength(minifiedCss, 'utf-8');
+
+  cleanStaleAppAssets(appVendorDir, new Set([jsFile, cssFile]));
 
   let html = readFileSync(templatePath, 'utf-8');
   if (!html.includes(SCRIPT_PLACEHOLDER)) {
     throw new Error(`template.html 缺少脚本占位符: ${SCRIPT_PLACEHOLDER}`);
   }
-
-  // 若存在样式占位符，内联 styles.css（并防止 </style> 提前闭合）
-  if (html.includes(CSS_PLACEHOLDER)) {
-    if (!existsSync(stylesPath)) {
-      throw new Error(`template.html 包含 ${CSS_PLACEHOLDER}，但未找到 ${stylesPath}`);
-    }
-    const safeCss = readFileSync(stylesPath, 'utf-8').replace(/<\/style>/gi, '<\\/style>');
-    html = html.replace(CSS_PLACEHOLDER, () => `<style>\n${safeCss}\n</style>`);
+  if (!html.includes(CSS_PLACEHOLDER)) {
+    throw new Error(`template.html 缺少样式占位符: ${CSS_PLACEHOLDER}`);
   }
 
-  html = html.replace(SCRIPT_PLACEHOLDER, () => `<script type="module">\n${safeBundleText}\n</script>`);
+  html = html.replace(
+    CSS_PLACEHOLDER,
+    () => `<link rel="stylesheet" href="${ASSET_ORIGIN_PLACEHOLDER}/__vendor__/app/${cssFile}" />`
+  );
+  html = html.replace(
+    SCRIPT_PLACEHOLDER,
+    () => `<script type="module" src="${ASSET_ORIGIN_PLACEHOLDER}/__vendor__/app/${jsFile}"></script>`
+  );
+  html = stripHtmlCommentsAndBlankLines(html);
 
   const uiOutPath = join(DIST_DIR, 'ui.html');
   writeFileSync(uiOutPath, html, 'utf-8');
 
-  const uiBytes = Buffer.byteLength(html, 'utf-8');
-  if (uiBytes >= HARD_UI_MAX_BYTES) {
+  const shellBytes = Buffer.byteLength(html, 'utf-8');
+  if (shellBytes >= HARD_UI_MAX_BYTES) {
     throw new Error(
-      `dist/ui.html 体积 (${(uiBytes / 1024 / 1024).toFixed(2)} MiB) 超过 MCP App 10 MiB 硬上限`
+      `dist/ui.html 体积 (${(shellBytes / 1024 / 1024).toFixed(2)} MiB) 超过 MCP App 10 MiB 硬上限`
     );
   }
-  if (uiBytes >= TARGET_UI_MAX_BYTES) {
+  if (shellBytes >= TARGET_UI_MAX_BYTES) {
     throw new Error(
-      `dist/ui.html 体积 (${(uiBytes / 1024 / 1024).toFixed(2)} MiB) 超过 2 MiB 轻量化目标上限，请确认重型库已走 /__vendor__/ 离线加载`
+      `dist/ui.html 体积 (${(shellBytes / 1024 / 1024).toFixed(2)} MiB) 超过 2 MiB 轻量化目标上限`
+    );
+  }
+  if (shellBytes >= TARGET_SHELL_MAX_BYTES) {
+    throw new Error(
+      `dist/ui.html 壳体积 (${(shellBytes / 1024).toFixed(2)} KB) 超过 36 KB 壳化目标上限`
     );
   }
 
-  return uiBytes;
+  return { shellBytes, cssBytes, jsBytes, cssFile, jsFile };
+}
+
+async function buildHljsVendor(): Promise<number> {
+  const entryPath = join(MCP_ROOT, 'src', 'ui', 'hljs-bundle.ts');
+  const hljsDir = join(VENDOR_DIR, 'hljs');
+  mkdirSync(hljsDir, { recursive: true });
+
+  const hljsBuild = await Bun.build({
+    entrypoints: [entryPath],
+    target: 'browser',
+    format: 'iife',
+    minify: true,
+  });
+
+  if (!hljsBuild.success) {
+    console.error('打包 highlight.js 离线高亮包失败:', hljsBuild.logs);
+    process.exit(1);
+  }
+
+  const outPath = join(hljsDir, 'hljs-bundle.js');
+  const bundleText = await hljsBuild.outputs[0].text();
+  writeFileSync(outPath, bundleText, 'utf-8');
+  return Buffer.byteLength(bundleText, 'utf-8');
+}
+
+async function buildBeautifulMermaidVendor(): Promise<number> {
+  const entryPath = join(MCP_ROOT, 'src', 'ui', 'beautiful-mermaid-bundle.ts');
+  const mmdDir = join(VENDOR_DIR, 'mermaid');
+  mkdirSync(mmdDir, { recursive: true });
+
+  const bmBuild = await Bun.build({
+    entrypoints: [entryPath],
+    target: 'browser',
+    format: 'iife',
+    minify: true,
+  });
+
+  if (!bmBuild.success) {
+    console.error('打包 beautiful-mermaid 离线包失败:', bmBuild.logs);
+    process.exit(1);
+  }
+
+  const outPath = join(mmdDir, 'beautiful-mermaid.js');
+  const rawBundleText = await bmBuild.outputs[0].text();
+  // elk.bundled.js 内置 browserify 壳引用了全局 __require，在 IIFE 顶部安全置空以兼容纯浏览器运行
+  const bundleText = `var __require=typeof __require==="function"?__require:undefined;\n${rawBundleText}`;
+  writeFileSync(outPath, bundleText, 'utf-8');
+  return Buffer.byteLength(bundleText, 'utf-8');
 }
 
 async function buildSourceViewerVendor(): Promise<number> {
@@ -183,9 +326,9 @@ async function buildSourceViewerVendor(): Promise<number> {
 async function buildServer(): Promise<number> {
   const serverEntry = join(MCP_ROOT, 'src', 'mcp-server.ts');
   const serverBuild = await Bun.build({
-    entrypoints: [serverEntry],
+    entrypoints: [serverEntry, join(MCP_ROOT, 'src', 'tasks.ts')],
     outdir: DIST_DIR,
-    naming: 'mcp-server.mjs',
+    naming: '[name].mjs',
     target: 'node',
     format: 'esm',
   });
@@ -214,13 +357,21 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const [uiBytes, cm6Bytes, serverBytes] = await Promise.all([
+  const [uiInfo, hljsBytes, bmBytes, cm6Bytes, serverBytes] = await Promise.all([
     buildUi(),
+    buildHljsVendor(),
+    buildBeautifulMermaidVendor(),
     buildSourceViewerVendor(),
     buildServer(),
   ]);
   console.error(
-    `构建成功: dist/ui.html (${(uiBytes / 1024).toFixed(2)} KB), dist/vendor/cm6/source-viewer.js (${(cm6Bytes / 1024).toFixed(2)} KB), dist/mcp-server.mjs (${(serverBytes / 1024).toFixed(2)} KB), vendor ${vendorCount} 项`
+    `构建成功: dist/ui.html (${(uiInfo.shellBytes / 1024).toFixed(2)} KB), ` +
+      `app/${uiInfo.cssFile} (${(uiInfo.cssBytes / 1024).toFixed(2)} KB), ` +
+      `app/${uiInfo.jsFile} (${(uiInfo.jsBytes / 1024).toFixed(2)} KB), ` +
+      `hljs-bundle.js (${(hljsBytes / 1024).toFixed(2)} KB), ` +
+      `beautiful-mermaid.js (${(bmBytes / 1024).toFixed(2)} KB), ` +
+      `source-viewer.js (${(cm6Bytes / 1024).toFixed(2)} KB), ` +
+      `mcp-server.mjs (${(serverBytes / 1024).toFixed(2)} KB), vendor ${vendorCount} 项`
   );
 }
 

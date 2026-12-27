@@ -215,6 +215,7 @@ describe('vault-scanner Vault 识别、目录树与 URI', () => {
     const fp = computeDocumentFingerprint(note);
     expect(fp.exists).toBe(true);
     expect(fp.size).toBeGreaterThan(0);
+    expect(computeDocumentFingerprint(note)).toBe(fp);
     expect(fp.fingerprint).toContain(`:${fp.size}:`);
 
     const content = readFileSync(note);

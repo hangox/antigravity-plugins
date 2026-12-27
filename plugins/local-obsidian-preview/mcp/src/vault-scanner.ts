@@ -1,3 +1,6 @@
+import { IndexCache } from '../../../../shared/collections';
+import { DirectoryScan } from '../../../../shared/directory-scan';
+import { lookupByName } from '../../../../shared/reverse-index';
 /**
  * Obsidian Vault 识别、安全路径边界校验、高速懒加载目录树、全库搜索、WikiLink/附件解析与多层文件反查模块
  * - 严禁向 stdout 输出日志，统一使用 console.error（stderr）
@@ -16,7 +19,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
+import { realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -596,6 +599,7 @@ export interface DocumentFingerprintResult {
   fingerprint: string;
 }
 
+const fingerprints = new Map<string, { key: string; result: DocumentFingerprintResult }>();
 export function computeDocumentFingerprint(absFilePath: string): DocumentFingerprintResult {
   if (!isPathAllowed(absFilePath)) {
     return { exists: false, size: 0, mtimeMs: 0, fingerprint: 'forbidden' };
@@ -605,6 +609,9 @@ export function computeDocumentFingerprint(absFilePath: string): DocumentFingerp
     if (!st.isFile()) {
       return { exists: false, size: 0, mtimeMs: 0, fingerprint: 'missing' };
     }
+    const key = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+    const cached = fingerprints.get(absFilePath);
+    if (cached?.key === key) return cached.result;
     const hash = createHash('sha256');
     if (st.size <= MAX_HASH_FULL_BYTES) {
       hash.update(readFileSync(absFilePath));
@@ -624,12 +631,14 @@ export function computeDocumentFingerprint(absFilePath: string): DocumentFingerp
       }
     }
     const shortHash = hash.digest('hex').slice(0, 16);
-    return {
+    const result = {
       exists: true,
       size: st.size,
       mtimeMs: st.mtimeMs,
       fingerprint: `${Math.round(st.mtimeMs)}:${st.size}:${shortHash}`,
     };
+    setBoundedMapEntry(fingerprints, absFilePath, { key, result }, 256);
+    return result;
   } catch {
     return { exists: false, size: 0, mtimeMs: 0, fingerprint: 'missing' };
   }
@@ -733,33 +742,6 @@ function compareTreeNodes(a: VaultTreeNode, b: VaultTreeNode): number {
 }
 
 /** 快速判断目录是否包含至少一个非噪声可见项（不递归，毫秒级） */
-function directoryHasVisibleChild(dirPath: string, scope: TreeScope): boolean {
-  let entries;
-  try {
-    entries = readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    if (IGNORED_FILE_NAMES.has(entry.name)) continue;
-    if (entry.isDirectory()) {
-      if (entry.name.startsWith('.') || IGNORED_DIR_NAMES.has(entry.name)) continue;
-      return true;
-    }
-    if (entry.isFile()) {
-      if (matchesTreeScope(classifyFileKind(entry.name), scope)) {
-        return true;
-      }
-      continue;
-    }
-    if (entry.isSymbolicLink()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** 规范化并校验 Vault 内相对目录路径（防 ../ 穿越） */
 function normalizeSafeRelDir(relDir: string): string | null {
   const trimmed = relDir.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!trimmed || trimmed === '.') {
@@ -799,7 +781,7 @@ export function listVaultDirectory(
     if (!statSync(targetDir).isDirectory()) {
       return { vaultRoot: absRoot, relDir: safeRelDir, entries: [], truncated: false };
     }
-    rawEntries = readdirSync(targetDir, { withFileTypes: true });
+    rawEntries = new DirectoryScan().read(targetDir);
   } catch {
     return { vaultRoot: absRoot, relDir: safeRelDir, entries: [], truncated: false };
   }
@@ -850,7 +832,8 @@ export function listVaultDirectory(
         relPath: entryRelPath,
         isDir: true,
         fileKind: undefined,
-        hasChildren: directoryHasVisibleChild(entryPath, scope),
+        // 首次展开才检查子项，避免为每个箭头同步枚举一层目录。
+        hasChildren: true,
         loaded: false,
       });
     } else if (isFile) {
@@ -1123,8 +1106,8 @@ interface VaultIndexCacheEntry {
 }
 
 const MAX_VAULT_INDEX_ROOTS = 16;
-const markdownIndexCache = new Map<string, VaultIndexCacheEntry>();
-const allFileIndexCache = new Map<string, VaultIndexCacheEntry>();
+const markdownIndexCache = new IndexCache<VaultIndexCacheEntry>(60_000, entry => entry.files.length);
+const allFileIndexCache = new IndexCache<VaultIndexCacheEntry>(100_000, entry => entry.files.length);
 const warmingVaults = new Set<string>();
 
 /** 清理指定 Vault 的全部索引缓存 */
@@ -1170,24 +1153,23 @@ export async function warmVaultIndexAsync(vaultRoot: string): Promise<void> {
     const mdFiles: IndexedVaultFile[] = [];
     const allFiles: IndexedVaultFile[] = [];
     const visitedSymlinkDirs = new Set<string>([realRoot]);
+    const scan = new DirectoryScan();
     const queue: Array<{ dirPath: string; relPrefix: string; depth: number }> = [
       { dirPath: realRoot, relPrefix: '', depth: 0 },
     ];
     let processedDirs = 0;
 
-    while (queue.length > 0 && allFiles.length < MAX_ALL_INDEX_FILES) {
-      const current = queue.shift()!;
+    let cursor = 0;
+    while (!scan.exhausted && cursor < queue.length && allFiles.length < MAX_ALL_INDEX_FILES) {
+      const current = queue[cursor++];
+      if (cursor >= 2048 && cursor * 2 >= queue.length) {
+        queue.splice(0, cursor);
+        cursor = 0;
+      }
       if (current.depth > MAX_INDEX_DEPTH) {
         continue;
       }
-      let entries;
-      try {
-        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dirPath)) {
         if (allFiles.length >= MAX_ALL_INDEX_FILES) {
           break;
         }
@@ -1283,19 +1265,13 @@ function buildVaultIndex(
   const realRoot = resolveRealPathSafely(absRoot);
   const files: IndexedVaultFile[] = [];
   const visitedSymlinkDirs = new Set<string>([realRoot]);
+  const scan = new DirectoryScan();
 
   const walk = (dirPath: string, relPrefix: string, depth: number): void => {
     if (depth > MAX_INDEX_DEPTH || files.length >= options.maxFiles) {
       return;
     }
-    let entries;
-    try {
-      entries = readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
+    for (const entry of scan.read(dirPath)) {
       if (files.length >= options.maxFiles) {
         break;
       }
@@ -1577,12 +1553,25 @@ export function parseRawLinkSyntax(rawLink: string): ParsedRawLink {
  * - 返回 `fileKind`、`assetUrl`、`fileUri` 供前端跨插件联动与降级播放
  * - 严格阻断越过 Vault 根目录或敏感路径的 `../` 目录穿越攻击
  */
+export function openMarkdown(path: string, root: string, maxBytes: number) {
+  const content = readMarkdownFileSafely(path, maxBytes);
+  return { content, doc: buildMarkdownDocRecord(path, root, content) };
+}
+
+export function resolveLinks(links: string[], sourceFilePath: string, vaultRoot: string) {
+  const context: { dirs?: string[] } = {};
+  return links.map(link => {
+    const hit = resolveWikiOrRelativeLink({ link, sourceFilePath, vaultRoot }, context);
+    return hit.isAsset && hit.targetPath ? hit.targetPath : null;
+  });
+}
+
 export function resolveWikiOrRelativeLink(params: {
   link: string;
   sourceFilePath: string;
   vaultRoot: string;
   buildAssetUrl?: (absPath: string) => string;
-}): ResolvedLinkResult {
+}, context: { dirs?: string[] } = {}): ResolvedLinkResult {
   const { link, sourceFilePath, vaultRoot, buildAssetUrl } = params;
   const absVaultRoot = resolve(vaultRoot);
   const absSource = resolve(sourceFilePath);
@@ -1695,30 +1684,21 @@ export function resolveWikiOrRelativeLink(params: {
   // 3. 在同级常见附件子目录探测（如 assets/、images/、*-assets/）
   const targetBase = basename(target);
   try {
-    const siblings = readdirSync(sourceDir, { withFileTypes: true });
-    for (const entry of siblings) {
-      if (!entry.isDirectory() || IGNORED_DIR_NAMES.has(entry.name)) {
-        continue;
-      }
-      if (
-        entry.name === 'assets' ||
-        entry.name === 'images' ||
-        entry.name === 'img' ||
-        entry.name === 'media' ||
-        entry.name === 'attachments' ||
-        entry.name.endsWith('-assets')
-      ) {
-        const probe = checkSafeVaultFile(join(sourceDir, entry.name, target));
+    const dirs = context.dirs ??= readdirSync(sourceDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && !IGNORED_DIR_NAMES.has(entry.name) &&
+        (['assets','images','img','media','attachments'].includes(entry.name) || entry.name.endsWith('-assets')))
+      .map(entry => entry.name);
+    for (const name of dirs) {
+        const probe = checkSafeVaultFile(join(sourceDir, name, target));
         if (probe) {
           return normalizeForResult(probe);
         }
         if (targetBase !== target) {
-          const probeBase = checkSafeVaultFile(join(sourceDir, entry.name, targetBase));
+          const probeBase = checkSafeVaultFile(join(sourceDir, name, targetBase));
           if (probeBase) {
             return normalizeForResult(probeBase);
           }
         }
-      }
     }
   } catch {
     // 忽略目录列举失败
@@ -1738,7 +1718,8 @@ export function resolveWikiOrRelativeLink(params: {
       ? getMarkdownFileIndex(absVaultRoot)
       : getAllFileIndex(absVaultRoot);
 
-  const searchInIndex = (list: IndexedVaultFile[]): ResolvedLinkResult | null => {
+  const searchInIndex = (files: IndexedVaultFile[]): ResolvedLinkResult | null => {
+    const list = lookupByName(files, hasExt ? normBase : normStem);
     const exactRelMatches = list.filter((item) => {
       const relNoExt = item.isMarkdown ? stripMarkdownExt(item.relLower) : item.relLower;
       return item.relLower === normTarget || (!hasExt && item.isMarkdown && relNoExt === normTargetNoExt);

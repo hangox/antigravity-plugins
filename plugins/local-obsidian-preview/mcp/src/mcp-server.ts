@@ -1,3 +1,5 @@
+import { Background } from '../../../../shared/background';
+import type { tasks } from './tasks';
 /**
  * 反重力 Obsidian 预览 (Local Obsidian Preview) MCP Server
  * - 通过 stdio 提供 MCP 工具与 ui://local-obsidian-preview/app.html 视图资源
@@ -27,7 +29,13 @@ import {
   type AssetHttpHandle,
 } from './asset-http';
 import { copyImageFromInput } from './clipboard-image';
-import { performExternalOpen } from './external-open';
+import { handoffToLocalMediaPreview, listOpenWithApps, performExternalOpen } from './external-open';
+import {
+  applyProgressPatch,
+  loadMediaSession,
+  loadReadingProgress,
+  loadSharedMediaProgress,
+} from './progress-store';
 import { installProcessLifecycleGuard } from '../../../../shared/lifecycle-guard';
 import {
   SUPPORTED_MARKDOWN_EXTENSIONS,
@@ -39,16 +47,20 @@ import {
   type GetVaultTreeResult,
   type ListDirInput,
   type ListDirResult,
+  type HandoffMediaPluginInput,
+  type ListOpenAppsInput,
   type OpenDocumentInput,
   type OpenExternalInput,
   type OpenExternalResult,
   type OpenFileInput,
   type PersistedState,
+  type ProgressBeaconPayload,
   type ReadEmbedInput,
   type ReadEmbedResult,
   type ResolveFileByContentInput,
   type ResolveFileByContentResult,
   type ResolveLinkInput,
+  type RestoredMediaSession,
   type SearchFilesInput,
   type SearchFilesResult,
   type StatDocumentInput,
@@ -58,36 +70,23 @@ import {
   type UpdateStateInput,
 } from './types';
 import {
-  buildInitialLazyTree,
-  buildMarkdownDocRecord,
   buildObsidianUri,
   classifyFileKind,
-  computeDocumentFingerprint,
   detectVaultRoot,
   extractDocumentTitle,
-  findMarkdownCandidatesInBrainDir,
-  findMarkdownCandidatesInRoots,
   findMarkdownCandidatesViaSpotlight,
-  invalidateVaultIndex,
   isMarkdownFilename,
   isOverlyBroadMountRoot,
   isPathAllowed,
   isPathInsideRoot,
   isSameFilename,
-  listVaultDirectory,
-  pickDefaultMarkdownFromIndex,
-  readMarkdownFileSafely,
   resolveInputPath,
   resolveRealPathSafely,
-  resolveWikiOrRelativeLink,
-  searchVaultFiles,
   toPosixRelativePath,
-  verifyFileContentMatches,
-  warmVaultIndexAsync,
 } from './vault-scanner';
 
 const SERVER_NAME = 'local-obsidian-preview';
-const SERVER_VERSION = '1.3.1';
+const SERVER_VERSION = '1.4.0';
 const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 const MAX_EMBED_BYTES = 512 * 1024;
 const MAX_CONTENT_MATCH_BYTES = 10 * 1024 * 1024;
@@ -195,6 +194,7 @@ function extractHeadingSection(content: string, targetHeading: string): string {
 export interface MarkdownServerOptions {
   dataDir?: string;
   brainDir?: string;
+  mediaPluginDataDir?: string;
   uiHtmlPath?: string;
   vendorDir?: string;
   assetPort?: number;
@@ -213,6 +213,7 @@ export interface MarkdownMcpRuntime {
 export async function createMarkdownServer(
   options: MarkdownServerOptions = {}
 ): Promise<MarkdownMcpRuntime> {
+  const background = new Background<typeof tasks>(import.meta.url);
   const dataDir =
     options.dataDir ??
     join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'local-obsidian-preview');
@@ -225,20 +226,98 @@ export async function createMarkdownServer(
   const openExternal = options.openExternalFn ?? performExternalOpen;
   const copyImage = options.copyImageFn ?? copyImageFromInput;
 
+  const standaloneRpcMap = new Map<
+    string,
+    {
+      schema: z.ZodTypeAny;
+      handler: (args: any) => Promise<{ content?: unknown[]; structuredContent?: Record<string, unknown> }>;
+    }
+  >();
+
+  let cachedUiHtml: { path: string; mtimeMs: number; size: number; html: string } | null = null;
+
+  /** 读取并缓存 dist/ui.html 模板，动态注入本地 HTTP 服务 origin 与可选独立模式启动参数 */
+  function renderUiShellHtml(renderOpts?: {
+    standalone?: { initialFile?: string; token: string };
+  }): string {
+    if (!existsSync(uiHtmlPath)) {
+      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
+    }
+    const st = statSync(uiHtmlPath);
+    if (
+      !cachedUiHtml ||
+      cachedUiHtml.path !== uiHtmlPath ||
+      cachedUiHtml.mtimeMs !== st.mtimeMs ||
+      cachedUiHtml.size !== st.size
+    ) {
+      cachedUiHtml = {
+        path: uiHtmlPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        html: readFileSync(uiHtmlPath, 'utf-8'),
+      };
+    }
+    let html = cachedUiHtml.html.replaceAll('__LMP_ASSET_ORIGIN__', assetHttp.origin);
+    if (renderOpts?.standalone) {
+      const bootPayload = {
+        origin: assetHttp.origin,
+        token: renderOpts.standalone.token,
+        ...(renderOpts.standalone.initialFile ? { initialFile: renderOpts.standalone.initialFile } : {}),
+      };
+      const safeJson = JSON.stringify(bootPayload).replace(/</g, '\\u003c');
+      const bootScript = `<script>window.__LOP_STANDALONE__ = ${safeJson};</script>\n`;
+      if (html.includes('</head>')) {
+        html = html.replace('</head>', () => `${bootScript}</head>`);
+      } else {
+        html = `${bootScript}${html}`;
+      }
+    }
+    return html;
+  }
+
+  /** 注册同时供 MCP 客户端与独立常驻窗口 /api/rpc 复用的工具（零重复实现） */
+  function registerSharedTool(
+    name: string,
+    config: Omit<Parameters<typeof registerAppTool>[2], 'inputSchema'> & {
+      inputSchema?: z.ZodTypeAny | Record<string, z.ZodTypeAny>;
+    },
+    handler: (args: any) => Promise<any>
+  ): void {
+    registerAppTool(server, name, config as Parameters<typeof registerAppTool>[2], handler);
+    const rawSchema = config.inputSchema;
+    const schema = rawSchema instanceof z.ZodType ? rawSchema : z.object((rawSchema ?? {}) as z.ZodRawShape);
+    standaloneRpcMap.set(name, { schema, handler });
+  }
+
   const assetHttp = await startAssetHttpServer({
     port: options.assetPort ?? 0,
     vendorDir: options.vendorDir,
+    onProgressBeacon: (payload) => {
+      applyProgressPatch(payload, {
+        dataDir,
+        mediaPluginDataDir: options.mediaPluginDataDir,
+      });
+    },
+    renderStandaloneHtml: ({ file, token }) =>
+      renderUiShellHtml({ standalone: { initialFile: file, token } }),
+    onStandaloneRpc: async (name, args) => {
+      const entry = standaloneRpcMap.get(name);
+      if (!entry) {
+        throw new Error(`工具 ${name} 不在允许的独立窗口 RPC 白名单中`);
+      }
+      const parsed = entry.schema.parse(args ?? {});
+      return await entry.handler(parsed);
+    },
   });
 
   const state: PersistedState = loadPersistedState(statePath);
-  let cachedUiHtml: { path: string; mtimeMs: number; size: number; html: string } | null = null;
 
   /** 静默调度异步双索引预热（不阻塞当前 RPC 响应） */
   function scheduleWarmIndex(vaultRoot: string): void {
     if (!vaultRoot || isOverlyBroadMountRoot(vaultRoot)) return;
     if (brainDir && isPathInsideRoot(vaultRoot, brainDir)) return;
     setImmediate(() => {
-      void warmVaultIndexAsync(vaultRoot);
+      void background.run('warmVaultIndexAsync', vaultRoot).catch(() => {});
     });
   }
 
@@ -364,17 +443,19 @@ export async function createMarkdownServer(
       throw new Error(`无法挂载 Vault 根目录：${detected.vaultRoot}`);
     }
 
-    const content = readMarkdownFileSafely(absFile, MAX_DOCUMENT_BYTES);
-    const doc = buildMarkdownDocRecord(absFile, detected.vaultRoot, content);
+    const { content, doc } = await background.run('openMarkdown', absFile, detected.vaultRoot, MAX_DOCUMENT_BYTES);
     if (!doc) {
       throw new Error(`无法构建文档元数据：${absFile}`);
     }
 
     const activeScope: TreeScope = params.scope ?? state.treeScope ?? 'all';
-    const vaultTree =
-      params.includeTree === false
-        ? []
-        : buildInitialLazyTree(detected.vaultRoot, doc.relPath, activeScope);
+    const shouldLoadTree =
+      params.includeTree === true ||
+      (params.includeTree !== false && state.sidebarMode === 'docked' && state.sidebarOpen);
+    const vaultTree = shouldLoadTree
+      ? await background.run('buildInitialLazyTree', detected.vaultRoot, doc.relPath, activeScope)
+      : [];
+    const vaultTreeDeferred = !shouldLoadTree && params.includeTree !== false;
     const resolveAssetPrefixUrl = `${assetHttp.origin}${assetHttp.registry.buildVaultPrefixPath(mount.mountId)}`;
 
     if (params.remember !== false) {
@@ -396,10 +477,39 @@ export async function createMarkdownServer(
       doc,
       content,
       vaultTree,
+      vaultTreeDeferred,
       state,
       resolveAssetPrefixUrl,
       obsidianUri: doc.obsidianUri,
       mode: params.mode,
+      readingProgress: loadReadingProgress(absFile, dataDir),
+      mediaSession: buildRestoredMediaSession(detected.vaultRoot),
+    };
+  }
+
+  /** 构建带可访问 assetUrl 的悬浮小窗与默认播放偏好恢复载荷 */
+  function buildRestoredMediaSession(vaultRoot: string): RestoredMediaSession {
+    const session = loadMediaSession(dataDir);
+    if (!session.miniPlayer || !session.miniPlayer.active) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const mp = session.miniPlayer;
+    if (!isPathAllowed(mp.filePath) || !existsSync(mp.filePath)) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const assetUrl = buildAssetHttpUrl(mp.filePath, vaultRoot);
+    if (!assetUrl) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const sharedSec = loadSharedMediaProgress(mp.filePath, options.mediaPluginDataDir);
+    const currentTimeSec = sharedSec > 0 ? sharedSec : mp.currentTimeSec;
+    return {
+      pref: session.pref,
+      miniPlayer: {
+        ...mp,
+        currentTimeSec,
+        assetUrl,
+      },
     };
   }
 
@@ -444,29 +554,13 @@ export async function createMarkdownServer(
       _meta: { ui: uiResourceMeta },
     } as Parameters<typeof registerAppResource>[3],
     async () => {
-      if (!existsSync(uiHtmlPath)) {
-        throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
-      }
-      const st = statSync(uiHtmlPath);
-      if (
-        !cachedUiHtml ||
-        cachedUiHtml.path !== uiHtmlPath ||
-        cachedUiHtml.mtimeMs !== st.mtimeMs ||
-        cachedUiHtml.size !== st.size
-      ) {
-        cachedUiHtml = {
-          path: uiHtmlPath,
-          mtimeMs: st.mtimeMs,
-          size: st.size,
-          html: readFileSync(uiHtmlPath, 'utf-8'),
-        };
-      }
+      const shellHtml = renderUiShellHtml();
       return {
         contents: [
           {
             uri: UI_RESOURCE_URI,
             mimeType: RESOURCE_MIME_TYPE,
-            text: cachedUiHtml.html,
+            text: shellHtml,
             _meta: { ui: uiResourceMeta },
           },
         ],
@@ -528,9 +622,8 @@ export async function createMarkdownServer(
     }
   );
 
-  // 3. 注册主入口工具 preview_obsidian（aux_pane + global）
-  registerAppTool(
-    server,
+  // 3. 注册主入口工具 preview_obsidian（aux_pane + global，亦供独立常驻窗口无参初始化）
+  registerSharedTool(
     'preview_obsidian',
     {
       title: 'Local Obsidian Preview',
@@ -571,7 +664,7 @@ export async function createMarkdownServer(
         const st = statSync(resolved);
         if (st.isDirectory()) {
           explicitVaultRoot = resolved;
-          const picked = pickDefaultMarkdownFromIndex(resolved, []);
+          const picked = await background.run('pickDefaultMarkdownFromIndex', resolved, []);
           if (!picked) {
             throw new Error(`目录中未找到 Markdown 文档：${resolved}`);
           }
@@ -586,7 +679,7 @@ export async function createMarkdownServer(
         }
         if (!targetFile) {
           for (const root of knownRoots) {
-            const picked = pickDefaultMarkdownFromIndex(root, state.recentFiles);
+            const picked = await background.run('pickDefaultMarkdownFromIndex', root, state.recentFiles);
             if (picked) {
               targetFile = picked;
               explicitVaultRoot = root;
@@ -621,7 +714,7 @@ export async function createMarkdownServer(
             obsidianUri: '',
           },
           content: '',
-          vaultTree: buildInitialLazyTree(fallbackVault.vaultRoot, '', state.treeScope ?? 'all'),
+          vaultTree: await background.run('buildInitialLazyTree', fallbackVault.vaultRoot, '', state.treeScope ?? 'all'),
           state,
           resolveAssetPrefixUrl: prefixUrl,
           obsidianUri: '',
@@ -680,10 +773,10 @@ export async function createMarkdownServer(
       const knownRoots = await collectKnownRoots();
       const checkedRealPaths = new Set<string>();
 
-      const tryMatch = (
+      const tryMatch = async (
         candidatePath: string,
         matchedBy: NonNullable<ResolveFileByContentResult['matchedBy']>
-      ): ResolveFileByContentResult | null => {
+      ): Promise<ResolveFileByContentResult | null> => {
         const absCandidate = resolve(candidatePath);
         const realKey = resolveRealPathSafely(absCandidate);
         if (checkedRealPaths.has(realKey)) {
@@ -691,7 +784,7 @@ export async function createMarkdownServer(
         }
         checkedRealPaths.add(realKey);
 
-        if (!verifyFileContentMatches(absCandidate, targetSize, targetHash)) {
+        if (!await background.run('verifyFileContentMatches', absCandidate, targetSize, targetHash)) {
           return null;
         }
         const detected = detectVaultRoot(absCandidate, knownRoots, brainDir);
@@ -713,7 +806,6 @@ export async function createMarkdownServer(
               vaultRoot: hit.vaultRoot,
               mode: 'file_viewer',
               remember: true,
-              includeTree: true,
             });
           } catch (err) {
             console.error('[local-obsidian-preview] includeDocument 构建失败:', err);
@@ -729,15 +821,15 @@ export async function createMarkdownServer(
       if (args.resourceUri?.trim()) {
         const uriPath = resolveInputPath(args.resourceUri);
         if (uriPath && isMarkdownFilename(uriPath)) {
-          const hit = tryMatch(uriPath, 'roots');
+          const hit = await tryMatch(uriPath, 'roots');
           if (hit) return await finish(hit);
         }
       }
 
       // 第 1 层：工作区 knownRoots（高速独立 Markdown 索引）
-      const rootCandidates = findMarkdownCandidatesInRoots(knownRoots, targetName, targetSize);
+      const rootCandidates = await background.run('findMarkdownCandidatesInRoots', knownRoots, targetName, targetSize);
       for (const candidate of rootCandidates) {
-        const hit = tryMatch(candidate, 'roots');
+        const hit = await tryMatch(candidate, 'roots');
         if (hit) return await finish(hit);
       }
 
@@ -747,7 +839,7 @@ export async function createMarkdownServer(
       );
       for (const recentFile of recentList) {
         if (isSameFilename(basename(recentFile), targetName)) {
-          const hit = tryMatch(recentFile, 'recent');
+          const hit = await tryMatch(recentFile, 'recent');
           if (hit) return await finish(hit);
         }
       }
@@ -756,7 +848,7 @@ export async function createMarkdownServer(
         const dir = dirname(recentFile);
         if (!dir || checkedDirs.has(dir)) continue;
         checkedDirs.add(dir);
-        const hit = tryMatch(join(dir, targetName), 'recent');
+        const hit = await tryMatch(join(dir, targetName), 'recent');
         if (hit) return await finish(hit);
       }
 
@@ -764,18 +856,56 @@ export async function createMarkdownServer(
       if (enableSpotlight) {
         const spotlightCandidates = await findMarkdownCandidatesViaSpotlight(targetName, targetSize);
         for (const candidate of spotlightCandidates) {
-          const hit = tryMatch(candidate, 'spotlight');
+          const hit = await tryMatch(candidate, 'spotlight');
           if (hit) return await finish(hit);
         }
       }
 
       // 第 4 层：~/.gemini/antigravity/brain 对话产物目录
       if (brainDir) {
-        const brainCandidates = findMarkdownCandidatesInBrainDir(brainDir, targetName, targetSize);
+        const brainCandidates = await background.run('findMarkdownCandidatesInBrainDir', brainDir, targetName, targetSize);
         for (const candidate of brainCandidates) {
-          const hit = tryMatch(candidate, 'brain');
+          const hit = await tryMatch(candidate, 'brain');
           if (hit) return await finish(hit);
         }
+      }
+
+      // 第 5 层：唯一同名兜底（文件刚被其他会话编辑导致字节数/哈希与宿主快照相差时，仅在全局唯一命中 1 个同名文件时自动自愈）
+      const uniqueNameMap = new Map<string, string>();
+      const registerUnique = (candidatePath: string) => {
+        if (!candidatePath || !isMarkdownFilename(candidatePath) || !isPathAllowed(candidatePath) || !existsSync(candidatePath)) {
+          return;
+        }
+        try {
+          if (!statSync(candidatePath).isFile()) return;
+          if (!isSameFilename(basename(candidatePath), targetName)) return;
+          const realKey = resolveRealPathSafely(candidatePath);
+          if (!uniqueNameMap.has(realKey)) {
+            uniqueNameMap.set(realKey, resolve(candidatePath));
+          }
+        } catch {
+          // 忽略不可访问文件
+        }
+      };
+
+      for (const recentFile of recentList) {
+        registerUnique(recentFile);
+      }
+      const nameOnlyCandidates = await background.run('findMarkdownCandidatesInRoots', knownRoots, targetName);
+      for (const candidate of nameOnlyCandidates) {
+        registerUnique(candidate);
+      }
+      if (uniqueNameMap.size === 1) {
+        const [onlyPath] = [...uniqueNameMap.values()];
+        const detected = detectVaultRoot(onlyPath, knownRoots, brainDir);
+        return await finish({
+          found: true,
+          filePath: onlyPath,
+          vaultRoot: detected.vaultRoot,
+          vaultName: detected.vaultName,
+          hasObsidianConfig: detected.hasObsidianConfig,
+          matchedBy: 'unique_name',
+        });
       }
 
       return {
@@ -785,8 +915,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_open_document',
     {
       title: 'Open Markdown Document',
@@ -813,8 +942,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_open_file',
     {
       title: 'Open Any Vault File',
@@ -882,6 +1010,7 @@ export async function createMarkdownServer(
         }
       }
 
+      const isAv = fileKind === 'video' || fileKind === 'audio';
       const payload: UniversalFilePayload = {
         assetOrigin: assetHttp.origin,
         vaultRoot: detected.vaultRoot,
@@ -899,6 +1028,8 @@ export async function createMarkdownServer(
         obsidianUri: buildObsidianUri(detected.vaultRoot, absFile),
         textContent,
         textTruncated,
+        savedProgressSec: isAv ? loadSharedMediaProgress(absFile, options.mediaPluginDataDir) : undefined,
+        mediaPref: isAv ? loadMediaSession(dataDir).pref : undefined,
       };
       return {
         content: [{ type: 'text', text: `file:${absFile} (${fileKind})` }],
@@ -907,8 +1038,37 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  async function linkContext(args: { sourceFilePath: string; vaultRoot?: string }) {
+      const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
+      const absSource = resolveInputPath(args.sourceFilePath) ?? resolve(args.sourceFilePath);
+      const vaultRoot = args.vaultRoot?.trim()
+        ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot
+        : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
+
+    return { absSource, vaultRoot };
+  }
+
+  registerSharedTool(
+    'app_resolve_links',
+    {
+      title: '批量解析嵌入附件',
+      description: '同一篇文档的短文件名附件按输入顺序返回地址',
+      inputSchema: z.object({
+        links: z.array(z.string().max(4096)).min(1).max(128),
+        sourceFilePath: z.string(),
+        vaultRoot: z.string().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args: { links: string[]; sourceFilePath: string; vaultRoot?: string }) => {
+      const { absSource, vaultRoot } = await linkContext(args);
+      const paths = await background.run('resolveLinks', args.links, absSource, vaultRoot);
+      const urls = paths.map(path => path ? buildAssetHttpUrl(path, vaultRoot) : null);
+      return { content: [{ type: 'text' as const, text: '附件解析完成' }], structuredContent: { urls } };
+    }
+  );
+
+  registerSharedTool(
     'app_resolve_link',
     {
       title: 'Resolve WikiLink Or Relative Link',
@@ -921,18 +1081,14 @@ export async function createMarkdownServer(
       _meta: APP_ONLY_META,
     },
     async (args: ResolveLinkInput) => {
-      const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-      const absSource = resolveInputPath(args.sourceFilePath) ?? resolve(args.sourceFilePath);
-      const vaultRoot = args.vaultRoot?.trim()
-        ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot
-        : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
+      const { absSource, vaultRoot } = await linkContext(args);
 
-      const resolved = resolveWikiOrRelativeLink({
+      const resolved = await background.run('resolveWikiOrRelativeLink', {
         link: args.link,
         sourceFilePath: absSource,
         vaultRoot,
-        buildAssetUrl: (absAsset) => buildAssetHttpUrl(absAsset, vaultRoot),
       });
+      if (resolved.isAsset && resolved.targetPath) resolved.assetUrl = buildAssetHttpUrl(resolved.targetPath, vaultRoot);
 
       return {
         content: [{ type: 'text', text: resolved.found ? `resolved:${resolved.targetPath}` : 'not_found' }],
@@ -941,8 +1097,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_read_embed',
     {
       title: 'Read Embedded Note',
@@ -956,14 +1111,10 @@ export async function createMarkdownServer(
       _meta: APP_ONLY_META,
     },
     async (args: ReadEmbedInput) => {
-      const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-      const absSource = resolveInputPath(args.sourceFilePath) ?? resolve(args.sourceFilePath);
-      const vaultRoot = args.vaultRoot?.trim()
-        ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot
-        : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
+      const { absSource, vaultRoot } = await linkContext(args);
 
       const rawLink = args.heading ? `${args.target}#${args.heading}` : args.target;
-      const resolved = resolveWikiOrRelativeLink({
+      const resolved = await background.run('resolveWikiOrRelativeLink', {
         link: rawLink,
         sourceFilePath: absSource,
         vaultRoot,
@@ -980,7 +1131,7 @@ export async function createMarkdownServer(
         };
       }
 
-      const rawContent = readMarkdownFileSafely(resolved.targetPath, MAX_EMBED_BYTES);
+      const rawContent = await background.run('readMarkdownFileSafely', resolved.targetPath, MAX_EMBED_BYTES);
       const heading = args.heading?.trim() || resolved.heading;
       const finalContent = heading ? extractHeadingSection(rawContent, heading) : rawContent;
       const result: ReadEmbedResult = {
@@ -999,8 +1150,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_stat_document',
     {
       title: 'Stat Markdown Document',
@@ -1018,7 +1168,7 @@ export async function createMarkdownServer(
       if (!isPathAllowed(absFile)) {
         throw new Error('安全限制：禁止探测敏感路径');
       }
-      const fp = computeDocumentFingerprint(absFile);
+      const fp = await background.run('computeDocumentFingerprint', absFile);
       const result: StatDocumentResult = {
         exists: fp.exists,
         fingerprint: fp.fingerprint,
@@ -1032,8 +1182,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_get_vault_tree',
     {
       title: 'Get Vault Tree',
@@ -1054,7 +1203,7 @@ export async function createMarkdownServer(
         : knownRoots[0] || process.cwd();
 
       if (args.refresh) {
-        invalidateVaultIndex(targetRoot);
+        await background.run('invalidateVaultIndex', targetRoot);
       }
 
       const detected = detectVaultRoot(targetRoot, knownRoots, brainDir);
@@ -1066,7 +1215,7 @@ export async function createMarkdownServer(
           activeRel = toPosixRelativePath(detected.vaultRoot, absActive);
         }
       }
-      const vaultTree = buildInitialLazyTree(detected.vaultRoot, activeRel, activeScope);
+      const vaultTree = await background.run('buildInitialLazyTree', detected.vaultRoot, activeRel, activeScope);
       const result: GetVaultTreeResult = {
         vaultRoot: detected.vaultRoot,
         vaultName: detected.vaultName,
@@ -1080,8 +1229,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_list_dir',
     {
       title: 'List Vault Directory',
@@ -1099,7 +1247,7 @@ export async function createMarkdownServer(
         throw new Error(`无效的 Vault 根目录：${args.vaultRoot}`);
       }
       const scope: TreeScope = args.scope ?? state.treeScope ?? 'all';
-      const result: ListDirResult = listVaultDirectory(absVault, args.relDir ?? '', scope);
+      const result: ListDirResult = await background.run('listVaultDirectory', absVault, args.relDir ?? '', scope);
       return {
         content: [{ type: 'text', text: `dir:${result.relDir || '.'} (${result.entries.length})` }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -1107,8 +1255,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_search_files',
     {
       title: 'Search Vault Files',
@@ -1127,7 +1274,7 @@ export async function createMarkdownServer(
         throw new Error(`无效的 Vault 根目录：${args.vaultRoot}`);
       }
       const scope: TreeScope = args.scope ?? state.treeScope ?? 'all';
-      const result: SearchFilesResult = searchVaultFiles(absVault, args.query, scope, args.limit ?? 120);
+      const result: SearchFilesResult = await background.run('searchVaultFiles', absVault, args.query, scope, args.limit ?? 120);
       return {
         content: [{ type: 'text', text: `search:${result.query} (${result.total})` }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -1135,8 +1282,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_update_state',
     {
       title: 'Update Preview Preferences',
@@ -1154,6 +1300,7 @@ export async function createMarkdownServer(
         sidebarMode: z.enum(['floating', 'docked']).optional(),
         sidebarWidth: z.number().min(200).max(520).optional(),
         inlineMediaPreview: z.boolean().optional(),
+        mermaidStyle: z.enum(['beautiful', 'classic', 'handDrawn']).optional(),
         findBarPos: z
           .object({
             right: z.number().min(0).max(10000),
@@ -1201,6 +1348,9 @@ export async function createMarkdownServer(
       if (typeof args.inlineMediaPreview === 'boolean') {
         state.inlineMediaPreview = args.inlineMediaPreview;
       }
+      if (args.mermaidStyle) {
+        state.mermaidStyle = args.mermaidStyle;
+      }
       if (args.findBarPos !== undefined) {
         state.findBarPos = args.findBarPos
           ? {
@@ -1217,8 +1367,7 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_copy_image',
     {
       title: 'Copy Image To Clipboard',
@@ -1242,23 +1391,42 @@ export async function createMarkdownServer(
     }
   );
 
-  registerAppTool(
-    server,
+  registerSharedTool(
     'app_open_external',
     {
       title: 'Open Externally',
-      description: '支持在 Obsidian 打开、在访达显示、用默认应用打开或打开安全外部链接',
+      description: '支持在 Obsidian 打开、在访达显示、用默认/指定本地应用打开、打开独立常驻窗口或安全外部链接',
       inputSchema: z.object({
-        action: z.enum(['obsidian', 'finder', 'default', 'url']),
+        action: z.enum(['obsidian', 'finder', 'default', 'url', 'app', 'standalone']),
         filePath: z.string().optional(),
         url: z.string().optional(),
         vaultRoot: z.string().optional(),
+        appPath: z.string().optional(),
+        bundleId: z.string().optional(),
       }),
       _meta: APP_ONLY_META,
     },
     async (args: OpenExternalInput) => {
       const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-      const result = await openExternal(args, knownRoots);
+      let effectiveArgs: OpenExternalInput = args;
+      if (args.action === 'standalone') {
+        let query = '';
+        if (args.filePath?.trim()) {
+          const absFile = resolveInputPath(args.filePath);
+          if (!absFile) {
+            throw new Error('独立窗口 filePath 必须是合法的本地绝对路径或 file:// URI');
+          }
+          if (!isPathAllowed(absFile)) {
+            throw new Error('安全限制：禁止访问系统敏感目录或凭据文件');
+          }
+          query = `?file=${encodeURIComponent(absFile)}`;
+        }
+        effectiveArgs = {
+          ...args,
+          url: `${assetHttp.origin}/standalone${query}`,
+        };
+      }
+      const result = await openExternal(effectiveArgs, knownRoots);
       return {
         content: [{ type: 'text', text: result.message || 'ok' }],
         structuredContent: result as unknown as Record<string, unknown>,
@@ -1266,7 +1434,131 @@ export async function createMarkdownServer(
     }
   );
 
+  registerSharedTool(
+    'app_list_open_apps',
+    {
+      title: 'List Local Open-With Apps',
+      description: '枚举本机支持打开目标音视频文件的播放器应用列表（默认应用置顶）',
+      inputSchema: z.object({
+        filePath: z.string(),
+        vaultRoot: z.string().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args: ListOpenAppsInput) => {
+      const result = await listOpenWithApps(args.filePath, args.vaultRoot);
+      return {
+        content: [{ type: 'text', text: `apps:${result.apps.length}` }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerSharedTool(
+    'app_handoff_media_plugin',
+    {
+      title: 'Handoff To Local Media Preview',
+      description: '将目标音视频当前播放进度原子同步至反重力影音预览插件（local-media-preview）以便无缝续播',
+      inputSchema: z.object({
+        filePath: z.string(),
+        vaultRoot: z.string().optional(),
+        currentTimeSec: z.number().min(0).max(864000).optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args: HandoffMediaPluginInput) => {
+      const result = handoffToLocalMediaPreview(args, options.mediaPluginDataDir);
+      return {
+        content: [{ type: 'text', text: `handoff:${result.filePath}` }],
+        structuredContent: result as unknown as Record<string, unknown>,
+      };
+    }
+  );
+
+  registerSharedTool(
+    'app_save_progress',
+    {
+      title: 'Save Cross-Session Progress',
+      description: '保存音视频共享播放进度、Markdown 阅读滚动位置与悬浮小窗快照，支持跨会话自动恢复',
+      inputSchema: z.object({
+        media: z
+          .object({
+            filePath: z.string(),
+            currentTimeSec: z.number().min(0).max(864000),
+            durationSec: z.number().min(0).max(864000).optional(),
+          })
+          .optional(),
+        reading: z
+          .object({
+            filePath: z.string(),
+            scrollTop: z.number().min(0),
+            scrollRatio: z.number().min(0).max(1),
+            activeHeadingId: z.string().optional(),
+          })
+          .optional(),
+        session: z
+          .object({
+            pref: z
+              .object({
+                playbackRate: z.number().min(0.5).max(4).optional(),
+                volume: z.number().min(0).max(1).optional(),
+                muted: z.boolean().optional(),
+              })
+              .optional(),
+            miniPlayer: z
+              .object({
+                active: z.boolean(),
+                filePath: z.string(),
+                kind: z.enum(['video', 'audio']),
+                title: z.string(),
+                rawTarget: z.string().optional(),
+                currentTimeSec: z.number().min(0),
+                playbackRate: z.number().min(0.5).max(4),
+                size: z.enum(['s', 'm', 'l']),
+                customPos: z.object({ left: z.number(), top: z.number() }).nullable().optional(),
+                updatedAt: z.number(),
+              })
+              .nullable()
+              .optional(),
+          })
+          .optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args: ProgressBeaconPayload) => {
+      applyProgressPatch(args, {
+        dataDir,
+        mediaPluginDataDir: options.mediaPluginDataDir,
+      });
+      return {
+        content: [{ type: 'text', text: 'saved' }],
+        structuredContent: { ok: true },
+      };
+    }
+  );
+
+  registerSharedTool(
+    'app_get_media_progress',
+    {
+      title: 'Get Shared Media Progress',
+      description: '读取指定音视频在双插件共享账本中的断点秒数及默认播放偏好',
+      inputSchema: z.object({
+        filePath: z.string(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args: { filePath: string }) => {
+      const seconds = loadSharedMediaProgress(args.filePath, options.mediaPluginDataDir);
+      const pref = loadMediaSession(dataDir).pref;
+      return {
+        content: [{ type: 'text', text: `progress:${seconds}` }],
+        structuredContent: { filePath: args.filePath, seconds, pref },
+      };
+    }
+  );
+
   const close = async (): Promise<void> => {
+    background.close();
     cachedUiHtml = null;
     try {
       await server.close();

@@ -87,25 +87,10 @@ function readEnvPositiveInt(key: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-/** 通用有界 Map 写入（FIFO 淘汰最旧条目，防止常驻进程缓存无限增长） */
-export function setBoundedMapEntry<K, V>(
-  map: Map<K, V>,
-  key: K,
-  value: V,
-  maxEntries: number
-): void {
-  if (maxEntries <= 0) return;
-  if (map.has(key)) {
-    map.delete(key);
-  } else {
-    while (map.size >= maxEntries) {
-      const oldestKey = map.keys().next().value;
-      if (oldestKey === undefined) break;
-      map.delete(oldestKey);
-    }
-  }
-  map.set(key, value);
-}
+export { putRecent as setBoundedMapEntry } from './collections';
+
+// 在模块加载时捕获，避免初始化完成前被重新托管。
+const startupParent = process.ppid;
 
 /**
  * 优雅且限时关闭 Node HTTP Server：
@@ -216,7 +201,7 @@ export function installProcessLifecycleGuard(options: LifecycleGuardOptions): ()
     options.allowInitParent ??
     (process.env.AGY_ALLOW_PID1_PARENT === '1' || process.platform !== 'darwin');
 
-  const initialPpid = getPpid();
+  const initialPpid = options.getPpid ? getPpid() : startupParent;
   let shuttingDown = false;
   let disposed = false;
   let parentTimer: ReturnType<typeof setInterval> | null = null;
@@ -236,19 +221,19 @@ export function installProcessLifecycleGuard(options: LifecycleGuardOptions): ()
 
   let restoreTransportOnClose: (() => void) | null = null;
 
-  const detachAllListeners = () => {
+  const detachAllListeners = (final = true) => {
     if (parentTimer) {
       clearInterval(parentTimer);
       parentTimer = null;
     }
-    for (const [sig, handler] of signalHandlers) {
+    if (final) for (const [sig, handler] of signalHandlers) {
       process.off(sig, handler);
     }
-    signalHandlers.clear();
+    if (final) signalHandlers.clear();
     if (watchStdio) {
       removeEventListenerCompat(stdinObj, 'end', onStdinEnd);
       removeEventListenerCompat(stdinObj, 'close', onStdinClose);
-      removeEventListenerCompat(stdoutObj, 'error', onStdoutError);
+      if (final) removeEventListenerCompat(stdoutObj, 'error', onStdoutError);
     }
     if (restoreTransportOnClose) {
       restoreTransportOnClose();
@@ -259,14 +244,20 @@ export function installProcessLifecycleGuard(options: LifecycleGuardOptions): ()
   const triggerShutdown = (reason: string) => {
     if (shuttingDown || disposed) return;
     shuttingDown = true;
-    detachAllListeners();
+    detachAllListeners(false);
 
     console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
 
+    const finish = () => {
+      if (disposed) return;
+      disposed = true;
+      detachAllListeners();
+      exitFn(0);
+    };
     forceExitTimer = setTimeout(() => {
       forceExitTimer = null;
       console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
-      exitFn(0);
+      finish();
     }, Math.max(100, forceExitTimeoutMs));
     forceExitTimer.unref?.();
 
@@ -280,7 +271,7 @@ export function installProcessLifecycleGuard(options: LifecycleGuardOptions): ()
           clearTimeout(forceExitTimer);
           forceExitTimer = null;
         }
-        exitFn(0);
+        finish();
       });
   };
 
@@ -288,7 +279,7 @@ export function installProcessLifecycleGuard(options: LifecycleGuardOptions): ()
   for (const sig of signals) {
     const handler = () => triggerShutdown(`signal:${sig}`);
     signalHandlers.set(sig, handler);
-    process.once(sig, handler);
+    process.on(sig, handler);
   }
 
   // 2. MCP stdio 断连监听（stdin end/close、stdout EPIPE、transport.onclose）

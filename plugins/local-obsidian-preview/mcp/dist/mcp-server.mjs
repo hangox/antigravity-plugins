@@ -6966,6 +6966,99 @@ var require_dist = __commonJS((exports, module) => {
   exports.default = formatsPlugin;
 });
 
+// ../../../shared/background.ts
+import { Worker, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+function serveTasks(tasks) {
+  const port = parentPort;
+  if (!port)
+    return;
+  let tail = Promise.resolve();
+  port.on("message", ({ id, name, args }) => {
+    tail = tail.then(async () => {
+      try {
+        if (!Object.hasOwn(tasks, name))
+          throw new Error("未知后台任务");
+        const value = await tasks[name](...args);
+        port.postMessage({ id, value });
+      } catch (err) {
+        port.postMessage({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  });
+}
+
+class Background {
+  timeout;
+  worker;
+  next = 0;
+  closed = false;
+  idle;
+  pending = new Map;
+  path;
+  constructor(url, timeout = 15000) {
+    this.timeout = timeout;
+    this.path = fileURLToPath(new URL(url.endsWith(".ts") ? "./tasks.ts" : "./tasks.mjs", url));
+  }
+  start() {
+    const worker = new Worker(this.path);
+    this.worker = worker;
+    worker.on("message", (reply) => {
+      if (this.worker !== worker)
+        return;
+      this.pending.get(reply.id)?.(reply);
+      if (!this.pending.size) {
+        worker.unref();
+        this.idle = setTimeout(() => this.stop(worker, "后台线程空闲"), 60000);
+        this.idle.unref?.();
+      }
+    });
+    worker.on("error", (err) => this.stop(worker, String(err)));
+    worker.on("exit", () => this.stop(worker, "后台线程已退出"));
+    return worker;
+  }
+  stop(worker, error) {
+    if (worker !== this.worker)
+      return;
+    this.worker = undefined;
+    clearTimeout(this.idle);
+    for (const [id, finish] of this.pending)
+      finish({ id, error });
+    worker.terminate();
+  }
+  async run(name, ...args) {
+    if (this.closed)
+      throw new Error("后台任务服务已关闭");
+    if (this.pending.size >= 64)
+      throw new Error("后台任务过多，请稍后重试");
+    clearTimeout(this.idle);
+    const worker = this.worker ?? this.start();
+    worker.ref();
+    const id = ++this.next;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.stop(worker, "后台任务超时"), this.timeout);
+      this.pending.set(id, ({ value, error }) => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (error !== undefined)
+          reject(new Error(error));
+        else
+          resolve(value);
+      });
+      try {
+        worker.postMessage({ id, name, args });
+      } catch (err) {
+        this.pending.get(id)?.({ id, error: String(err) });
+      }
+    });
+  }
+  close() {
+    this.closed = true;
+    if (this.worker)
+      this.stop(this.worker, "后台任务服务已关闭");
+  }
+}
+
 // node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
 var L = "text/html;profile=mcp-app";
@@ -34931,15 +35024,79 @@ class StdioServerTransport {
 }
 
 // src/mcp-server.ts
-import { closeSync as closeSync2, existsSync as existsSync5, openSync as openSync2, readFileSync as readFileSync4, readSync as readSync2, statSync as statSync5 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename2, dirname as dirname5, extname as extname4, isAbsolute as isAbsolute2, join as join4, resolve as resolve4 } from "node:path";
-import { fileURLToPath as fileURLToPath3, pathToFileURL as pathToFileURL2 } from "node:url";
+import { closeSync as closeSync2, existsSync as existsSync6, openSync as openSync2, readFileSync as readFileSync6, readSync as readSync2, statSync as statSync6 } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { basename as basename3, dirname as dirname6, extname as extname5, isAbsolute as isAbsolute3, join as join6, resolve as resolve6 } from "node:path";
+import { fileURLToPath as fileURLToPath4, pathToFileURL as pathToFileURL3 } from "node:url";
+
+// ../../../shared/send-file-stream.ts
+import { createReadStream } from "node:fs";
+import { pipeline as pipeline2 } from "node:stream/promises";
+async function sendFileStream(path, res, range) {
+  if (res.destroyed || res.writableEnded)
+    return;
+  try {
+    await pipeline2(createReadStream(path, range), res);
+  } catch (err) {
+    const code = err.code;
+    if (code !== "ERR_STREAM_PREMATURE_CLOSE" && code !== "ECONNRESET") {
+      console.error("静态文件传输异常", err);
+    }
+    if (!res.destroyed)
+      res.destroy();
+  }
+}
+
+// ../../../shared/collections.ts
+var encoded = new WeakMap;
+function putRecent(map3, key, value, limit, evict) {
+  if (limit < 1)
+    return;
+  map3.delete(key);
+  while (map3.size >= limit) {
+    const first = map3.entries().next();
+    if (first.done)
+      break;
+    map3.delete(first.value[0]);
+    evict?.(...first.value);
+  }
+  map3.set(key, value);
+}
+class IndexCache extends Map {
+  limit;
+  count;
+  constructor(limit, count) {
+    super();
+    this.limit = limit;
+    this.count = count;
+  }
+  get(key) {
+    const value = super.get(key);
+    if (value !== undefined) {
+      super.delete(key);
+      super.set(key, value);
+    }
+    return value;
+  }
+  set(key, value) {
+    super.delete(key);
+    super.set(key, value);
+    let total = 0;
+    for (const item of this.values())
+      total += this.count(item);
+    for (const [root, item] of this) {
+      if (total <= this.limit)
+        break;
+      super.delete(root);
+      total -= this.count(item);
+    }
+    return this;
+  }
+}
 
 // src/asset-http.ts
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
-  createReadStream,
   existsSync as existsSync2,
   mkdirSync,
   readFileSync as readFileSync2,
@@ -34949,7 +35106,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { dirname as dirname2, extname as extname2, join as join2, resolve as resolve2 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // ../../../shared/lifecycle-guard.ts
 var DEFAULT_PARENT_CHECK_INTERVAL_MS = 1500;
@@ -34973,21 +35130,7 @@ function readEnvPositiveInt(key, fallback) {
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
-function setBoundedMapEntry(map3, key, value, maxEntries) {
-  if (maxEntries <= 0)
-    return;
-  if (map3.has(key)) {
-    map3.delete(key);
-  } else {
-    while (map3.size >= maxEntries) {
-      const oldestKey = map3.keys().next().value;
-      if (oldestKey === undefined)
-        break;
-      map3.delete(oldestKey);
-    }
-  }
-  map3.set(key, value);
-}
+var startupParent = process.ppid;
 function closeHttpServerGracefully(server, options = {}) {
   const timeoutMs = options.timeoutMs ?? 1500;
   return new Promise((resolvePromise) => {
@@ -35059,7 +35202,7 @@ function installProcessLifecycleGuard(options) {
   const stdinObj = options.stdin ?? process.stdin;
   const stdoutObj = options.stdout ?? process.stdout;
   const allowInitParent = options.allowInitParent ?? (process.env.AGY_ALLOW_PID1_PARENT === "1" || process.platform !== "darwin");
-  const initialPpid = getPpid();
+  const initialPpid = options.getPpid ? getPpid() : startupParent;
   let shuttingDown = false;
   let disposed = false;
   let parentTimer = null;
@@ -35075,19 +35218,22 @@ function installProcessLifecycleGuard(options) {
     }
   };
   let restoreTransportOnClose = null;
-  const detachAllListeners = () => {
+  const detachAllListeners = (final = true) => {
     if (parentTimer) {
       clearInterval(parentTimer);
       parentTimer = null;
     }
-    for (const [sig, handler] of signalHandlers) {
-      process.off(sig, handler);
-    }
-    signalHandlers.clear();
+    if (final)
+      for (const [sig, handler] of signalHandlers) {
+        process.off(sig, handler);
+      }
+    if (final)
+      signalHandlers.clear();
     if (watchStdio) {
       removeEventListenerCompat(stdinObj, "end", onStdinEnd);
       removeEventListenerCompat(stdinObj, "close", onStdinClose);
-      removeEventListenerCompat(stdoutObj, "error", onStdoutError);
+      if (final)
+        removeEventListenerCompat(stdoutObj, "error", onStdoutError);
     }
     if (restoreTransportOnClose) {
       restoreTransportOnClose();
@@ -35098,12 +35244,19 @@ function installProcessLifecycleGuard(options) {
     if (shuttingDown || disposed)
       return;
     shuttingDown = true;
-    detachAllListeners();
+    detachAllListeners(false);
     console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
+    const finish = () => {
+      if (disposed)
+        return;
+      disposed = true;
+      detachAllListeners();
+      exitFn(0);
+    };
     forceExitTimer = setTimeout(() => {
       forceExitTimer = null;
       console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
-      exitFn(0);
+      finish();
     }, Math.max(100, forceExitTimeoutMs));
     forceExitTimer.unref?.();
     Promise.resolve().then(() => onShutdown(reason)).catch((err) => {
@@ -35113,13 +35266,13 @@ function installProcessLifecycleGuard(options) {
         clearTimeout(forceExitTimer);
         forceExitTimer = null;
       }
-      exitFn(0);
+      finish();
     });
   };
   for (const sig of signals) {
     const handler = () => triggerShutdown(`signal:${sig}`);
     signalHandlers.set(sig, handler);
-    process.once(sig, handler);
+    process.on(sig, handler);
   }
   if (watchStdio) {
     stdinObj.once("end", onStdinEnd);
@@ -35191,8 +35344,81 @@ var DEFAULT_PERSISTED_STATE = {
   sidebarMode: "floating",
   sidebarWidth: 280,
   inlineMediaPreview: true,
+  mermaidStyle: "beautiful",
   findBarPos: null
 };
+
+// ../../../shared/directory-scan.ts
+import { opendir } from "node:fs/promises";
+import { opendirSync } from "node:fs";
+
+class DirectoryScan {
+  maxDirs;
+  maxEntries;
+  directories = 0;
+  entries = 0;
+  constructor(maxDirs = 25000, maxEntries = 500000) {
+    this.maxDirs = maxDirs;
+    this.maxEntries = maxEntries;
+  }
+  get exhausted() {
+    return this.directories >= this.maxDirs || this.entries >= this.maxEntries;
+  }
+  async* readAsync(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    try {
+      for await (const entry of await opendir(path, { bufferSize: 128 })) {
+        if (this.entries >= this.maxEntries)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {}
+  }
+  *read(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    let dir;
+    try {
+      dir = opendirSync(path, { bufferSize: 128 });
+      while (this.entries < this.maxEntries) {
+        const entry = dir.readSync();
+        if (!entry)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {} finally {
+      dir?.closeSync();
+    }
+  }
+}
+
+// ../../../shared/reverse-index.ts
+var byList = new WeakMap;
+function lookupByName(list, key) {
+  let index = byList.get(list);
+  if (!index) {
+    index = new Map;
+    const add = (name, item) => {
+      const bucket = index.get(name);
+      if (bucket)
+        bucket.push(item);
+      else
+        index.set(name, [item]);
+    };
+    for (const item of list) {
+      add(item.nameLower, item);
+      if (item.isMarkdown && item.nameLower !== item.stemLower)
+        add(item.stemLower, item);
+    }
+    byList.set(list, index);
+  }
+  return index.get(key) ?? [];
+}
 
 // src/vault-scanner.ts
 import { execFile } from "node:child_process";
@@ -35207,10 +35433,10 @@ import {
   realpathSync,
   statSync
 } from "node:fs";
-import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
+import { realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
 var MARKDOWN_EXT_SET = new Set([".md", ".markdown"]);
@@ -35498,7 +35724,7 @@ function resolveInputPath(rawInput) {
   }
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      const fsPath = fileURLToPath(trimmed);
+      const fsPath = fileURLToPath2(trimmed);
       return isAbsolute(fsPath) ? resolve(fsPath) : null;
     } catch {
       return null;
@@ -35677,6 +35903,7 @@ function detectVaultRoot(absFileOrDir, knownRoots = [], brainDir) {
     hasObsidianConfig: false
   };
 }
+var fingerprints = new Map;
 function computeDocumentFingerprint(absFilePath) {
   if (!isPathAllowed(absFilePath)) {
     return { exists: false, size: 0, mtimeMs: 0, fingerprint: "forbidden" };
@@ -35686,6 +35913,10 @@ function computeDocumentFingerprint(absFilePath) {
     if (!st.isFile()) {
       return { exists: false, size: 0, mtimeMs: 0, fingerprint: "missing" };
     }
+    const key = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":");
+    const cached2 = fingerprints.get(absFilePath);
+    if (cached2?.key === key)
+      return cached2.result;
     const hash2 = createHash("sha256");
     if (st.size <= MAX_HASH_FULL_BYTES) {
       hash2.update(readFileSync(absFilePath));
@@ -35705,12 +35936,14 @@ function computeDocumentFingerprint(absFilePath) {
       }
     }
     const shortHash = hash2.digest("hex").slice(0, 16);
-    return {
+    const result = {
       exists: true,
       size: st.size,
       mtimeMs: st.mtimeMs,
       fingerprint: `${Math.round(st.mtimeMs)}:${st.size}:${shortHash}`
     };
+    putRecent(fingerprints, absFilePath, { key, result }, 256);
+    return result;
   } catch {
     return { exists: false, size: 0, mtimeMs: 0, fingerprint: "missing" };
   }
@@ -35797,33 +36030,6 @@ function compareTreeNodes(a, b) {
   }
   return zhCollator.compare(a.name, b.name);
 }
-function directoryHasVisibleChild(dirPath, scope) {
-  let entries;
-  try {
-    entries = readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    if (IGNORED_FILE_NAMES.has(entry.name))
-      continue;
-    if (entry.isDirectory()) {
-      if (entry.name.startsWith(".") || IGNORED_DIR_NAMES.has(entry.name))
-        continue;
-      return true;
-    }
-    if (entry.isFile()) {
-      if (matchesTreeScope(classifyFileKind(entry.name), scope)) {
-        return true;
-      }
-      continue;
-    }
-    if (entry.isSymbolicLink()) {
-      return true;
-    }
-  }
-  return false;
-}
 function normalizeSafeRelDir(relDir) {
   const trimmed = relDir.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (!trimmed || trimmed === ".") {
@@ -35853,7 +36059,7 @@ function listVaultDirectory(vaultRoot, relDir = "", scope = "all") {
     if (!statSync(targetDir).isDirectory()) {
       return { vaultRoot: absRoot, relDir: safeRelDir, entries: [], truncated: false };
     }
-    rawEntries = readdirSync(targetDir, { withFileTypes: true });
+    rawEntries = new DirectoryScan().read(targetDir);
   } catch {
     return { vaultRoot: absRoot, relDir: safeRelDir, entries: [], truncated: false };
   }
@@ -35898,7 +36104,7 @@ function listVaultDirectory(vaultRoot, relDir = "", scope = "all") {
         relPath: entryRelPath,
         isDir: true,
         fileKind: undefined,
-        hasChildren: directoryHasVisibleChild(entryPath, scope),
+        hasChildren: true,
         loaded: false
       });
     } else if (isFile) {
@@ -35959,8 +36165,8 @@ function buildInitialLazyTree(vaultRoot, activeRelPath = "", scope = "all") {
   return topNodes;
 }
 var MAX_VAULT_INDEX_ROOTS = 16;
-var markdownIndexCache = new Map;
-var allFileIndexCache = new Map;
+var markdownIndexCache = new IndexCache(60000, (entry) => entry.files.length);
+var allFileIndexCache = new IndexCache(1e5, (entry) => entry.files.length);
 var warmingVaults = new Set;
 function invalidateVaultIndex(vaultRoot) {
   if (!vaultRoot) {
@@ -35992,22 +36198,22 @@ async function warmVaultIndexAsync(vaultRoot) {
     const mdFiles = [];
     const allFiles = [];
     const visitedSymlinkDirs = new Set([realRoot]);
+    const scan = new DirectoryScan;
     const queue = [
       { dirPath: realRoot, relPrefix: "", depth: 0 }
     ];
     let processedDirs = 0;
-    while (queue.length > 0 && allFiles.length < MAX_ALL_INDEX_FILES) {
-      const current = queue.shift();
+    let cursor = 0;
+    while (!scan.exhausted && cursor < queue.length && allFiles.length < MAX_ALL_INDEX_FILES) {
+      const current = queue[cursor++];
+      if (cursor >= 2048 && cursor * 2 >= queue.length) {
+        queue.splice(0, cursor);
+        cursor = 0;
+      }
       if (current.depth > MAX_INDEX_DEPTH) {
         continue;
       }
-      let entries;
-      try {
-        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dirPath)) {
         if (allFiles.length >= MAX_ALL_INDEX_FILES) {
           break;
         }
@@ -36074,10 +36280,10 @@ async function warmVaultIndexAsync(vaultRoot) {
     }
     const finishedAt = Date.now();
     if (!markdownIndexCache.has(realRoot) || finishedAt - (markdownIndexCache.get(realRoot)?.createdAt ?? 0) >= INDEX_CACHE_TTL_MS) {
-      setBoundedMapEntry(markdownIndexCache, realRoot, { createdAt: finishedAt, files: mdFiles }, MAX_VAULT_INDEX_ROOTS);
+      putRecent(markdownIndexCache, realRoot, { createdAt: finishedAt, files: mdFiles }, MAX_VAULT_INDEX_ROOTS);
     }
     if (!allFileIndexCache.has(realRoot) || finishedAt - (allFileIndexCache.get(realRoot)?.createdAt ?? 0) >= INDEX_CACHE_TTL_MS) {
-      setBoundedMapEntry(allFileIndexCache, realRoot, { createdAt: finishedAt, files: allFiles }, MAX_VAULT_INDEX_ROOTS);
+      putRecent(allFileIndexCache, realRoot, { createdAt: finishedAt, files: allFiles }, MAX_VAULT_INDEX_ROOTS);
     }
   } catch (err) {
     console.error("[local-obsidian-preview] 异步预热 Vault 索引失败:", err);
@@ -36093,17 +36299,12 @@ function buildVaultIndex(vaultRoot, options) {
   const realRoot = resolveRealPathSafely(absRoot);
   const files = [];
   const visitedSymlinkDirs = new Set([realRoot]);
+  const scan = new DirectoryScan;
   const walk = (dirPath, relPrefix, depth) => {
     if (depth > MAX_INDEX_DEPTH || files.length >= options.maxFiles) {
       return;
     }
-    let entries;
-    try {
-      entries = readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
+    for (const entry of scan.read(dirPath)) {
       if (files.length >= options.maxFiles) {
         break;
       }
@@ -36176,7 +36377,7 @@ function getMarkdownFileIndex(vaultRoot) {
     onlyMarkdown: true,
     maxFiles: MAX_MARKDOWN_INDEX_FILES
   });
-  setBoundedMapEntry(markdownIndexCache, realRoot, { createdAt: Date.now(), files }, MAX_VAULT_INDEX_ROOTS);
+  putRecent(markdownIndexCache, realRoot, { createdAt: Date.now(), files }, MAX_VAULT_INDEX_ROOTS);
   return files;
 }
 function getAllFileIndex(vaultRoot) {
@@ -36189,7 +36390,7 @@ function getAllFileIndex(vaultRoot) {
     onlyMarkdown: false,
     maxFiles: MAX_ALL_INDEX_FILES
   });
-  setBoundedMapEntry(allFileIndexCache, realRoot, { createdAt: Date.now(), files }, MAX_VAULT_INDEX_ROOTS);
+  putRecent(allFileIndexCache, realRoot, { createdAt: Date.now(), files }, MAX_VAULT_INDEX_ROOTS);
   return files;
 }
 function pickDefaultMarkdownFromIndex(vaultRoot, recentFiles = []) {
@@ -36328,7 +36529,18 @@ function parseRawLinkSyntax(rawLink) {
     isWikiLink
   };
 }
-function resolveWikiOrRelativeLink(params) {
+function openMarkdown(path, root, maxBytes) {
+  const content = readMarkdownFileSafely(path, maxBytes);
+  return { content, doc: buildMarkdownDocRecord(path, root, content) };
+}
+function resolveLinks(links, sourceFilePath, vaultRoot) {
+  const context = {};
+  return links.map((link) => {
+    const hit = resolveWikiOrRelativeLink({ link, sourceFilePath, vaultRoot }, context);
+    return hit.isAsset && hit.targetPath ? hit.targetPath : null;
+  });
+}
+function resolveWikiOrRelativeLink(params, context = {}) {
   const { link, sourceFilePath, vaultRoot, buildAssetUrl } = params;
   const absVaultRoot = resolve(vaultRoot);
   const absSource = resolve(sourceFilePath);
@@ -36420,21 +36632,16 @@ function resolveWikiOrRelativeLink(params) {
   }
   const targetBase = basename(target);
   try {
-    const siblings = readdirSync(sourceDir, { withFileTypes: true });
-    for (const entry of siblings) {
-      if (!entry.isDirectory() || IGNORED_DIR_NAMES.has(entry.name)) {
-        continue;
+    const dirs = context.dirs ??= readdirSync(sourceDir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !IGNORED_DIR_NAMES.has(entry.name) && (["assets", "images", "img", "media", "attachments"].includes(entry.name) || entry.name.endsWith("-assets"))).map((entry) => entry.name);
+    for (const name of dirs) {
+      const probe = checkSafeVaultFile(join(sourceDir, name, target));
+      if (probe) {
+        return normalizeForResult(probe);
       }
-      if (entry.name === "assets" || entry.name === "images" || entry.name === "img" || entry.name === "media" || entry.name === "attachments" || entry.name.endsWith("-assets")) {
-        const probe = checkSafeVaultFile(join(sourceDir, entry.name, target));
-        if (probe) {
-          return normalizeForResult(probe);
-        }
-        if (targetBase !== target) {
-          const probeBase = checkSafeVaultFile(join(sourceDir, entry.name, targetBase));
-          if (probeBase) {
-            return normalizeForResult(probeBase);
-          }
+      if (targetBase !== target) {
+        const probeBase = checkSafeVaultFile(join(sourceDir, name, targetBase));
+        if (probeBase) {
+          return normalizeForResult(probeBase);
         }
       }
     }
@@ -36446,7 +36653,8 @@ function resolveWikiOrRelativeLink(params) {
   const hasExt = extname(normBase).length > 0;
   const targetExt = extname(normBase).toLowerCase();
   const index = !hasExt || MARKDOWN_EXT_SET.has(targetExt) ? getMarkdownFileIndex(absVaultRoot) : getAllFileIndex(absVaultRoot);
-  const searchInIndex = (list) => {
+  const searchInIndex = (files) => {
+    const list = lookupByName(files, hasExt ? normBase : normStem);
     const exactRelMatches = list.filter((item) => {
       const relNoExt = item.isMarkdown ? stripMarkdownExt(item.relLower) : item.relLower;
       return item.relLower === normTarget || !hasExt && item.isMarkdown && relNoExt === normTargetNoExt;
@@ -36720,10 +36928,12 @@ var MAX_RECENT_VAULTS = 12;
 var MAX_RECENT_FILES = 24;
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Range, Content-Type",
   "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges"
 };
+var MAX_BEACON_BYTES = 32 * 1024;
+var MAX_RPC_BYTES = 2 * 1024 * 1024;
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -36819,7 +37029,7 @@ function getMimeType(filePath) {
   return MIME_TYPES[ext] ?? "application/octet-stream";
 }
 function resolveDefaultVendorDir() {
-  const currentDir = dirname2(fileURLToPath2(import.meta.url));
+  const currentDir = dirname2(fileURLToPath3(import.meta.url));
   const candidates = [
     join2(currentDir, "vendor"),
     join2(currentDir, "..", "dist", "vendor"),
@@ -36855,6 +37065,7 @@ function loadPersistedState(statePath) {
     const validSidebarMode = parsed.sidebarMode === "floating" || parsed.sidebarMode === "docked" ? parsed.sidebarMode : fallback.sidebarMode;
     const validSidebarWidth = typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth) ? Math.min(520, Math.max(200, Math.round(parsed.sidebarWidth))) : fallback.sidebarWidth;
     const validInlineMediaPreview = typeof parsed.inlineMediaPreview === "boolean" ? parsed.inlineMediaPreview : fallback.inlineMediaPreview;
+    const validMermaidStyle = parsed.mermaidStyle === "beautiful" || parsed.mermaidStyle === "classic" || parsed.mermaidStyle === "handDrawn" ? parsed.mermaidStyle : fallback.mermaidStyle;
     const validFindBarPos = parsed.findBarPos && typeof parsed.findBarPos === "object" && typeof parsed.findBarPos.right === "number" && Number.isFinite(parsed.findBarPos.right) && parsed.findBarPos.right >= 0 && typeof parsed.findBarPos.top === "number" && Number.isFinite(parsed.findBarPos.top) && parsed.findBarPos.top >= 0 ? {
       right: Math.round(parsed.findBarPos.right),
       top: Math.round(parsed.findBarPos.top)
@@ -36872,6 +37083,7 @@ function loadPersistedState(statePath) {
       sidebarMode: validSidebarMode,
       sidebarWidth: validSidebarWidth,
       inlineMediaPreview: validInlineMediaPreview,
+      mermaidStyle: validMermaidStyle,
       findBarPos: validFindBarPos
     };
     lastSavedStateJson.set(statePath, JSON.stringify(loaded, null, 2));
@@ -36923,7 +37135,7 @@ class VaultMountRegistry {
       return existing;
     }
     const entry = { mountId, rootPath: absRoot, realRoot };
-    this.#mounts.set(mountId, entry);
+    putRecent(this.#mounts, mountId, entry, 256);
     return entry;
   }
   get(mountId) {
@@ -36954,8 +37166,8 @@ class VaultMountRegistry {
     return entry ? { entry, rootDir: chosenRoot } : null;
   }
   buildVaultPath(mountId, relPath) {
-    const encoded = relPath.split("/").filter((seg) => seg.length > 0).map((seg) => encodeURIComponent(seg)).join("/");
-    return `/vault/${mountId}/${encoded}`;
+    const encoded2 = relPath.split("/").filter((seg) => seg.length > 0).map((seg) => encodeURIComponent(seg)).join("/");
+    return `/vault/${mountId}/${encoded2}`;
   }
   buildVaultPrefixPath(mountId) {
     return `/vault/${mountId}/`;
@@ -36978,7 +37190,7 @@ class VaultMountRegistry {
       return `/file/${existingToken}`;
     }
     const token = randomBytes(16).toString("hex");
-    this.#singleFiles.set(token, realFile);
+    putRecent(this.#singleFiles, token, realFile, 4096, (_, file2) => this.#singleFileTokens.delete(file2));
     this.#singleFileTokens.set(realFile, token);
     return `/file/${token}`;
   }
@@ -37092,6 +37304,33 @@ function sendText(res, status, message) {
   });
   res.end(message);
 }
+function sendSameOriginJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(JSON.stringify(payload));
+}
+function sendSameOriginHtml(res, status, html) {
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(html);
+}
+function verifyRpcToken(provided, expected) {
+  if (typeof provided !== "string" || !provided || !expected) {
+    return false;
+  }
+  const a = Buffer.from(provided, "utf-8");
+  const b = Buffer.from(expected, "utf-8");
+  if (a.length !== b.length) {
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
 function streamFileResponse(req, res, resolved, options) {
   const { realTarget, stat: st, contentType } = resolved;
   const fileSize = st.size;
@@ -37122,20 +37361,7 @@ function streamFileResponse(req, res, resolved, options) {
       res.end();
       return;
     }
-    const stream2 = createReadStream(realTarget, { start, end });
-    res.on("close", () => {
-      if (!stream2.destroyed) {
-        stream2.destroy();
-      }
-    });
-    stream2.on("error", (err) => {
-      console.error("[local-obsidian-preview] Range 分片流读取失败:", err);
-      if (!res.headersSent) {
-        res.writeHead(500);
-      }
-      res.end();
-    });
-    stream2.pipe(res);
+    sendFileStream(realTarget, res, { start, end });
     return;
   }
   const headers = {
@@ -37152,49 +37378,186 @@ function streamFileResponse(req, res, resolved, options) {
     res.end();
     return;
   }
-  const stream = createReadStream(realTarget);
-  res.on("close", () => {
-    if (!stream.destroyed) {
-      stream.destroy();
-    }
-  });
-  stream.on("error", (err) => {
-    console.error("[local-obsidian-preview] 静态资源流读取失败:", err);
-    if (!res.headersSent) {
-      res.writeHead(500);
-    }
-    res.end();
-  });
-  stream.pipe(res);
+  sendFileStream(realTarget, res);
 }
 async function startAssetHttpServer(options = {}) {
   const port = options.port ?? 0;
   const vendorDir = resolveRealPathSafely(options.vendorDir ?? resolveDefaultVendorDir());
   const registry2 = options.registry ?? new VaultMountRegistry;
+  const rpcToken = options.rpcToken || randomBytes(32).toString("hex");
   let listeningPort = port;
   const server = createServer((req, res) => {
     const method = (req.method || "GET").toUpperCase();
     const rawReqUrl = req.url || "/";
+    const rawPathOnly = rawReqUrl.split("?")[0].split("#")[0];
+    const currentOrigin = `http://${BIND_HOST}:${listeningPort}`;
+    if (rawPathOnly === "/api/rpc" && method === "OPTIONS") {
+      const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+      if (reqOrigin && reqOrigin !== currentOrigin) {
+        sendSameOriginJson(res, 403, { ok: false, error: "拒绝跨源 RPC 预检请求" });
+        return;
+      }
+      res.writeHead(204, {
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-LOP-Token",
+        "Cache-Control": "no-store"
+      });
+      res.end();
+      return;
+    }
     if (method === "OPTIONS") {
       res.writeHead(204, { ...CORS_HEADERS });
       res.end();
+      return;
+    }
+    if (method === "POST" && rawPathOnly === "/api/rpc") {
+      const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+      if (reqOrigin && reqOrigin !== currentOrigin) {
+        sendSameOriginJson(res, 403, { ok: false, error: "拒绝非同源的本地 RPC 请求" });
+        return;
+      }
+      if (!verifyRpcToken(req.headers["x-lop-token"], rpcToken)) {
+        sendSameOriginJson(res, 403, { ok: false, error: "未授权的本地 RPC 请求" });
+        return;
+      }
+      if (!options.onStandaloneRpc) {
+        sendSameOriginJson(res, 404, { ok: false, error: "未启用独立窗口 RPC 服务" });
+        return;
+      }
+      const chunks = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      req.on("data", (chunk) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_RPC_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (tooLarge) {
+          sendSameOriginJson(res, 413, { ok: false, error: "RPC 请求体过大" });
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf-8") || "{}");
+        } catch {
+          sendSameOriginJson(res, 400, { ok: false, error: "非法 JSON 请求体" });
+          return;
+        }
+        const toolName = typeof body?.name === "string" ? body.name.trim() : "";
+        if (!toolName) {
+          sendSameOriginJson(res, 400, { ok: false, error: "缺少工具名 name" });
+          return;
+        }
+        const toolArgs = body?.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments) ? body.arguments : {};
+        options.onStandaloneRpc(toolName, toolArgs).then((result) => {
+          sendSameOriginJson(res, 200, {
+            ok: true,
+            content: result.content ?? [],
+            structuredContent: result.structuredContent ?? {}
+          });
+        }).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = /不在允许|未找到|不支持|未授权|参数/.test(msg) ? 400 : 500;
+          sendSameOriginJson(res, status, { ok: false, error: msg });
+        });
+      });
+      req.on("error", () => {
+        if (!res.headersSent) {
+          sendSameOriginJson(res, 400, { ok: false, error: "读取 RPC 请求体失败" });
+        }
+      });
+      return;
+    }
+    if (method === "POST" && rawPathOnly === "/api/progress-beacon") {
+      const chunks = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      req.on("data", (chunk) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_BEACON_BYTES) {
+          tooLarge = true;
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (tooLarge) {
+          sendJson(res, 413, { error: "请求体过大" });
+          return;
+        }
+        const rawText = Buffer.concat(chunks).toString("utf-8").trim();
+        if (!rawText) {
+          res.writeHead(204, { ...CORS_HEADERS });
+          res.end();
+          return;
+        }
+        try {
+          const parsed = JSON.parse(rawText);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            options.onProgressBeacon?.(parsed);
+          }
+          res.writeHead(204, { ...CORS_HEADERS });
+          res.end();
+        } catch {
+          sendJson(res, 400, { error: "非法 JSON 载荷" });
+        }
+      });
+      req.on("error", () => {
+        if (!res.headersSent) {
+          sendJson(res, 400, { error: "读取请求体失败" });
+        }
+      });
       return;
     }
     if (method !== "GET" && method !== "HEAD") {
       sendJson(res, 405, { error: "不支持的 HTTP 方法" });
       return;
     }
-    const rawPathOnly = rawReqUrl.split("?")[0].split("#")[0];
     if ((rawPathOnly.startsWith("/vault/") || rawPathOnly.startsWith(VENDOR_URL_PREFIX)) && /(?:^|\/)(?:\.\.|%2e%2e)(?:\/|$)/i.test(rawPathOnly)) {
       sendText(res, 403, "禁止路径穿越访问");
       return;
     }
     let pathname = "/";
+    let parsedUrl;
     try {
-      const parsedUrl = new URL(rawReqUrl, `http://${BIND_HOST}:${listeningPort || 80}`);
+      parsedUrl = new URL(rawReqUrl, `http://${BIND_HOST}:${listeningPort || 80}`);
       pathname = parsedUrl.pathname;
     } catch {
       sendText(res, 400, "非法请求 URL");
+      return;
+    }
+    if (pathname === "/standalone") {
+      if (!options.renderStandaloneHtml) {
+        sendSameOriginJson(res, 404, { ok: false, error: "未启用独立常驻窗口页面" });
+        return;
+      }
+      const fileParam = parsedUrl.searchParams.get("file") || undefined;
+      try {
+        const html = options.renderStandaloneHtml({
+          file: fileParam,
+          origin: currentOrigin,
+          token: rpcToken
+        });
+        if (method === "HEAD") {
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff"
+          });
+          res.end();
+          return;
+        }
+        sendSameOriginHtml(res, 200, html);
+      } catch (err) {
+        console.error("[local-obsidian-preview] 渲染 /standalone 页面失败:", err);
+        sendSameOriginJson(res, 500, { ok: false, error: "渲染独立常驻窗口失败" });
+      }
       return;
     }
     if (pathname === "/favicon.ico") {
@@ -37291,6 +37654,7 @@ async function startAssetHttpServer(options = {}) {
     server,
     port: listeningPort,
     origin: `http://${BIND_HOST}:${listeningPort}`,
+    rpcToken,
     vendorDir,
     registry: registry2,
     close
@@ -37581,11 +37945,300 @@ async function copyImageFromInput(input2) {
 
 // src/external-open.ts
 import { execFile as execFile3 } from "node:child_process";
-import { existsSync as existsSync4, statSync as statSync4 } from "node:fs";
-import { dirname as dirname4 } from "node:path";
+import { existsSync as existsSync5, readFileSync as readFileSync5, realpathSync as realpathSync3, statSync as statSync5 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename2, dirname as dirname5, extname as extname4, isAbsolute as isAbsolute2, join as join5, resolve as resolve5 } from "node:path";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
 import { promisify as promisify3 } from "node:util";
+
+// src/progress-store.ts
+import { createHash as createHash2 } from "node:crypto";
+import {
+  existsSync as existsSync4,
+  mkdirSync as mkdirSync3,
+  readFileSync as readFileSync4,
+  realpathSync as realpathSync2,
+  renameSync as renameSync2,
+  statSync as statSync4,
+  writeFileSync as writeFileSync3
+} from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname4, join as join4, resolve as resolve4 } from "node:path";
+var DEFAULT_MEDIA_PREF = {
+  playbackRate: 1,
+  volume: 0.9,
+  muted: false
+};
+var MAX_SHARED_MEDIA_ENTRIES = 300;
+var MAX_READING_ENTRIES = 200;
+var MAX_MINI_PLAYER_AGE_MS = 24 * 60 * 60 * 1000;
+var MIN_RESUME_SECONDS = 1.5;
+var COMPLETE_RATIO = 0.96;
+function getDefaultMediaPluginDataDir() {
+  return join4(homedir2(), ".gemini", "antigravity", "plugin_data", "local-media-preview");
+}
+function computeStableFileId(realPath) {
+  return createHash2("sha256").update(realPath).digest("hex").slice(0, 16);
+}
+function writeJsonAtomic(filePath, data) {
+  mkdirSync3(dirname4(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync3(tempPath, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 384 });
+  renameSync2(tempPath, filePath);
+}
+function resolveSafeExistingFile(rawPath) {
+  const parsed = resolveInputPath(rawPath) ?? (rawPath.startsWith("/") ? resolve4(rawPath) : null);
+  if (!parsed || !isPathAllowed(parsed) || !existsSync4(parsed)) {
+    return null;
+  }
+  let realPath = parsed;
+  try {
+    realPath = realpathSync2(parsed);
+  } catch {
+    realPath = parsed;
+  }
+  if (!isPathAllowed(realPath)) {
+    return null;
+  }
+  try {
+    const st = statSync4(realPath);
+    if (!st.isFile())
+      return null;
+    return { realPath, size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+function readSharedProgressList(progressPath) {
+  if (!existsSync4(progressPath))
+    return [];
+  try {
+    const parsed = JSON.parse(readFileSync4(progressPath, "utf-8"));
+    if (!Array.isArray(parsed))
+      return [];
+    return parsed.filter((item) => typeof item?.fileId === "string" && /^[a-f0-9]{16}$/.test(item.fileId) && Number.isFinite(item.mtimeMs) && Number.isSafeInteger(item.size) && Number.isFinite(item.seconds) && item.seconds >= 0 && Number.isFinite(item.updatedAt));
+  } catch (err) {
+    console.error("[local-obsidian-preview] 读取共享音视频进度失败，将重建条目:", err);
+    return [];
+  }
+}
+function saveSharedMediaProgress(input2, mediaPluginDataDir) {
+  if (!Number.isFinite(input2.currentTimeSec) || input2.currentTimeSec < 0) {
+    return null;
+  }
+  const info = resolveSafeExistingFile(input2.filePath);
+  if (!info)
+    return null;
+  let cleanSeconds = Math.round(input2.currentTimeSec * 1000) / 1000;
+  const hasDuration = typeof input2.durationSec === "number" && Number.isFinite(input2.durationSec) && input2.durationSec > 0;
+  if (cleanSeconds < MIN_RESUME_SECONDS || hasDuration && cleanSeconds / input2.durationSec >= COMPLETE_RATIO) {
+    cleanSeconds = 0;
+  }
+  const targetDir = mediaPluginDataDir ?? getDefaultMediaPluginDataDir();
+  const progressPath = join4(targetDir, "video-progress.json");
+  const fileId = computeStableFileId(info.realPath);
+  const existing = readSharedProgressList(progressPath);
+  const nextList = [
+    {
+      fileId,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      seconds: cleanSeconds,
+      updatedAt: Date.now()
+    },
+    ...existing.filter((item) => item.fileId !== fileId)
+  ].slice(0, MAX_SHARED_MEDIA_ENTRIES);
+  writeJsonAtomic(progressPath, nextList);
+  return { fileId, realPath: info.realPath, seconds: cleanSeconds };
+}
+function loadSharedMediaProgress(filePath, mediaPluginDataDir) {
+  const info = resolveSafeExistingFile(filePath);
+  if (!info)
+    return 0;
+  const targetDir = mediaPluginDataDir ?? getDefaultMediaPluginDataDir();
+  const progressPath = join4(targetDir, "video-progress.json");
+  const fileId = computeStableFileId(info.realPath);
+  const list = readSharedProgressList(progressPath);
+  const hit = list.find((item) => item.fileId === fileId);
+  if (!hit)
+    return 0;
+  if (hit.size !== info.size || Math.abs(hit.mtimeMs - info.mtimeMs) >= 1000) {
+    return 0;
+  }
+  return hit.seconds >= MIN_RESUME_SECONDS ? hit.seconds : 0;
+}
+function readReadingProgressList(filePath) {
+  if (!existsSync4(filePath))
+    return [];
+  try {
+    const parsed = JSON.parse(readFileSync4(filePath, "utf-8"));
+    if (!Array.isArray(parsed))
+      return [];
+    return parsed.filter((item) => typeof item?.fileId === "string" && /^[a-f0-9]{16}$/.test(item.fileId) && typeof item?.filePath === "string" && Number.isFinite(item.mtimeMs) && Number.isFinite(item.scrollTop) && Number.isFinite(item.scrollRatio) && Number.isFinite(item.updatedAt));
+  } catch (err) {
+    console.error("[local-obsidian-preview] 读取阅读进度失败，将重建:", err);
+    return [];
+  }
+}
+function saveReadingProgress(input2, dataDir) {
+  const info = resolveSafeExistingFile(input2.filePath);
+  if (!info)
+    return;
+  if (!Number.isFinite(input2.scrollTop) || !Number.isFinite(input2.scrollRatio))
+    return;
+  const storePath = join4(dataDir, "reading-progress.json");
+  const fileId = computeStableFileId(info.realPath);
+  const entry = {
+    fileId,
+    filePath: info.realPath,
+    mtimeMs: info.mtimeMs,
+    scrollTop: Math.max(0, Math.round(input2.scrollTop)),
+    scrollRatio: Math.min(1, Math.max(0, Math.round(input2.scrollRatio * 1e4) / 1e4)),
+    activeHeadingId: typeof input2.activeHeadingId === "string" && input2.activeHeadingId.trim() ? input2.activeHeadingId.trim().slice(0, 160) : undefined,
+    updatedAt: Date.now()
+  };
+  const existing = readReadingProgressList(storePath);
+  const nextList = [entry, ...existing.filter((item) => item.fileId !== fileId)].slice(0, MAX_READING_ENTRIES);
+  writeJsonAtomic(storePath, nextList);
+}
+function loadReadingProgress(filePath, dataDir) {
+  const info = resolveSafeExistingFile(filePath);
+  if (!info)
+    return null;
+  const storePath = join4(dataDir, "reading-progress.json");
+  const fileId = computeStableFileId(info.realPath);
+  const list = readReadingProgressList(storePath);
+  const hit = list.find((item) => item.fileId === fileId);
+  if (!hit)
+    return null;
+  if (hit.scrollTop <= 0 && hit.scrollRatio <= 0.005)
+    return null;
+  return hit;
+}
+function normalizePref(raw, base) {
+  const rate = typeof raw?.playbackRate === "number" && Number.isFinite(raw.playbackRate) && raw.playbackRate >= 0.5 && raw.playbackRate <= 4 ? raw.playbackRate : base.playbackRate;
+  const vol = typeof raw?.volume === "number" && Number.isFinite(raw.volume) ? Math.min(1, Math.max(0, Math.round(raw.volume * 100) / 100)) : base.volume;
+  const muted = typeof raw?.muted === "boolean" ? raw.muted : base.muted;
+  return { playbackRate: rate, volume: vol, muted };
+}
+function normalizeMiniPlayerSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || !raw.active)
+    return null;
+  if (typeof raw.filePath !== "string" || !raw.filePath.trim())
+    return null;
+  if (raw.kind !== "video" && raw.kind !== "audio")
+    return null;
+  const info = resolveSafeExistingFile(raw.filePath);
+  if (!info)
+    return null;
+  const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now();
+  if (Date.now() - updatedAt > MAX_MINI_PLAYER_AGE_MS)
+    return null;
+  const size = raw.size === "s" || raw.size === "m" || raw.size === "l" ? raw.size : "m";
+  const rate = typeof raw.playbackRate === "number" && Number.isFinite(raw.playbackRate) && raw.playbackRate >= 0.5 && raw.playbackRate <= 4 ? raw.playbackRate : 1;
+  const currentTimeSec = typeof raw.currentTimeSec === "number" && Number.isFinite(raw.currentTimeSec) && raw.currentTimeSec >= 0 ? Math.round(raw.currentTimeSec * 1000) / 1000 : 0;
+  const customPos = raw.customPos && typeof raw.customPos.left === "number" && Number.isFinite(raw.customPos.left) && typeof raw.customPos.top === "number" && Number.isFinite(raw.customPos.top) ? { left: Math.round(raw.customPos.left), top: Math.round(raw.customPos.top) } : null;
+  return {
+    active: true,
+    filePath: info.realPath,
+    kind: raw.kind,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim().slice(0, 200) : "媒体播放",
+    rawTarget: typeof raw.rawTarget === "string" ? raw.rawTarget.slice(0, 1024) : undefined,
+    currentTimeSec,
+    playbackRate: rate,
+    size,
+    customPos,
+    updatedAt
+  };
+}
+function loadMediaSession(dataDir) {
+  const storePath = join4(dataDir, "media-session.json");
+  const fallback = { pref: { ...DEFAULT_MEDIA_PREF }, miniPlayer: null };
+  if (!existsSync4(storePath))
+    return fallback;
+  try {
+    const parsed = JSON.parse(readFileSync4(storePath, "utf-8"));
+    return {
+      pref: normalizePref(parsed.pref, DEFAULT_MEDIA_PREF),
+      miniPlayer: normalizeMiniPlayerSnapshot(parsed.miniPlayer)
+    };
+  } catch (err) {
+    console.error("[local-obsidian-preview] 读取媒体会话快照失败，回退默认:", err);
+    return fallback;
+  }
+}
+function saveMediaSession(patch, dataDir) {
+  const current = loadMediaSession(dataDir);
+  const next = {
+    pref: patch.pref ? normalizePref(patch.pref, current.pref) : current.pref,
+    miniPlayer: patch.miniPlayer === undefined ? current.miniPlayer : normalizeMiniPlayerSnapshot(patch.miniPlayer)
+  };
+  writeJsonAtomic(join4(dataDir, "media-session.json"), next);
+  return next;
+}
+function applyProgressPatch(payload, dirs) {
+  if (!payload || typeof payload !== "object")
+    return;
+  if (payload.media && typeof payload.media.filePath === "string") {
+    try {
+      saveSharedMediaProgress({
+        filePath: payload.media.filePath,
+        currentTimeSec: payload.media.currentTimeSec,
+        durationSec: payload.media.durationSec
+      }, dirs.mediaPluginDataDir);
+    } catch (err) {
+      console.error("[local-obsidian-preview] 保存共享音视频进度失败:", err);
+    }
+  }
+  if (payload.reading && typeof payload.reading.filePath === "string") {
+    try {
+      saveReadingProgress(payload.reading, dirs.dataDir);
+    } catch (err) {
+      console.error("[local-obsidian-preview] 保存阅读进度失败:", err);
+    }
+  }
+  if (payload.session && typeof payload.session === "object") {
+    try {
+      saveMediaSession(payload.session, dirs.dataDir);
+    } catch (err) {
+      console.error("[local-obsidian-preview] 保存媒体会话快照失败:", err);
+    }
+  }
+}
+
+// src/external-open.ts
 var execFileAsync3 = promisify3(execFile3);
 var ALLOWED_URL_PROTOCOLS = new Set(["http:", "https:", "mailto:", "obsidian:"]);
+var BUNDLE_ID_RE = /^[A-Za-z0-9._-]+$/;
+var APP_CACHE_TTL_MS = 60000;
+var MAX_MEDIA_RECENT_FILES = 50;
+var openAppsCache = new Map;
+var JXA_LIST_OPEN_APPS = `
+ObjC.import("AppKit");
+function run(argv) {
+  var filePath = argv[0];
+  var url = $.NSURL.fileURLWithPath(filePath);
+  var ws = $.NSWorkspace.sharedWorkspace;
+  var defUrl = ws.URLForApplicationToOpenURL(url);
+  var defPath = defUrl ? ObjC.unwrap(defUrl.path) : "";
+  var appUrls = ws.URLsForApplicationsToOpenURL(url);
+  var apps = [];
+  if (appUrls) {
+    for (var i = 0; i < appUrls.count; i++) {
+      var p = ObjC.unwrap(appUrls.objectAtIndex(i).path);
+      if (!p) continue;
+      var bundle = $.NSBundle.bundleWithPath(p);
+      var displayName = bundle ? bundle.objectForInfoDictionaryKey("CFBundleDisplayName") : null;
+      var bundleName = bundle ? bundle.objectForInfoDictionaryKey("CFBundleName") : null;
+      var rawName = displayName ? ObjC.unwrap(displayName) : (bundleName ? ObjC.unwrap(bundleName) : "");
+      var bundleIdObj = bundle ? bundle.bundleIdentifier : null;
+      var bundleId = bundleIdObj ? ObjC.unwrap(bundleIdObj) : "";
+      apps.push({ path: p, name: rawName || "", bundleId: bundleId || "" });
+    }
+  }
+  return JSON.stringify({ defaultPath: defPath || "", apps: apps });
+}
+`;
 function validateSafeExternalUrl(rawUrl) {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -37602,18 +38255,144 @@ function validateSafeExternalUrl(rawUrl) {
   }
   return parsed.toString();
 }
-function validateLocalPath(rawPath) {
-  const absPath = resolveInputPath(rawPath);
+function validateLocalPath(rawPath, vaultRoot) {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error("目标路径不能为空");
+  }
+  let absPath = resolveInputPath(trimmed);
+  if (!absPath && vaultRoot?.trim() && !isAbsolute2(trimmed)) {
+    const absVault = resolveInputPath(vaultRoot);
+    if (absVault) {
+      absPath = resolve5(absVault, trimmed);
+    }
+  }
   if (!absPath) {
     throw new Error("目标路径必须是合法的本地绝对路径或 file:// URI");
   }
   if (!isPathAllowed(absPath)) {
     throw new Error("安全限制：禁止访问系统敏感目录或凭据文件");
   }
-  if (!existsSync4(absPath)) {
+  if (!existsSync5(absPath)) {
     throw new Error(`文件不存在：${absPath}`);
   }
   return absPath;
+}
+async function listOpenWithApps(rawPath, vaultRoot) {
+  const absFile = validateLocalPath(rawPath, vaultRoot);
+  if (process.platform !== "darwin") {
+    return {
+      filePath: absFile,
+      defaultApp: null,
+      apps: [],
+      canReveal: process.platform === "linux" || process.platform === "win32"
+    };
+  }
+  const extKey = extname4(absFile).toLowerCase() || "__none__";
+  const now = Date.now();
+  const cached2 = openAppsCache.get(extKey);
+  if (cached2 && cached2.expiresAt > now) {
+    const defaultApp = cached2.apps.find((item) => item.isDefault) ?? cached2.apps[0] ?? null;
+    return { filePath: absFile, defaultApp, apps: cached2.apps, canReveal: true };
+  }
+  try {
+    const { stdout } = await execFileAsync3("osascript", ["-l", "JavaScript", "-e", JXA_LIST_OPEN_APPS, "--", absFile], { encoding: "utf-8", timeout: 3500, maxBuffer: 1024 * 1024 });
+    const parsed = JSON.parse(stdout.trim() || "{}");
+    const defaultPath = typeof parsed.defaultPath === "string" ? parsed.defaultPath : "";
+    const seen = new Set;
+    const normalized = [];
+    for (const item of Array.isArray(parsed.apps) ? parsed.apps : []) {
+      const appPath = typeof item?.path === "string" ? item.path.trim() : "";
+      if (!appPath || seen.has(appPath) || !appPath.endsWith(".app"))
+        continue;
+      seen.add(appPath);
+      const fallbackName = basename2(appPath, ".app");
+      const name = typeof item?.name === "string" && item.name.trim() ? item.name.trim() : fallbackName;
+      const bundleId = typeof item?.bundleId === "string" ? item.bundleId.trim() : "";
+      normalized.push({
+        name,
+        path: appPath,
+        bundleId,
+        isDefault: Boolean(defaultPath && appPath === defaultPath)
+      });
+    }
+    if (defaultPath && !seen.has(defaultPath) && defaultPath.endsWith(".app") && existsSync5(defaultPath)) {
+      normalized.push({
+        name: basename2(defaultPath, ".app"),
+        path: defaultPath,
+        bundleId: "",
+        isDefault: true
+      });
+    }
+    normalized.sort((a, b) => {
+      if (a.isDefault !== b.isDefault)
+        return a.isDefault ? -1 : 1;
+      return a.name.localeCompare(b.name, "zh-CN");
+    });
+    openAppsCache.set(extKey, {
+      expiresAt: now + APP_CACHE_TTL_MS,
+      apps: normalized,
+      defaultPath
+    });
+    const defaultApp = normalized.find((item) => item.isDefault) ?? normalized[0] ?? null;
+    return { filePath: absFile, defaultApp, apps: normalized, canReveal: true };
+  } catch (err) {
+    console.error("[local-obsidian-preview] 枚举打开方式应用失败:", err);
+    return { filePath: absFile, defaultApp: null, apps: [], canReveal: true };
+  }
+}
+function handoffToLocalMediaPreview(input2, mediaPluginDataDir) {
+  const absFile = validateLocalPath(input2.filePath, input2.vaultRoot);
+  let realFile = absFile;
+  try {
+    realFile = realpathSync3(absFile);
+  } catch {
+    realFile = absFile;
+  }
+  const st = statSync5(realFile);
+  if (!st.isFile()) {
+    throw new Error("目标路径不是普通文件");
+  }
+  const targetDataDir = mediaPluginDataDir ?? getDefaultMediaPluginDataDir();
+  let syncedSeconds;
+  let fileId = "";
+  if (typeof input2.currentTimeSec === "number" && Number.isFinite(input2.currentTimeSec) && input2.currentTimeSec >= 0) {
+    const saved = saveSharedMediaProgress({ filePath: realFile, currentTimeSec: input2.currentTimeSec }, targetDataDir);
+    if (saved) {
+      fileId = saved.fileId;
+      syncedSeconds = saved.seconds;
+    }
+  }
+  const statePath = join5(targetDataDir, "state.json");
+  let nextState = {
+    recentFiles: [],
+    recentRoots: [],
+    lastFile: "",
+    audioScope: "project",
+    globalAudioPref: { muted: false, volume: 0.85, playbackRate: 1 },
+    projectPrefs: {}
+  };
+  if (existsSync5(statePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync5(statePath, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        nextState = { ...nextState, ...parsed };
+      }
+    } catch (err) {
+      console.error("[local-obsidian-preview] 读取影音插件状态失败，使用兼容默认值:", err);
+    }
+  }
+  const prevRecent = Array.isArray(nextState.recentFiles) ? nextState.recentFiles.filter((p) => typeof p === "string" && p.trim().length > 0) : [];
+  nextState.lastFile = realFile;
+  nextState.recentFiles = [realFile, ...prevRecent.filter((p) => p !== realFile)].slice(0, MAX_MEDIA_RECENT_FILES);
+  writeJsonAtomic(statePath, nextState);
+  console.error(`[local-obsidian-preview] 已同步进度至影音预览插件: fileId=${fileId} seconds=${syncedSeconds ?? "skip"}`);
+  return {
+    ok: true,
+    filePath: realFile,
+    fileUri: pathToFileURL2(realFile).href,
+    syncedSeconds
+  };
 }
 async function openUriWithSystem(uri) {
   if (process.platform === "darwin") {
@@ -37630,13 +38409,41 @@ async function openUriWithSystem(uri) {
   }
   throw new Error(`暂不支持在当前平台 (${process.platform}) 打开外部链接`);
 }
+async function openWithSpecificApp(absFile, appPath, bundleId) {
+  if (process.platform !== "darwin") {
+    await openUriWithSystem(absFile);
+    return "默认应用";
+  }
+  const trimmedApp = appPath?.trim() || "";
+  const trimmedBundle = bundleId?.trim() || "";
+  if (trimmedApp) {
+    if (!trimmedApp.endsWith(".app") || !existsSync5(trimmedApp) || !isPathAllowed(trimmedApp)) {
+      throw new Error(`无效的应用路径：${trimmedApp}`);
+    }
+    const appSt = statSync5(trimmedApp);
+    if (!appSt.isDirectory()) {
+      throw new Error(`目标应用不是有效应用包：${trimmedApp}`);
+    }
+    await execFileAsync3("open", ["-a", trimmedApp, absFile], { timeout: 5000 });
+    return basename2(trimmedApp, ".app");
+  }
+  if (trimmedBundle) {
+    if (!BUNDLE_ID_RE.test(trimmedBundle)) {
+      throw new Error(`无效的 Bundle ID：${trimmedBundle}`);
+    }
+    await execFileAsync3("open", ["-b", trimmedBundle, absFile], { timeout: 5000 });
+    return trimmedBundle;
+  }
+  await openUriWithSystem(absFile);
+  return "默认应用";
+}
 async function revealInFileManager(absPath) {
   if (process.platform === "darwin") {
     await execFileAsync3("open", ["-R", absPath], { timeout: 5000 });
     return;
   }
   if (process.platform === "linux") {
-    const targetDir = statSync4(absPath).isDirectory() ? absPath : dirname4(absPath);
+    const targetDir = statSync5(absPath).isDirectory() ? absPath : dirname5(absPath);
     await execFileAsync3("xdg-open", [targetDir], { timeout: 5000 });
     return;
   }
@@ -37646,6 +38453,38 @@ async function revealInFileManager(absPath) {
   }
   throw new Error(`暂不支持在当前平台 (${process.platform}) 在文件管理器中显示`);
 }
+async function openStandaloneWindow(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`无效的独立窗口 URL：${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || parsed.pathname !== "/standalone") {
+    throw new Error("安全限制：独立常驻窗口仅允许打开本机 127.0.0.1/standalone");
+  }
+  const safeUrl = parsed.toString();
+  if (process.platform === "darwin") {
+    const candidates = [
+      "/Applications/Google Chrome.app",
+      join5(homedir3(), "Applications", "Google Chrome.app"),
+      "/Applications/Microsoft Edge.app",
+      "/Applications/Brave Browser.app"
+    ];
+    for (const appPath of candidates) {
+      if (existsSync5(appPath)) {
+        try {
+          await execFileAsync3("open", ["-na", appPath, "--args", `--app=${safeUrl}`, "--window-size=1280,860"], { timeout: 5000 });
+          return "已在独立常驻窗口打开";
+        } catch (err) {
+          console.error(`[local-obsidian-preview] 调用 ${appPath} 启动独立窗口失败，尝试降级:`, err);
+        }
+      }
+    }
+  }
+  await openUriWithSystem(safeUrl);
+  return "已在浏览器独立标签打开";
+}
 async function performExternalOpen(input2, knownRoots = []) {
   switch (input2.action) {
     case "obsidian": {
@@ -37653,7 +38492,7 @@ async function performExternalOpen(input2, knownRoots = []) {
       if (input2.url && input2.url.trim().toLowerCase().startsWith("obsidian://")) {
         targetUri = validateSafeExternalUrl(input2.url);
       } else if (input2.filePath && input2.filePath.trim()) {
-        const absFile = validateLocalPath(input2.filePath);
+        const absFile = validateLocalPath(input2.filePath, input2.vaultRoot);
         const vaultRoot = input2.vaultRoot?.trim() ? resolveInputPath(input2.vaultRoot) ?? detectVaultRoot(absFile, knownRoots).vaultRoot : detectVaultRoot(absFile, knownRoots).vaultRoot;
         targetUri = buildObsidianUri(vaultRoot, absFile);
       } else {
@@ -37661,13 +38500,13 @@ async function performExternalOpen(input2, knownRoots = []) {
       }
       await openUriWithSystem(targetUri);
       console.error(`[local-obsidian-preview] 已调用 Obsidian 打开: ${targetUri}`);
-      return { ok: true, message: `已在 Obsidian 中打开` };
+      return { ok: true, message: "已在 Obsidian 中打开" };
     }
     case "finder": {
       if (!input2.filePath?.trim()) {
         throw new Error("在访达中显示时必须提供 filePath");
       }
-      const absFile = validateLocalPath(input2.filePath);
+      const absFile = validateLocalPath(input2.filePath, input2.vaultRoot);
       await revealInFileManager(absFile);
       console.error(`[local-obsidian-preview] 已在访达中显示: ${absFile}`);
       return { ok: true, message: `已在访达中显示：${absFile}` };
@@ -37676,10 +38515,27 @@ async function performExternalOpen(input2, knownRoots = []) {
       if (!input2.filePath?.trim()) {
         throw new Error("用默认应用打开时必须提供 filePath");
       }
-      const absFile = validateLocalPath(input2.filePath);
+      const absFile = validateLocalPath(input2.filePath, input2.vaultRoot);
       await openUriWithSystem(absFile);
       console.error(`[local-obsidian-preview] 已用默认应用打开: ${absFile}`);
       return { ok: true, message: `已用默认应用打开：${absFile}` };
+    }
+    case "app": {
+      if (!input2.filePath?.trim()) {
+        throw new Error("用指定应用打开时必须提供 filePath");
+      }
+      const absFile = validateLocalPath(input2.filePath, input2.vaultRoot);
+      const appName = await openWithSpecificApp(absFile, input2.appPath, input2.bundleId);
+      console.error(`[local-obsidian-preview] 已调用本地应用 ${appName} 打开: ${absFile}`);
+      return { ok: true, message: `已用 ${appName} 打开` };
+    }
+    case "standalone": {
+      if (!input2.url?.trim()) {
+        throw new Error("打开独立常驻窗口时必须提供 url");
+      }
+      const message = await openStandaloneWindow(input2.url);
+      console.error(`[local-obsidian-preview] 已拉起独立常驻窗口: ${input2.url}`);
+      return { ok: true, message };
     }
     case "url": {
       if (!input2.url?.trim()) {
@@ -37697,15 +38553,15 @@ async function performExternalOpen(input2, knownRoots = []) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-obsidian-preview";
-var SERVER_VERSION = "1.3.1";
+var SERVER_VERSION = "1.4.0";
 var MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
 var MAX_EMBED_BYTES = 512 * 1024;
 var MAX_CONTENT_MATCH_BYTES = 10 * 1024 * 1024;
 var MAX_UNIVERSAL_TEXT_BYTES = Math.floor(1.5 * 1024 * 1024);
 function readUtf8PreviewSafely(absFile, maxBytes) {
-  const st = statSync5(absFile);
+  const st = statSync6(absFile);
   if (st.size <= maxBytes) {
-    return { text: readFileSync4(absFile, "utf-8"), truncated: false };
+    return { text: readFileSync6(absFile, "utf-8"), truncated: false };
   }
   const fd = openSync2(absFile, "r");
   try {
@@ -37725,34 +38581,34 @@ function parseDataDirArg(argv) {
   for (let i = 0;i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--data-dir" && i + 1 < argv.length && argv[i + 1].trim()) {
-      return resolve4(argv[i + 1].trim());
+      return resolve6(argv[i + 1].trim());
     }
     if (arg.startsWith("--data-dir=")) {
       const val = arg.slice("--data-dir=".length).trim();
       if (val) {
-        return resolve4(val);
+        return resolve6(val);
       }
     }
   }
-  return join4(homedir2(), ".gemini", "antigravity", "plugin_data", "local-obsidian-preview");
+  return join6(homedir4(), ".gemini", "antigravity", "plugin_data", "local-obsidian-preview");
 }
 function resolveUiHtmlPath() {
   const envPath = process.env.LMP_APP_HTML?.trim();
-  if (envPath && existsSync5(envPath)) {
+  if (envPath && existsSync6(envPath)) {
     return envPath;
   }
-  const currentDir = dirname5(fileURLToPath3(import.meta.url));
+  const currentDir = dirname6(fileURLToPath4(import.meta.url));
   const candidates = [
-    join4(currentDir, "ui.html"),
-    join4(currentDir, "..", "dist", "ui.html"),
-    join4(currentDir, "..", "..", "dist", "ui.html")
+    join6(currentDir, "ui.html"),
+    join6(currentDir, "..", "dist", "ui.html"),
+    join6(currentDir, "..", "..", "dist", "ui.html")
   ];
   for (const candidate of candidates) {
-    if (existsSync5(candidate)) {
+    if (existsSync6(candidate)) {
       return candidate;
     }
   }
-  return join4(currentDir, "..", "dist", "ui.html");
+  return join6(currentDir, "..", "dist", "ui.html");
 }
 function extractHeadingSection(content, targetHeading) {
   const normalizedTarget = targetHeading.trim().toLowerCase();
@@ -37793,26 +38649,80 @@ function extractHeadingSection(content, targetHeading) {
   return content;
 }
 async function createMarkdownServer(options = {}) {
-  const dataDir = options.dataDir ?? join4(homedir2(), ".gemini", "antigravity", "plugin_data", "local-obsidian-preview");
-  const brainDir = options.brainDir ?? (process.env.LMP_BRAIN_DIR?.trim() || join4(homedir2(), ".gemini", "antigravity", "brain"));
-  const statePath = join4(dataDir, "state.json");
+  const background = new Background(import.meta.url);
+  const dataDir = options.dataDir ?? join6(homedir4(), ".gemini", "antigravity", "plugin_data", "local-obsidian-preview");
+  const brainDir = options.brainDir ?? (process.env.LMP_BRAIN_DIR?.trim() || join6(homedir4(), ".gemini", "antigravity", "brain"));
+  const statePath = join6(dataDir, "state.json");
   const uiHtmlPath = options.uiHtmlPath ?? resolveUiHtmlPath();
   const enableSpotlight = options.enableSpotlight ?? process.platform === "darwin";
   const openExternal = options.openExternalFn ?? performExternalOpen;
   const copyImage = options.copyImageFn ?? copyImageFromInput;
+  const standaloneRpcMap = new Map;
+  let cachedUiHtml = null;
+  function renderUiShellHtml(renderOpts) {
+    if (!existsSync6(uiHtmlPath)) {
+      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
+    }
+    const st = statSync6(uiHtmlPath);
+    if (!cachedUiHtml || cachedUiHtml.path !== uiHtmlPath || cachedUiHtml.mtimeMs !== st.mtimeMs || cachedUiHtml.size !== st.size) {
+      cachedUiHtml = {
+        path: uiHtmlPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        html: readFileSync6(uiHtmlPath, "utf-8")
+      };
+    }
+    let html = cachedUiHtml.html.replaceAll("__LMP_ASSET_ORIGIN__", assetHttp.origin);
+    if (renderOpts?.standalone) {
+      const bootPayload = {
+        origin: assetHttp.origin,
+        token: renderOpts.standalone.token,
+        ...renderOpts.standalone.initialFile ? { initialFile: renderOpts.standalone.initialFile } : {}
+      };
+      const safeJson = JSON.stringify(bootPayload).replace(/</g, "\\u003c");
+      const bootScript = `<script>window.__LOP_STANDALONE__ = ${safeJson};</script>
+`;
+      if (html.includes("</head>")) {
+        html = html.replace("</head>", () => `${bootScript}</head>`);
+      } else {
+        html = `${bootScript}${html}`;
+      }
+    }
+    return html;
+  }
+  function registerSharedTool(name, config2, handler) {
+    j(server, name, config2, handler);
+    const rawSchema = config2.inputSchema;
+    const schema = rawSchema instanceof exports_external.ZodType ? rawSchema : exports_external.object(rawSchema ?? {});
+    standaloneRpcMap.set(name, { schema, handler });
+  }
   const assetHttp = await startAssetHttpServer({
     port: options.assetPort ?? 0,
-    vendorDir: options.vendorDir
+    vendorDir: options.vendorDir,
+    onProgressBeacon: (payload) => {
+      applyProgressPatch(payload, {
+        dataDir,
+        mediaPluginDataDir: options.mediaPluginDataDir
+      });
+    },
+    renderStandaloneHtml: ({ file: file2, token }) => renderUiShellHtml({ standalone: { initialFile: file2, token } }),
+    onStandaloneRpc: async (name, args) => {
+      const entry = standaloneRpcMap.get(name);
+      if (!entry) {
+        throw new Error(`工具 ${name} 不在允许的独立窗口 RPC 白名单中`);
+      }
+      const parsed = entry.schema.parse(args ?? {});
+      return await entry.handler(parsed);
+    }
   });
   const state = loadPersistedState(statePath);
-  let cachedUiHtml = null;
   function scheduleWarmIndex(vaultRoot) {
     if (!vaultRoot || isOverlyBroadMountRoot(vaultRoot))
       return;
     if (brainDir && isPathInsideRoot(vaultRoot, brainDir))
       return;
     setImmediate(() => {
-      warmVaultIndexAsync(vaultRoot);
+      background.run("warmVaultIndexAsync", vaultRoot).catch(() => {});
     });
   }
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
@@ -37827,9 +38737,9 @@ async function createMarkdownServer(options = {}) {
       const paths = [];
       for (const item of roots) {
         const resolved = typeof item?.uri === "string" ? resolveInputPath(item.uri) : null;
-        if (resolved && isPathAllowed(resolved) && existsSync5(resolved)) {
+        if (resolved && isPathAllowed(resolved) && existsSync6(resolved)) {
           try {
-            if (statSync5(resolved).isDirectory() && !paths.includes(resolved)) {
+            if (statSync6(resolved).isDirectory() && !paths.includes(resolved)) {
               paths.push(resolved);
             }
           } catch {}
@@ -37845,11 +38755,11 @@ async function createMarkdownServer(options = {}) {
     const seen = new Set;
     const addDir = (raw) => {
       const resolved = resolveInputPath(raw);
-      if (!resolved || !isPathAllowed(resolved) || !existsSync5(resolved) || isOverlyBroadMountRoot(resolved)) {
+      if (!resolved || !isPathAllowed(resolved) || !existsSync6(resolved) || isOverlyBroadMountRoot(resolved)) {
         return;
       }
       try {
-        if (!statSync5(resolved).isDirectory())
+        if (!statSync6(resolved).isDirectory())
           return;
         const realKey = resolveRealPathSafely(resolved);
         if (!seen.has(realKey)) {
@@ -37869,8 +38779,8 @@ async function createMarkdownServer(options = {}) {
     return result;
   }
   function pruneRecentEntries() {
-    const validFiles = state.recentFiles.filter((f) => isPathAllowed(f) && existsSync5(f) && isMarkdownFilename(f));
-    const validVaults = state.recentVaults.filter((v) => isPathAllowed(v) && existsSync5(v) && !isOverlyBroadMountRoot(v));
+    const validFiles = state.recentFiles.filter((f) => isPathAllowed(f) && existsSync6(f) && isMarkdownFilename(f));
+    const validVaults = state.recentVaults.filter((v) => isPathAllowed(v) && existsSync6(v) && !isOverlyBroadMountRoot(v));
     if (validFiles.length !== state.recentFiles.length || validVaults.length !== state.recentVaults.length) {
       state.recentFiles = validFiles;
       state.recentVaults = validVaults;
@@ -37880,10 +38790,10 @@ async function createMarkdownServer(options = {}) {
   async function openDocumentPayload(params) {
     const knownRoots = await collectKnownRoots(params.vaultRoot ? [params.vaultRoot] : []);
     let absFile = resolveInputPath(params.filePath);
-    if (!absFile && params.vaultRoot && !isAbsolute2(params.filePath)) {
+    if (!absFile && params.vaultRoot && !isAbsolute3(params.filePath)) {
       const absBase = resolveInputPath(params.vaultRoot);
       if (absBase) {
-        absFile = resolve4(absBase, params.filePath);
+        absFile = resolve6(absBase, params.filePath);
       }
     }
     if (!absFile) {
@@ -37892,30 +38802,31 @@ async function createMarkdownServer(options = {}) {
     if (!isPathAllowed(absFile)) {
       throw new Error("安全限制：禁止访问系统敏感目录或凭据文件");
     }
-    if (!existsSync5(absFile)) {
+    if (!existsSync6(absFile)) {
       throw new Error(`文件不存在：${absFile}`);
     }
-    const st = statSync5(absFile);
+    const st = statSync6(absFile);
     if (!st.isFile()) {
       throw new Error("目标路径不是普通文件");
     }
     const explicitVault = params.vaultRoot ? resolveInputPath(params.vaultRoot) : null;
-    const detected = explicitVault && isPathAllowed(explicitVault) && existsSync5(explicitVault) && isPathInsideRoot(absFile, explicitVault) ? {
+    const detected = explicitVault && isPathAllowed(explicitVault) && existsSync6(explicitVault) && isPathInsideRoot(absFile, explicitVault) ? {
       vaultRoot: explicitVault,
-      vaultName: basename2(explicitVault) || explicitVault,
-      hasObsidianConfig: existsSync5(join4(explicitVault, ".obsidian"))
+      vaultName: basename3(explicitVault) || explicitVault,
+      hasObsidianConfig: existsSync6(join6(explicitVault, ".obsidian"))
     } : detectVaultRoot(absFile, knownRoots, brainDir);
     const mount = assetHttp.registry.mount(detected.vaultRoot);
     if (!mount) {
       throw new Error(`无法挂载 Vault 根目录：${detected.vaultRoot}`);
     }
-    const content = readMarkdownFileSafely(absFile, MAX_DOCUMENT_BYTES);
-    const doc2 = buildMarkdownDocRecord(absFile, detected.vaultRoot, content);
+    const { content, doc: doc2 } = await background.run("openMarkdown", absFile, detected.vaultRoot, MAX_DOCUMENT_BYTES);
     if (!doc2) {
       throw new Error(`无法构建文档元数据：${absFile}`);
     }
     const activeScope = params.scope ?? state.treeScope ?? "all";
-    const vaultTree = params.includeTree === false ? [] : buildInitialLazyTree(detected.vaultRoot, doc2.relPath, activeScope);
+    const shouldLoadTree = params.includeTree === true || params.includeTree !== false && state.sidebarMode === "docked" && state.sidebarOpen;
+    const vaultTree = shouldLoadTree ? await background.run("buildInitialLazyTree", detected.vaultRoot, doc2.relPath, activeScope) : [];
+    const vaultTreeDeferred = !shouldLoadTree && params.includeTree !== false;
     const resolveAssetPrefixUrl = `${assetHttp.origin}${assetHttp.registry.buildVaultPrefixPath(mount.mountId)}`;
     if (params.remember !== false) {
       state.lastFile = absFile;
@@ -37934,15 +38845,42 @@ async function createMarkdownServer(options = {}) {
       doc: doc2,
       content,
       vaultTree,
+      vaultTreeDeferred,
       state,
       resolveAssetPrefixUrl,
       obsidianUri: doc2.obsidianUri,
-      mode: params.mode
+      mode: params.mode,
+      readingProgress: loadReadingProgress(absFile, dataDir),
+      mediaSession: buildRestoredMediaSession(detected.vaultRoot)
+    };
+  }
+  function buildRestoredMediaSession(vaultRoot) {
+    const session = loadMediaSession(dataDir);
+    if (!session.miniPlayer || !session.miniPlayer.active) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const mp = session.miniPlayer;
+    if (!isPathAllowed(mp.filePath) || !existsSync6(mp.filePath)) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const assetUrl = buildAssetHttpUrl(mp.filePath, vaultRoot);
+    if (!assetUrl) {
+      return { pref: session.pref, miniPlayer: null };
+    }
+    const sharedSec = loadSharedMediaProgress(mp.filePath, options.mediaPluginDataDir);
+    const currentTimeSec = sharedSec > 0 ? sharedSec : mp.currentTimeSec;
+    return {
+      pref: session.pref,
+      miniPlayer: {
+        ...mp,
+        currentTimeSec,
+        assetUrl
+      }
     };
   }
   function buildAssetHttpUrl(absAssetPath, vaultRoot) {
-    const absFile = resolve4(absAssetPath);
-    const absVault = resolve4(vaultRoot);
+    const absFile = resolve6(absAssetPath);
+    const absVault = resolve6(vaultRoot);
     if (isPathInsideRoot(absFile, absVault)) {
       const mount = assetHttp.registry.mount(absVault);
       if (mount) {
@@ -37972,24 +38910,13 @@ async function createMarkdownServer(options = {}) {
     mimeType: L,
     _meta: { ui: uiResourceMeta }
   }, async () => {
-    if (!existsSync5(uiHtmlPath)) {
-      throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
-    }
-    const st = statSync5(uiHtmlPath);
-    if (!cachedUiHtml || cachedUiHtml.path !== uiHtmlPath || cachedUiHtml.mtimeMs !== st.mtimeMs || cachedUiHtml.size !== st.size) {
-      cachedUiHtml = {
-        path: uiHtmlPath,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-        html: readFileSync4(uiHtmlPath, "utf-8")
-      };
-    }
+    const shellHtml = renderUiShellHtml();
     return {
       contents: [
         {
           uri: UI_RESOURCE_URI,
           mimeType: L,
-          text: cachedUiHtml.html,
+          text: shellHtml,
           _meta: { ui: uiResourceMeta }
         }
       ]
@@ -38038,7 +38965,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: payload
     };
   });
-  j(server, "preview_obsidian", {
+  registerSharedTool("preview_obsidian", {
     title: "Local Obsidian Preview",
     description: "打开反重力 Obsidian 预览面板，渲染本地 Markdown / Obsidian Vault 文档（无参时自动打开最近文件或工作区 README/重要文档）。",
     inputSchema: exports_external.object({
@@ -38068,13 +38995,13 @@ async function createMarkdownServer(options = {}) {
       if (!isPathAllowed(resolved)) {
         throw new Error("安全限制：禁止访问系统敏感目录或凭据文件");
       }
-      if (!existsSync5(resolved)) {
+      if (!existsSync6(resolved)) {
         throw new Error(`路径不存在：${resolved}`);
       }
-      const st = statSync5(resolved);
+      const st = statSync6(resolved);
       if (st.isDirectory()) {
         explicitVaultRoot = resolved;
-        const picked = pickDefaultMarkdownFromIndex(resolved, []);
+        const picked = await background.run("pickDefaultMarkdownFromIndex", resolved, []);
         if (!picked) {
           throw new Error(`目录中未找到 Markdown 文档：${resolved}`);
         }
@@ -38083,12 +39010,12 @@ async function createMarkdownServer(options = {}) {
         targetFile = resolved;
       }
     } else {
-      if (state.lastFile && isPathAllowed(state.lastFile) && existsSync5(state.lastFile) && isMarkdownFilename(state.lastFile)) {
+      if (state.lastFile && isPathAllowed(state.lastFile) && existsSync6(state.lastFile) && isMarkdownFilename(state.lastFile)) {
         targetFile = state.lastFile;
       }
       if (!targetFile) {
         for (const root of knownRoots) {
-          const picked = pickDefaultMarkdownFromIndex(root, state.recentFiles);
+          const picked = await background.run("pickDefaultMarkdownFromIndex", root, state.recentFiles);
           if (picked) {
             targetFile = picked;
             explicitVaultRoot = root;
@@ -38120,7 +39047,7 @@ async function createMarkdownServer(options = {}) {
           obsidianUri: ""
         },
         content: "",
-        vaultTree: buildInitialLazyTree(fallbackVault.vaultRoot, "", state.treeScope ?? "all"),
+        vaultTree: await background.run("buildInitialLazyTree", fallbackVault.vaultRoot, "", state.treeScope ?? "all"),
         state,
         resolveAssetPrefixUrl: prefixUrl,
         obsidianUri: "",
@@ -38155,7 +39082,7 @@ async function createMarkdownServer(options = {}) {
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
-    const targetName = basename2(args.fileName);
+    const targetName = basename3(args.fileName);
     const targetHash = args.sha256.toLowerCase();
     const targetSize = args.byteLength;
     const unmatched = { found: false };
@@ -38167,14 +39094,14 @@ async function createMarkdownServer(options = {}) {
     }
     const knownRoots = await collectKnownRoots();
     const checkedRealPaths = new Set;
-    const tryMatch = (candidatePath, matchedBy) => {
-      const absCandidate = resolve4(candidatePath);
+    const tryMatch = async (candidatePath, matchedBy) => {
+      const absCandidate = resolve6(candidatePath);
       const realKey = resolveRealPathSafely(absCandidate);
       if (checkedRealPaths.has(realKey)) {
         return null;
       }
       checkedRealPaths.add(realKey);
-      if (!verifyFileContentMatches(absCandidate, targetSize, targetHash)) {
+      if (!await background.run("verifyFileContentMatches", absCandidate, targetSize, targetHash)) {
         return null;
       }
       const detected = detectVaultRoot(absCandidate, knownRoots, brainDir);
@@ -38194,8 +39121,7 @@ async function createMarkdownServer(options = {}) {
             filePath: hit.filePath,
             vaultRoot: hit.vaultRoot,
             mode: "file_viewer",
-            remember: true,
-            includeTree: true
+            remember: true
           });
         } catch (err) {
           console.error("[local-obsidian-preview] includeDocument 构建失败:", err);
@@ -38209,57 +39135,92 @@ async function createMarkdownServer(options = {}) {
     if (args.resourceUri?.trim()) {
       const uriPath = resolveInputPath(args.resourceUri);
       if (uriPath && isMarkdownFilename(uriPath)) {
-        const hit = tryMatch(uriPath, "roots");
+        const hit = await tryMatch(uriPath, "roots");
         if (hit)
           return await finish(hit);
       }
     }
-    const rootCandidates = findMarkdownCandidatesInRoots(knownRoots, targetName, targetSize);
+    const rootCandidates = await background.run("findMarkdownCandidatesInRoots", knownRoots, targetName, targetSize);
     for (const candidate of rootCandidates) {
-      const hit = tryMatch(candidate, "roots");
+      const hit = await tryMatch(candidate, "roots");
       if (hit)
         return await finish(hit);
     }
     const recentList = [state.lastFile, ...state.recentFiles].filter((item) => typeof item === "string" && item.trim().length > 0);
     for (const recentFile of recentList) {
-      if (isSameFilename(basename2(recentFile), targetName)) {
-        const hit = tryMatch(recentFile, "recent");
+      if (isSameFilename(basename3(recentFile), targetName)) {
+        const hit = await tryMatch(recentFile, "recent");
         if (hit)
           return await finish(hit);
       }
     }
     const checkedDirs = new Set;
     for (const recentFile of recentList) {
-      const dir = dirname5(recentFile);
+      const dir = dirname6(recentFile);
       if (!dir || checkedDirs.has(dir))
         continue;
       checkedDirs.add(dir);
-      const hit = tryMatch(join4(dir, targetName), "recent");
+      const hit = await tryMatch(join6(dir, targetName), "recent");
       if (hit)
         return await finish(hit);
     }
     if (enableSpotlight) {
       const spotlightCandidates = await findMarkdownCandidatesViaSpotlight(targetName, targetSize);
       for (const candidate of spotlightCandidates) {
-        const hit = tryMatch(candidate, "spotlight");
+        const hit = await tryMatch(candidate, "spotlight");
         if (hit)
           return await finish(hit);
       }
     }
     if (brainDir) {
-      const brainCandidates = findMarkdownCandidatesInBrainDir(brainDir, targetName, targetSize);
+      const brainCandidates = await background.run("findMarkdownCandidatesInBrainDir", brainDir, targetName, targetSize);
       for (const candidate of brainCandidates) {
-        const hit = tryMatch(candidate, "brain");
+        const hit = await tryMatch(candidate, "brain");
         if (hit)
           return await finish(hit);
       }
+    }
+    const uniqueNameMap = new Map;
+    const registerUnique = (candidatePath) => {
+      if (!candidatePath || !isMarkdownFilename(candidatePath) || !isPathAllowed(candidatePath) || !existsSync6(candidatePath)) {
+        return;
+      }
+      try {
+        if (!statSync6(candidatePath).isFile())
+          return;
+        if (!isSameFilename(basename3(candidatePath), targetName))
+          return;
+        const realKey = resolveRealPathSafely(candidatePath);
+        if (!uniqueNameMap.has(realKey)) {
+          uniqueNameMap.set(realKey, resolve6(candidatePath));
+        }
+      } catch {}
+    };
+    for (const recentFile of recentList) {
+      registerUnique(recentFile);
+    }
+    const nameOnlyCandidates = await background.run("findMarkdownCandidatesInRoots", knownRoots, targetName);
+    for (const candidate of nameOnlyCandidates) {
+      registerUnique(candidate);
+    }
+    if (uniqueNameMap.size === 1) {
+      const [onlyPath] = [...uniqueNameMap.values()];
+      const detected = detectVaultRoot(onlyPath, knownRoots, brainDir);
+      return await finish({
+        found: true,
+        filePath: onlyPath,
+        vaultRoot: detected.vaultRoot,
+        vaultName: detected.vaultName,
+        hasObsidianConfig: detected.hasObsidianConfig,
+        matchedBy: "unique_name"
+      });
     }
     return {
       content: [{ type: "text", text: "unmatched" }],
       structuredContent: unmatched
     };
   });
-  j(server, "app_open_document", {
+  registerSharedTool("app_open_document", {
     title: "Open Markdown Document",
     description: "按绝对路径或 Vault 内相对路径打开 Markdown 文档并返回完整 DocumentPayload",
     inputSchema: exports_external.object({
@@ -38281,7 +39242,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: payload
     };
   });
-  j(server, "app_open_file", {
+  registerSharedTool("app_open_file", {
     title: "Open Any Vault File",
     description: "打开 Vault 内任意非 Markdown 文件并返回原地预览载荷（HTML/视频/音频/图片/PDF/代码文本）",
     inputSchema: exports_external.object({
@@ -38292,10 +39253,10 @@ async function createMarkdownServer(options = {}) {
   }, async (args) => {
     const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
     let absFile = resolveInputPath(args.filePath);
-    if (!absFile && args.vaultRoot && !isAbsolute2(args.filePath)) {
+    if (!absFile && args.vaultRoot && !isAbsolute3(args.filePath)) {
       const absBase = resolveInputPath(args.vaultRoot);
       if (absBase) {
-        absFile = resolve4(absBase, args.filePath);
+        absFile = resolve6(absBase, args.filePath);
       }
     }
     if (!absFile) {
@@ -38304,24 +39265,24 @@ async function createMarkdownServer(options = {}) {
     if (!isPathAllowed(absFile)) {
       throw new Error("安全限制：禁止访问系统敏感目录或凭据文件");
     }
-    if (!existsSync5(absFile)) {
+    if (!existsSync6(absFile)) {
       throw new Error(`文件不存在：${absFile}`);
     }
-    const st = statSync5(absFile);
+    const st = statSync6(absFile);
     if (!st.isFile()) {
       throw new Error("目标路径不是普通文件");
     }
     const explicitVault = args.vaultRoot ? resolveInputPath(args.vaultRoot) : null;
-    const detected = explicitVault && isPathAllowed(explicitVault) && existsSync5(explicitVault) && isPathInsideRoot(absFile, explicitVault) ? {
+    const detected = explicitVault && isPathAllowed(explicitVault) && existsSync6(explicitVault) && isPathInsideRoot(absFile, explicitVault) ? {
       vaultRoot: explicitVault,
-      vaultName: basename2(explicitVault) || explicitVault,
-      hasObsidianConfig: existsSync5(join4(explicitVault, ".obsidian"))
+      vaultName: basename3(explicitVault) || explicitVault,
+      hasObsidianConfig: existsSync6(join6(explicitVault, ".obsidian"))
     } : detectVaultRoot(absFile, knownRoots, brainDir);
     assetHttp.registry.mount(detected.vaultRoot);
     const assetUrl = buildAssetHttpUrl(absFile, detected.vaultRoot);
-    const fileUri = pathToFileURL2(absFile).href;
+    const fileUri = pathToFileURL3(absFile).href;
     const fileKind = classifyFileKind(absFile);
-    const relPath = isPathInsideRoot(absFile, detected.vaultRoot) ? toPosixRelativePath(detected.vaultRoot, absFile) : basename2(absFile);
+    const relPath = isPathInsideRoot(absFile, detected.vaultRoot) ? toPosixRelativePath(detected.vaultRoot, absFile) : basename3(absFile);
     let textContent;
     let textTruncated;
     if (fileKind === "html" || fileKind === "code" || fileKind === "text") {
@@ -38333,6 +39294,7 @@ async function createMarkdownServer(options = {}) {
         console.error("[local-obsidian-preview] 读取文本预览失败:", err);
       }
     }
+    const isAv = fileKind === "video" || fileKind === "audio";
     const payload = {
       assetOrigin: assetHttp.origin,
       vaultRoot: detected.vaultRoot,
@@ -38341,22 +39303,45 @@ async function createMarkdownServer(options = {}) {
       fileKind,
       path: absFile,
       relPath,
-      name: basename2(absFile),
-      ext: extname4(absFile).toLowerCase(),
+      name: basename3(absFile),
+      ext: extname5(absFile).toLowerCase(),
       size: st.size,
       mtimeMs: st.mtimeMs,
       assetUrl,
       fileUri,
       obsidianUri: buildObsidianUri(detected.vaultRoot, absFile),
       textContent,
-      textTruncated
+      textTruncated,
+      savedProgressSec: isAv ? loadSharedMediaProgress(absFile, options.mediaPluginDataDir) : undefined,
+      mediaPref: isAv ? loadMediaSession(dataDir).pref : undefined
     };
     return {
       content: [{ type: "text", text: `file:${absFile} (${fileKind})` }],
       structuredContent: payload
     };
   });
-  j(server, "app_resolve_link", {
+  async function linkContext(args) {
+    const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
+    const absSource = resolveInputPath(args.sourceFilePath) ?? resolve6(args.sourceFilePath);
+    const vaultRoot = args.vaultRoot?.trim() ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
+    return { absSource, vaultRoot };
+  }
+  registerSharedTool("app_resolve_links", {
+    title: "批量解析嵌入附件",
+    description: "同一篇文档的短文件名附件按输入顺序返回地址",
+    inputSchema: exports_external.object({
+      links: exports_external.array(exports_external.string().max(4096)).min(1).max(128),
+      sourceFilePath: exports_external.string(),
+      vaultRoot: exports_external.string().optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const { absSource, vaultRoot } = await linkContext(args);
+    const paths = await background.run("resolveLinks", args.links, absSource, vaultRoot);
+    const urls = paths.map((path) => path ? buildAssetHttpUrl(path, vaultRoot) : null);
+    return { content: [{ type: "text", text: "附件解析完成" }], structuredContent: { urls } };
+  });
+  registerSharedTool("app_resolve_link", {
     title: "Resolve WikiLink Or Relative Link",
     description: "解析 [[WikiLink]]、相对路径或附件引用，返回目标文档路径或可访问本地 HTTP 资源 URL",
     inputSchema: exports_external.object({
@@ -38366,21 +39351,20 @@ async function createMarkdownServer(options = {}) {
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
-    const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-    const absSource = resolveInputPath(args.sourceFilePath) ?? resolve4(args.sourceFilePath);
-    const vaultRoot = args.vaultRoot?.trim() ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
-    const resolved = resolveWikiOrRelativeLink({
+    const { absSource, vaultRoot } = await linkContext(args);
+    const resolved = await background.run("resolveWikiOrRelativeLink", {
       link: args.link,
       sourceFilePath: absSource,
-      vaultRoot,
-      buildAssetUrl: (absAsset) => buildAssetHttpUrl(absAsset, vaultRoot)
+      vaultRoot
     });
+    if (resolved.isAsset && resolved.targetPath)
+      resolved.assetUrl = buildAssetHttpUrl(resolved.targetPath, vaultRoot);
     return {
       content: [{ type: "text", text: resolved.found ? `resolved:${resolved.targetPath}` : "not_found" }],
       structuredContent: resolved
     };
   });
-  j(server, "app_read_embed", {
+  registerSharedTool("app_read_embed", {
     title: "Read Embedded Note",
     description: "安全读取 ![[子笔记]] 或 ![[子笔记#章节]] 嵌入内容",
     inputSchema: exports_external.object({
@@ -38391,11 +39375,9 @@ async function createMarkdownServer(options = {}) {
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
-    const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-    const absSource = resolveInputPath(args.sourceFilePath) ?? resolve4(args.sourceFilePath);
-    const vaultRoot = args.vaultRoot?.trim() ? resolveInputPath(args.vaultRoot) ?? detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot : detectVaultRoot(absSource, knownRoots, brainDir).vaultRoot;
+    const { absSource, vaultRoot } = await linkContext(args);
     const rawLink = args.heading ? `${args.target}#${args.heading}` : args.target;
-    const resolved = resolveWikiOrRelativeLink({
+    const resolved = await background.run("resolveWikiOrRelativeLink", {
       link: rawLink,
       sourceFilePath: absSource,
       vaultRoot
@@ -38410,7 +39392,7 @@ async function createMarkdownServer(options = {}) {
         structuredContent: fail
       };
     }
-    const rawContent = readMarkdownFileSafely(resolved.targetPath, MAX_EMBED_BYTES);
+    const rawContent = await background.run("readMarkdownFileSafely", resolved.targetPath, MAX_EMBED_BYTES);
     const heading = args.heading?.trim() || resolved.heading;
     const finalContent = heading ? extractHeadingSection(rawContent, heading) : rawContent;
     const result = {
@@ -38427,7 +39409,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: result
     };
   });
-  j(server, "app_stat_document", {
+  registerSharedTool("app_stat_document", {
     title: "Stat Markdown Document",
     description: "返回文档最新 fingerprint、大小与修改时间，供前端 2 秒自动热刷新",
     inputSchema: exports_external.object({
@@ -38442,7 +39424,7 @@ async function createMarkdownServer(options = {}) {
     if (!isPathAllowed(absFile)) {
       throw new Error("安全限制：禁止探测敏感路径");
     }
-    const fp = computeDocumentFingerprint(absFile);
+    const fp = await background.run("computeDocumentFingerprint", absFile);
     const result = {
       exists: fp.exists,
       fingerprint: fp.fingerprint,
@@ -38454,7 +39436,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: result
     };
   });
-  j(server, "app_get_vault_tree", {
+  registerSharedTool("app_get_vault_tree", {
     title: "Get Vault Tree",
     description: "获取或刷新指定 Vault 根目录的文件树",
     inputSchema: exports_external.object({
@@ -38467,9 +39449,9 @@ async function createMarkdownServer(options = {}) {
   }, async (args) => {
     const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
     const requested = args.vaultRoot?.trim() ? resolveInputPath(args.vaultRoot) : null;
-    const targetRoot = requested && isPathAllowed(requested) && existsSync5(requested) ? requested : knownRoots[0] || process.cwd();
+    const targetRoot = requested && isPathAllowed(requested) && existsSync6(requested) ? requested : knownRoots[0] || process.cwd();
     if (args.refresh) {
-      invalidateVaultIndex(targetRoot);
+      await background.run("invalidateVaultIndex", targetRoot);
     }
     const detected = detectVaultRoot(targetRoot, knownRoots, brainDir);
     const activeScope = args.scope ?? state.treeScope ?? "all";
@@ -38480,7 +39462,7 @@ async function createMarkdownServer(options = {}) {
         activeRel = toPosixRelativePath(detected.vaultRoot, absActive);
       }
     }
-    const vaultTree = buildInitialLazyTree(detected.vaultRoot, activeRel, activeScope);
+    const vaultTree = await background.run("buildInitialLazyTree", detected.vaultRoot, activeRel, activeScope);
     const result = {
       vaultRoot: detected.vaultRoot,
       vaultName: detected.vaultName,
@@ -38492,7 +39474,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: result
     };
   });
-  j(server, "app_list_dir", {
+  registerSharedTool("app_list_dir", {
     title: "List Vault Directory",
     description: "极速单层列出 Vault 内指定子目录的内容（供懒加载树展开）",
     inputSchema: exports_external.object({
@@ -38503,17 +39485,17 @@ async function createMarkdownServer(options = {}) {
     _meta: APP_ONLY_META
   }, async (args) => {
     const absVault = resolveInputPath(args.vaultRoot);
-    if (!absVault || !isPathAllowed(absVault) || !existsSync5(absVault)) {
+    if (!absVault || !isPathAllowed(absVault) || !existsSync6(absVault)) {
       throw new Error(`无效的 Vault 根目录：${args.vaultRoot}`);
     }
     const scope = args.scope ?? state.treeScope ?? "all";
-    const result = listVaultDirectory(absVault, args.relDir ?? "", scope);
+    const result = await background.run("listVaultDirectory", absVault, args.relDir ?? "", scope);
     return {
       content: [{ type: "text", text: `dir:${result.relDir || "."} (${result.entries.length})` }],
       structuredContent: result
     };
   });
-  j(server, "app_search_files", {
+  registerSharedTool("app_search_files", {
     title: "Search Vault Files",
     description: "基于全库高速索引按关键字搜索文件名与路径（支持多词 AND）",
     inputSchema: exports_external.object({
@@ -38525,17 +39507,17 @@ async function createMarkdownServer(options = {}) {
     _meta: APP_ONLY_META
   }, async (args) => {
     const absVault = resolveInputPath(args.vaultRoot);
-    if (!absVault || !isPathAllowed(absVault) || !existsSync5(absVault)) {
+    if (!absVault || !isPathAllowed(absVault) || !existsSync6(absVault)) {
       throw new Error(`无效的 Vault 根目录：${args.vaultRoot}`);
     }
     const scope = args.scope ?? state.treeScope ?? "all";
-    const result = searchVaultFiles(absVault, args.query, scope, args.limit ?? 120);
+    const result = await background.run("searchVaultFiles", absVault, args.query, scope, args.limit ?? 120);
     return {
       content: [{ type: "text", text: `search:${result.query} (${result.total})` }],
       structuredContent: result
     };
   });
-  j(server, "app_update_state", {
+  registerSharedTool("app_update_state", {
     title: "Update Preview Preferences",
     description: "更新并持久化用户偏好设置（宽度、主题、侧栏、导览线图钉、最近文件等）",
     inputSchema: exports_external.object({
@@ -38551,6 +39533,7 @@ async function createMarkdownServer(options = {}) {
       sidebarMode: exports_external.enum(["floating", "docked"]).optional(),
       sidebarWidth: exports_external.number().min(200).max(520).optional(),
       inlineMediaPreview: exports_external.boolean().optional(),
+      mermaidStyle: exports_external.enum(["beautiful", "classic", "handDrawn"]).optional(),
       findBarPos: exports_external.object({
         right: exports_external.number().min(0).max(1e4),
         top: exports_external.number().min(0).max(1e4)
@@ -38594,6 +39577,9 @@ async function createMarkdownServer(options = {}) {
     if (typeof args.inlineMediaPreview === "boolean") {
       state.inlineMediaPreview = args.inlineMediaPreview;
     }
+    if (args.mermaidStyle) {
+      state.mermaidStyle = args.mermaidStyle;
+    }
     if (args.findBarPos !== undefined) {
       state.findBarPos = args.findBarPos ? {
         right: Math.round(args.findBarPos.right),
@@ -38606,7 +39592,7 @@ async function createMarkdownServer(options = {}) {
       structuredContent: { state }
     };
   });
-  j(server, "app_copy_image", {
+  registerSharedTool("app_copy_image", {
     title: "Copy Image To Clipboard",
     description: "将 base64 Data URL 或本地光栅图片写入系统原生剪贴板",
     inputSchema: exports_external.object({
@@ -38625,25 +39611,138 @@ async function createMarkdownServer(options = {}) {
       structuredContent: { ok: true, message: `已复制图片 (${copied.bytes} bytes)` }
     };
   });
-  j(server, "app_open_external", {
+  registerSharedTool("app_open_external", {
     title: "Open Externally",
-    description: "支持在 Obsidian 打开、在访达显示、用默认应用打开或打开安全外部链接",
+    description: "支持在 Obsidian 打开、在访达显示、用默认/指定本地应用打开、打开独立常驻窗口或安全外部链接",
     inputSchema: exports_external.object({
-      action: exports_external.enum(["obsidian", "finder", "default", "url"]),
+      action: exports_external.enum(["obsidian", "finder", "default", "url", "app", "standalone"]),
       filePath: exports_external.string().optional(),
       url: exports_external.string().optional(),
-      vaultRoot: exports_external.string().optional()
+      vaultRoot: exports_external.string().optional(),
+      appPath: exports_external.string().optional(),
+      bundleId: exports_external.string().optional()
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
     const knownRoots = await collectKnownRoots(args.vaultRoot ? [args.vaultRoot] : []);
-    const result = await openExternal(args, knownRoots);
+    let effectiveArgs = args;
+    if (args.action === "standalone") {
+      let query = "";
+      if (args.filePath?.trim()) {
+        const absFile = resolveInputPath(args.filePath);
+        if (!absFile) {
+          throw new Error("独立窗口 filePath 必须是合法的本地绝对路径或 file:// URI");
+        }
+        if (!isPathAllowed(absFile)) {
+          throw new Error("安全限制：禁止访问系统敏感目录或凭据文件");
+        }
+        query = `?file=${encodeURIComponent(absFile)}`;
+      }
+      effectiveArgs = {
+        ...args,
+        url: `${assetHttp.origin}/standalone${query}`
+      };
+    }
+    const result = await openExternal(effectiveArgs, knownRoots);
     return {
       content: [{ type: "text", text: result.message || "ok" }],
       structuredContent: result
     };
   });
+  registerSharedTool("app_list_open_apps", {
+    title: "List Local Open-With Apps",
+    description: "枚举本机支持打开目标音视频文件的播放器应用列表（默认应用置顶）",
+    inputSchema: exports_external.object({
+      filePath: exports_external.string(),
+      vaultRoot: exports_external.string().optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const result = await listOpenWithApps(args.filePath, args.vaultRoot);
+    return {
+      content: [{ type: "text", text: `apps:${result.apps.length}` }],
+      structuredContent: result
+    };
+  });
+  registerSharedTool("app_handoff_media_plugin", {
+    title: "Handoff To Local Media Preview",
+    description: "将目标音视频当前播放进度原子同步至反重力影音预览插件（local-media-preview）以便无缝续播",
+    inputSchema: exports_external.object({
+      filePath: exports_external.string(),
+      vaultRoot: exports_external.string().optional(),
+      currentTimeSec: exports_external.number().min(0).max(864000).optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const result = handoffToLocalMediaPreview(args, options.mediaPluginDataDir);
+    return {
+      content: [{ type: "text", text: `handoff:${result.filePath}` }],
+      structuredContent: result
+    };
+  });
+  registerSharedTool("app_save_progress", {
+    title: "Save Cross-Session Progress",
+    description: "保存音视频共享播放进度、Markdown 阅读滚动位置与悬浮小窗快照，支持跨会话自动恢复",
+    inputSchema: exports_external.object({
+      media: exports_external.object({
+        filePath: exports_external.string(),
+        currentTimeSec: exports_external.number().min(0).max(864000),
+        durationSec: exports_external.number().min(0).max(864000).optional()
+      }).optional(),
+      reading: exports_external.object({
+        filePath: exports_external.string(),
+        scrollTop: exports_external.number().min(0),
+        scrollRatio: exports_external.number().min(0).max(1),
+        activeHeadingId: exports_external.string().optional()
+      }).optional(),
+      session: exports_external.object({
+        pref: exports_external.object({
+          playbackRate: exports_external.number().min(0.5).max(4).optional(),
+          volume: exports_external.number().min(0).max(1).optional(),
+          muted: exports_external.boolean().optional()
+        }).optional(),
+        miniPlayer: exports_external.object({
+          active: exports_external.boolean(),
+          filePath: exports_external.string(),
+          kind: exports_external.enum(["video", "audio"]),
+          title: exports_external.string(),
+          rawTarget: exports_external.string().optional(),
+          currentTimeSec: exports_external.number().min(0),
+          playbackRate: exports_external.number().min(0.5).max(4),
+          size: exports_external.enum(["s", "m", "l"]),
+          customPos: exports_external.object({ left: exports_external.number(), top: exports_external.number() }).nullable().optional(),
+          updatedAt: exports_external.number()
+        }).nullable().optional()
+      }).optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    applyProgressPatch(args, {
+      dataDir,
+      mediaPluginDataDir: options.mediaPluginDataDir
+    });
+    return {
+      content: [{ type: "text", text: "saved" }],
+      structuredContent: { ok: true }
+    };
+  });
+  registerSharedTool("app_get_media_progress", {
+    title: "Get Shared Media Progress",
+    description: "读取指定音视频在双插件共享账本中的断点秒数及默认播放偏好",
+    inputSchema: exports_external.object({
+      filePath: exports_external.string()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const seconds = loadSharedMediaProgress(args.filePath, options.mediaPluginDataDir);
+    const pref = loadMediaSession(dataDir).pref;
+    return {
+      content: [{ type: "text", text: `progress:${seconds}` }],
+      structuredContent: { filePath: args.filePath, seconds, pref }
+    };
+  });
   const close = async () => {
+    background.close();
     cachedUiHtml = null;
     try {
       await server.close();
@@ -38652,8 +39751,8 @@ async function createMarkdownServer(options = {}) {
   };
   return { server, assetHttp, close };
 }
-var currentEntryPath = fileURLToPath3(import.meta.url);
-var invokedPath = process.argv[1] ? resolve4(process.argv[1]) : "";
+var currentEntryPath = fileURLToPath4(import.meta.url);
+var invokedPath = process.argv[1] ? resolve6(process.argv[1]) : "";
 if (invokedPath && resolveRealPathSafely(invokedPath) === resolveRealPathSafely(currentEntryPath)) {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   createMarkdownServer({ dataDir }).then(async (runtime) => {

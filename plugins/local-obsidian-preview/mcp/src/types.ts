@@ -10,6 +10,9 @@
 /** 主题模式 */
 export type ThemeMode = 'light' | 'dark' | 'system';
 
+/** Mermaid 图表默认渲染风格 */
+export type MermaidStyle = 'beautiful' | 'classic' | 'handDrawn';
+
 /** 正文阅读宽度模式 */
 export type WidthMode = 'comfortable' | 'wide' | 'full';
 
@@ -205,6 +208,8 @@ export interface PersistedState {
   sidebarWidth?: number;
   /** 是否开启可见式内联媒体画廊预览（默认 true） */
   inlineMediaPreview?: boolean;
+  /** Mermaid 图表默认渲染风格（默认 beautiful：精致现代 + 官方兜底） */
+  mermaidStyle?: MermaidStyle;
   /** 浮动页内查找条位置 */
   findBarPos?: FindBarPosition | null;
 }
@@ -245,6 +250,8 @@ export interface DocumentPayload {
   content: string;
   /** Vault 目录树 */
   vaultTree: VaultTreeNode[];
+  /** 为 true 时表示首屏已跳过目录树扫描，前端可在空闲或展开侧栏时再懒拉取 */
+  vaultTreeDeferred?: boolean;
   /** 最新持久化状态 */
   state: PersistedState;
   /** 附件挂载基础 URL 前缀（如 http://127.0.0.1:49152/vault/<mountId>/） */
@@ -253,6 +260,10 @@ export interface DocumentPayload {
   obsidianUri: string;
   /** 当前运行模式 */
   mode: AppMode;
+  /** 上次阅读位置（跨会话记忆） */
+  readingProgress?: ReadingProgressEntry | null;
+  /** 上次悬浮小窗与默认播放偏好快照（跨会话恢复） */
+  mediaSession?: RestoredMediaSession;
 }
 
 /** view_obsidian_file 工具首屏返回载荷 */
@@ -295,7 +306,48 @@ export interface ResolvedLinkResult {
 }
 
 /** 外部打开动作 */
-export type ExternalOpenAction = 'obsidian' | 'finder' | 'default' | 'url';
+export type ExternalOpenAction = 'obsidian' | 'finder' | 'default' | 'url' | 'app' | 'standalone';
+
+/** 本机打开方式应用描述（支持 macOS 默认标记与 Bundle ID） */
+export interface OpenWithAppItem {
+  /** 应用显示名 */
+  name: string;
+  /** 本地 .app 绝对路径 */
+  path: string;
+  /** macOS Bundle ID */
+  bundleId: string;
+  /** 是否为系统默认关联应用 */
+  isDefault: boolean;
+}
+
+/** 枚举本机播放器入参 */
+export interface ListOpenAppsInput {
+  filePath: string;
+  vaultRoot?: string;
+}
+
+/** 枚举本机播放器结果 */
+export interface ListOpenAppsResult {
+  filePath: string;
+  defaultApp: OpenWithAppItem | null;
+  apps: OpenWithAppItem[];
+  canReveal: boolean;
+}
+
+/** 进度接力至反重力影音预览插件入参 */
+export interface HandoffMediaPluginInput {
+  filePath: string;
+  vaultRoot?: string;
+  currentTimeSec?: number;
+}
+
+/** 进度接力至反重力影音预览插件结果 */
+export interface HandoffMediaPluginResult {
+  ok: boolean;
+  filePath: string;
+  fileUri: string;
+  syncedSeconds?: number;
+}
 
 /** 外部打开应用描述 */
 export interface ExternalOpenApp {
@@ -324,7 +376,7 @@ export interface ResolveFileByContentResult {
   vaultRoot?: string;
   vaultName?: string;
   hasObsidianConfig?: boolean;
-  matchedBy?: 'roots' | 'recent' | 'spotlight' | 'brain';
+  matchedBy?: 'roots' | 'recent' | 'spotlight' | 'brain' | 'unique_name';
   /** includeDocument=true 且命中时返回的完整文档载荷 */
   documentPayload?: DocumentPayload;
 }
@@ -376,6 +428,80 @@ export interface UniversalFilePayload {
   textContent?: string;
   /** 文本内容因体积上限截断时为 true */
   textTruncated?: boolean;
+  /** 共享账本中记录的上次播放秒数（仅视频/音频） */
+  savedProgressSec?: number;
+  /** 默认播放偏好（倍速/音量/静音） */
+  mediaPref?: MediaPlaybackPref;
+}
+
+/* ========================= 跨会话进度持久化类型 ========================= */
+
+/** Markdown 文档阅读位置记录 */
+export interface ReadingProgressEntry {
+  fileId: string;
+  filePath: string;
+  mtimeMs: number;
+  scrollTop: number;
+  scrollRatio: number;
+  activeHeadingId?: string;
+  updatedAt: number;
+}
+
+/** 音视频默认播放偏好 */
+export interface MediaPlaybackPref {
+  playbackRate: number;
+  volume: number;
+  muted: boolean;
+}
+
+/** 悬浮小窗快照（落盘） */
+export interface MiniPlayerSnapshot {
+  active: boolean;
+  filePath: string;
+  kind: 'video' | 'audio';
+  title: string;
+  rawTarget?: string;
+  currentTimeSec: number;
+  playbackRate: number;
+  size: 's' | 'm' | 'l';
+  customPos?: { left: number; top: number } | null;
+  updatedAt: number;
+}
+
+/** 带可访问 assetUrl 的悬浮小窗恢复快照 */
+export interface RestoredMiniPlayerSnapshot extends MiniPlayerSnapshot {
+  assetUrl: string;
+}
+
+/** 落盘的媒体会话快照 */
+export interface MediaSessionSnapshot {
+  pref: MediaPlaybackPref;
+  miniPlayer: MiniPlayerSnapshot | null;
+}
+
+/** 返回给前端的媒体会话恢复载荷 */
+export interface RestoredMediaSession {
+  pref: MediaPlaybackPref;
+  miniPlayer: RestoredMiniPlayerSnapshot | null;
+}
+
+/** sendBeacon / app_save_progress 共用的增量进度载荷 */
+export interface ProgressBeaconPayload {
+  media?: {
+    filePath: string;
+    currentTimeSec: number;
+    durationSec?: number;
+  };
+  reading?: {
+    filePath: string;
+    scrollTop: number;
+    scrollRatio: number;
+    activeHeadingId?: string;
+  };
+  session?: {
+    pref?: Partial<MediaPlaybackPref>;
+    miniPlayer?: MiniPlayerSnapshot | null;
+  };
 }
 
 export interface ListDirInput {
@@ -479,6 +605,8 @@ export interface OpenExternalInput {
   filePath?: string;
   url?: string;
   vaultRoot?: string;
+  appPath?: string;
+  bundleId?: string;
 }
 
 export interface OpenExternalResult {
@@ -523,5 +651,6 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   sidebarMode: 'floating',
   sidebarWidth: 280,
   inlineMediaPreview: true,
+  mermaidStyle: 'beautiful',
   findBarPos: null,
 };

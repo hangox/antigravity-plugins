@@ -214,6 +214,9 @@ describe('markdown-engine v1.1.0 统一媒体卡片与链接智能识别', () =>
     expect(res.html).toMatch(/md-media-card[^>]*is-audio/);
     expect(res.html).toContain('md-media-card is-pdf');
     expect(res.html).toContain('data-open-local-target="./assets/demo.mp4"');
+    expect(res.html).toContain('data-open-mini-player');
+    expect(res.html).toContain('data-open-media-plugin');
+    expect(res.html).toContain('data-open-local-player');
     expect(res.html).toContain('data-inline-media-preview');
     expect(res.html).toContain('<video controls preload="metadata"');
     expect(res.html).toContain('<audio controls preload="metadata"');

@@ -4,111 +4,24 @@
  * 设计要点：
  * 1. 核心解析函数 parseMarkdownToHtml 保持纯函数与零 DOM 依赖，可直接在 Bun 单测环境运行。
  * 2. 所有 Obsidian 专属语法与数学公式均在保护 fenced code block / inline code 后预处理，避免误伤。
- * 3. highlight.js 使用 core + 按需注册常用语言，控制打包体积远低于 2 MiB 目标。
- * 4. 重型运行时依赖（mermaid / katex / hljs 主题 CSS）由 enhanceRenderedDocument 通过
+ * 3. highlight.js + 40 语言已拆离至 /__vendor__/hljs/hljs-bundle.js，按需在浏览器端延迟高亮，大幅瘦身主包。
+ * 4. 重型运行时依赖（mermaid / katex / hljs 脚本与主题 CSS）由 enhanceRenderedDocument 通过
  *    assetOrigin + '/__vendor__/...' 按需动态加载，零外网依赖且防止重复注入。
  */
 
-import hljs from 'highlight.js/lib/core';
-import langBash from 'highlight.js/lib/languages/bash';
-import langC from 'highlight.js/lib/languages/c';
-import langCpp from 'highlight.js/lib/languages/cpp';
-import langCsharp from 'highlight.js/lib/languages/csharp';
-import langCss from 'highlight.js/lib/languages/css';
-import langDart from 'highlight.js/lib/languages/dart';
-import langDiff from 'highlight.js/lib/languages/diff';
-import langDockerfile from 'highlight.js/lib/languages/dockerfile';
-import langGo from 'highlight.js/lib/languages/go';
-import langGradle from 'highlight.js/lib/languages/gradle';
-import langGraphql from 'highlight.js/lib/languages/graphql';
-import langGroovy from 'highlight.js/lib/languages/groovy';
-import langHttp from 'highlight.js/lib/languages/http';
-import langIni from 'highlight.js/lib/languages/ini';
-import langJava from 'highlight.js/lib/languages/java';
-import langJavascript from 'highlight.js/lib/languages/javascript';
-import langJson from 'highlight.js/lib/languages/json';
-import langKotlin from 'highlight.js/lib/languages/kotlin';
-import langLess from 'highlight.js/lib/languages/less';
-import langLua from 'highlight.js/lib/languages/lua';
-import langMakefile from 'highlight.js/lib/languages/makefile';
-import langMarkdown from 'highlight.js/lib/languages/markdown';
-import langNginx from 'highlight.js/lib/languages/nginx';
-import langObjectivec from 'highlight.js/lib/languages/objectivec';
-import langPerl from 'highlight.js/lib/languages/perl';
-import langPhp from 'highlight.js/lib/languages/php';
-import langPlaintext from 'highlight.js/lib/languages/plaintext';
-import langPowershell from 'highlight.js/lib/languages/powershell';
-import langProperties from 'highlight.js/lib/languages/properties';
-import langPython from 'highlight.js/lib/languages/python';
-import langR from 'highlight.js/lib/languages/r';
-import langRuby from 'highlight.js/lib/languages/ruby';
-import langRust from 'highlight.js/lib/languages/rust';
-import langScss from 'highlight.js/lib/languages/scss';
-import langShell from 'highlight.js/lib/languages/shell';
-import langSql from 'highlight.js/lib/languages/sql';
-import langSwift from 'highlight.js/lib/languages/swift';
-import langTypescript from 'highlight.js/lib/languages/typescript';
-import langXml from 'highlight.js/lib/languages/xml';
-import langYaml from 'highlight.js/lib/languages/yaml';
 import yaml from 'js-yaml';
 import { Marked, type RendererObject, type Token, type Tokens } from 'marked';
 import type {
   FrontmatterData,
   LightboxItem,
   MarkdownRenderResult,
+  MermaidStyle,
   ResolveAssetUrlFn,
   TocHeading,
 } from '../types';
+import { renderMediaIconSvg } from './media-icons';
 
-/* ========================= 按需注册 Highlight.js 高频语言 ========================= */
-
-let hljsInitialized = false;
-
-function ensureHljsRegistered(): void {
-  if (hljsInitialized) return;
-  hljsInitialized = true;
-
-  hljs.registerLanguage('bash', langBash);
-  hljs.registerLanguage('c', langC);
-  hljs.registerLanguage('cpp', langCpp);
-  hljs.registerLanguage('csharp', langCsharp);
-  hljs.registerLanguage('css', langCss);
-  hljs.registerLanguage('dart', langDart);
-  hljs.registerLanguage('diff', langDiff);
-  hljs.registerLanguage('dockerfile', langDockerfile);
-  hljs.registerLanguage('go', langGo);
-  hljs.registerLanguage('gradle', langGradle);
-  hljs.registerLanguage('graphql', langGraphql);
-  hljs.registerLanguage('groovy', langGroovy);
-  hljs.registerLanguage('http', langHttp);
-  hljs.registerLanguage('ini', langIni);
-  hljs.registerLanguage('java', langJava);
-  hljs.registerLanguage('javascript', langJavascript);
-  hljs.registerLanguage('json', langJson);
-  hljs.registerLanguage('kotlin', langKotlin);
-  hljs.registerLanguage('less', langLess);
-  hljs.registerLanguage('lua', langLua);
-  hljs.registerLanguage('makefile', langMakefile);
-  hljs.registerLanguage('markdown', langMarkdown);
-  hljs.registerLanguage('nginx', langNginx);
-  hljs.registerLanguage('objectivec', langObjectivec);
-  hljs.registerLanguage('perl', langPerl);
-  hljs.registerLanguage('php', langPhp);
-  hljs.registerLanguage('plaintext', langPlaintext);
-  hljs.registerLanguage('powershell', langPowershell);
-  hljs.registerLanguage('properties', langProperties);
-  hljs.registerLanguage('python', langPython);
-  hljs.registerLanguage('r', langR);
-  hljs.registerLanguage('ruby', langRuby);
-  hljs.registerLanguage('rust', langRust);
-  hljs.registerLanguage('scss', langScss);
-  hljs.registerLanguage('shell', langShell);
-  hljs.registerLanguage('sql', langSql);
-  hljs.registerLanguage('swift', langSwift);
-  hljs.registerLanguage('typescript', langTypescript);
-  hljs.registerLanguage('xml', langXml);
-  hljs.registerLanguage('yaml', langYaml);
-}
+/* ========================= 代码语言别名归一化 ========================= */
 
 const LANG_ALIAS_MAP: Record<string, string> = {
   ts: 'typescript',
@@ -210,6 +123,10 @@ export interface EnhanceDocumentOptions {
   onCopyText?: (text: string) => Promise<void> | void;
   /** 是否自动在正文媒体链接下方生成可见式预览画廊（默认 true） */
   inlineMediaPreview?: boolean;
+  /** Mermaid 图表默认渲染风格（默认 beautiful） */
+  mermaidStyle?: MermaidStyle;
+  /** 切换 Mermaid 渲染风格回调 */
+  onMermaidStyleChange?: (style: MermaidStyle) => void;
   /** 嵌入笔记最大递归深度（默认 3） */
   maxEmbedDepth?: number;
   /** 当前嵌入深度（内部递归使用） */
@@ -719,19 +636,27 @@ function renderEmbeddedMediaCardHtml(
   const safeUrl = escapeAttr(resolvedUrl);
   const safeLabel = escapeHtml(label);
   const safeTitleAttr = escapeAttr(label);
-  const openBtnLabel = kind === 'video' ? '影院展开' : kind === 'audio' ? '展开播放' : '原地打开';
   const openBtnTitle =
     kind === 'video'
       ? '在本工作台影院模式展开'
       : kind === 'audio'
         ? '在本工作台展开播放'
         : '在本工作台原地打开预览';
-  const previewBtnLabel = kind === 'pdf' ? '预览' : '放大播放';
+  const previewBtnLabel = kind === 'pdf' ? '预览' : '小窗播放';
   const iconHtml = mediaTypeIconSvg(kind, 14);
   const captionHtml =
     caption && caption.trim() && caption.trim() !== label.trim()
       ? `<figcaption class="md-figcaption">${escapeHtml(caption.trim())}</figcaption>`
       : '';
+
+  const actionsHtml =
+    kind === 'pdf'
+      ? `<button type="button" class="md-media-btn is-icon" data-inline-media-preview data-media-kind="${kind}" data-media-src="${safeUrl}" data-media-title="${safeTitleAttr}" title="${previewBtnLabel}" aria-label="${previewBtnLabel}">${renderMediaIconSvg('preview', 14)}</button>` +
+        `<button type="button" class="md-media-btn is-icon is-primary" data-open-local-target="${safeTarget}" data-media-kind="${kind}" title="${openBtnTitle}" aria-label="${openBtnTitle}">${renderMediaIconSvg('expand', 14)}</button>`
+      : `<button type="button" class="md-media-btn is-icon is-primary" data-open-mini-player data-media-target="${safeTarget}" data-media-kind="${kind}" data-media-src="${safeUrl}" data-media-title="${safeTitleAttr}" title="在右下角悬浮小窗播放（可边读边看）" aria-label="悬浮小窗播放">${renderMediaIconSvg('miniPlayer', 14)}</button>` +
+        `<button type="button" class="md-media-btn is-icon" data-open-media-plugin data-media-target="${safeTarget}" data-media-kind="${kind}" data-media-src="${safeUrl}" data-media-title="${safeTitleAttr}" title="同步进度并在反重力影音预览插件中续播" aria-label="在影音预览插件中打开">${renderMediaIconSvg('mediaPlugin', 14)}</button>` +
+        `<button type="button" class="md-media-btn is-icon" data-open-local-player data-media-target="${safeTarget}" data-media-kind="${kind}" data-media-title="${safeTitleAttr}" title="选择本机播放器打开 (IINA / QuickTime / VLC)" aria-label="选择本机播放器打开">${renderMediaIconSvg('localPlayer', 14)}</button>` +
+        `<button type="button" class="md-media-btn is-icon" data-open-local-target="${safeTarget}" data-media-kind="${kind}" title="${openBtnTitle}" aria-label="${openBtnTitle}">${renderMediaIconSvg('expand', 14)}</button>`;
 
   const headerHtml =
     `<div class="md-media-header">` +
@@ -739,10 +664,7 @@ function renderEmbeddedMediaCardHtml(
     `<span class="md-media-type-icon" aria-hidden="true">${iconHtml}</span>` +
     `<span class="md-media-title" title="${safeTitleAttr}">${safeLabel}</span>` +
     `</span>` +
-    `<div class="md-media-actions">` +
-    `<button type="button" class="md-media-btn" data-inline-media-preview data-media-kind="${kind}" data-media-src="${safeUrl}" data-media-title="${safeTitleAttr}" title="${previewBtnLabel}">${previewBtnLabel}</button>` +
-    `<button type="button" class="md-media-btn is-primary" data-open-local-target="${safeTarget}" data-media-kind="${kind}" title="${openBtnTitle}">${openBtnLabel}</button>` +
-    `</div></div>`;
+    `<div class="md-media-actions">${actionsHtml}</div></div>`;
 
   if (kind === 'video') {
     return (
@@ -1266,8 +1188,6 @@ export function parseMarkdownToHtml(
   markdown: string,
   options: ParseMarkdownOptions = {}
 ): MarkdownRenderResult {
-  ensureHljsRegistered();
-
   const resolveAssetUrl = options.resolveAssetUrl ?? defaultResolveAssetUrl;
   const includeFrontmatterCard = options.includeFrontmatterCard !== false;
 
@@ -1500,10 +1420,18 @@ export function parseMarkdownToHtml(
         const rawSource = token.text;
         return `<div class="mermaid-block" data-mermaid-id="${mmdId}" data-lightbox-id="${mmdId}" data-mermaid-source="${escapeAttr(rawSource)}">
   <div class="mermaid-toolbar">
-    <span class="mermaid-badge">Mermaid</span>
+    <div class="mermaid-title-group">
+      <span class="mermaid-badge">Mermaid</span>
+      <span class="mermaid-engine-note hidden" data-mermaid-engine-note></span>
+    </div>
     <div class="mermaid-actions">
-      <button type="button" class="mermaid-btn" data-mermaid-action="copy" title="复制 Mermaid 源码">复制源码</button>
-      <button type="button" class="mermaid-btn" data-mermaid-action="zoom" title="全屏放大查看">放大</button>
+      <div class="mermaid-style-seg" role="group" aria-label="图表风格">
+        <button type="button" class="mermaid-style-btn active" data-mermaid-style="beautiful" title="精致现代排版（主流图种自动启用，其余自动兜底）">精致</button>
+        <button type="button" class="mermaid-style-btn" data-mermaid-style="classic" title="官方 Mermaid 11 精调经典风格">经典</button>
+        <button type="button" class="mermaid-style-btn" data-mermaid-style="handDrawn" title="手绘草图风格">手绘</button>
+      </div>
+      <button type="button" class="mermaid-icon-btn" data-mermaid-action="copy" title="复制 Mermaid 源码" aria-label="复制 Mermaid 源码">${renderMediaIconSvg('copy', 13)}</button>
+      <button type="button" class="mermaid-icon-btn" data-mermaid-action="zoom" title="全屏放大查看" aria-label="全屏放大查看">${renderMediaIconSvg('fullscreen', 13)}</button>
     </div>
   </div>
   <div class="mermaid-stage" data-mermaid-stage>
@@ -1517,25 +1445,13 @@ export function parseMarkdownToHtml(
 </div>\n`;
       }
 
-      let highlighted: string;
-      let displayLang = langRaw.split(/\s+/)[0] || 'text';
-      if (langNorm && hljs.getLanguage(langNorm)) {
-        try {
-          highlighted = hljs.highlight(token.text, { language: langNorm, ignoreIllegals: true }).value;
-          displayLang = langRaw.split(/\s+/)[0] || langNorm;
-        } catch {
-          highlighted = escapeHtml(token.text);
-        }
-      } else {
-        highlighted = escapeHtml(token.text);
-      }
-
+      const displayLang = langRaw.split(/\s+/)[0] || langNorm || 'text';
       return `<div class="code-block" data-lang="${escapeAttr(langNorm || 'text')}">
   <div class="code-block-header">
     <span class="code-lang">${escapeHtml(displayLang)}</span>
     <button type="button" class="code-copy-btn" data-copy-code title="复制代码">复制</button>
   </div>
-  <pre><code class="hljs${langNorm ? ` language-${escapeAttr(langNorm)}` : ''}">${highlighted}</code></pre>
+  <pre><code class="hljs${langNorm ? ` language-${escapeAttr(langNorm)}` : ''}" data-code-lang="${escapeAttr(langNorm)}">${escapeHtml(token.text)}</code></pre>
 </div>\n`;
     },
 
@@ -1662,10 +1578,16 @@ interface KatexApi {
   renderToString: (tex: string, options?: Record<string, unknown>) => string;
 }
 
+interface BeautifulMermaidApi {
+  renderSvg: (source: string, isDark: boolean) => Promise<string>;
+}
+
 declare global {
   interface Window {
     mermaid?: MermaidApi;
     katex?: KatexApi;
+    __LOP_HLJS__?: { highlightElement: (el: HTMLElement, lang?: string) => void };
+    __LOP_BEAUTIFUL_MERMAID__?: BeautifulMermaidApi;
   }
 }
 
@@ -1733,55 +1655,169 @@ export function syncHljsTheme(assetOrigin: string, isDark: boolean): void {
   ensureStylesheetOnce(href, 'hljs-theme');
 }
 
-function getMermaidConfig(isDark: boolean): Record<string, unknown> {
+const MERMAID_FONT_FAMILY =
+  'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif';
+
+function getMermaidConfig(
+  isDark: boolean,
+  look: 'classic' | 'handDrawn' = 'classic'
+): Record<string, unknown> {
+  const isHandDrawn = look === 'handDrawn';
+  const accent = isDark ? '#748ffc' : '#2563eb';
+  const surface = isDark ? '#1d2230' : '#f8fafc';
+  const cardBg = isDark ? '#171a22' : '#ffffff';
+  const border = isDark ? '#3a4663' : '#cbd5e1';
+  const fg = isDark ? '#e7eaf2' : '#181c24';
+  const muted = isDark ? '#94a0b8' : '#64748b';
+  const line = isDark ? '#7e8ba6' : '#64748b';
+
   return {
     startOnLoad: false,
     securityLevel: 'strict',
-    theme: isDark ? 'dark' : 'default',
-    fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    theme: 'base',
+    look: isHandDrawn ? 'handDrawn' : 'classic',
+    ...(isHandDrawn ? { handDrawnSeed: 42 } : {}),
+    fontFamily: MERMAID_FONT_FAMILY,
     flowchart: {
       htmlLabels: true,
       curve: 'basis',
-      padding: 16,
+      padding: 18,
+      nodeSpacing: 42,
+      rankSpacing: 52,
     },
-    themeVariables: isDark
-      ? {
-          background: 'transparent',
-          primaryColor: '#252c44',
-          primaryBorderColor: '#748ffc',
-          primaryTextColor: '#e7eaf2',
-          lineColor: '#7e8ba6',
-          secondaryColor: '#1d2230',
-          tertiaryColor: '#171a22',
-          noteBkgColor: '#252c3d',
-          noteTextColor: '#e7eaf2',
-        }
-      : {
-          background: 'transparent',
-          primaryColor: '#eef2ff',
-          primaryBorderColor: '#4c6ef5',
-          primaryTextColor: '#181c24',
-          lineColor: '#64748b',
-          secondaryColor: '#f8fafc',
-          tertiaryColor: '#f1f5f9',
-          noteBkgColor: '#fff9db',
-          noteTextColor: '#3d3115',
-        },
+    themeVariables: {
+      background: 'transparent',
+      fontFamily: MERMAID_FONT_FAMILY,
+      primaryColor: isDark ? '#232b42' : '#eff6ff',
+      primaryBorderColor: accent,
+      primaryTextColor: fg,
+      lineColor: line,
+      secondaryColor: surface,
+      secondaryBorderColor: border,
+      secondaryTextColor: fg,
+      tertiaryColor: cardBg,
+      tertiaryBorderColor: border,
+      tertiaryTextColor: muted,
+      mainBkg: isDark ? '#232b42' : '#ffffff',
+      nodeBorder: accent,
+      clusterBkg: isDark ? '#151924' : '#f8fafc',
+      clusterBorder: border,
+      titleColor: fg,
+      edgeLabelBackground: cardBg,
+      noteBkgColor: isDark ? '#252c3d' : '#fff9db',
+      noteBorderColor: isDark ? '#3b4764' : '#e6d690',
+      noteTextColor: isDark ? '#e7eaf2' : '#3d3115',
+      actorBkg: isDark ? '#232b42' : '#eff6ff',
+      actorBorder: accent,
+      actorTextColor: fg,
+      signalColor: line,
+      signalTextColor: fg,
+      pie1: isDark ? '#748ffc' : '#2563eb',
+      pie2: isDark ? '#5c7cfa' : '#3b82f6',
+      pie3: isDark ? '#4dabf7' : '#60a5fa',
+      pie4: isDark ? '#8b9bd4' : '#93c5fd',
+      pie5: isDark ? '#4c6ef5' : '#1d4ed8',
+      pie6: isDark ? '#6c7890' : '#64748b',
+      pieStrokeColor: cardBg,
+      pieOuterStrokeColor: border,
+      pieTitleTextColor: fg,
+      pieSectionTextColor: '#ffffff',
+      pieLegendTextColor: fg,
+    },
+    themeCSS: `
+      .node rect, .node polygon, .node circle, .node ellipse {
+        stroke-width: 1.5px;
+      }
+      .node rect {
+        rx: 8px;
+        ry: 8px;
+      }
+      .cluster rect {
+        rx: 12px;
+        ry: 12px;
+        stroke-width: 1.2px;
+        stroke-dasharray: 4 3;
+      }
+      .edgePath .path {
+        stroke-width: 1.5px;
+      }
+      .edgeLabel {
+        font-size: 12px;
+      }
+      .label {
+        font-family: ${MERMAID_FONT_FAMILY};
+      }
+    `,
   };
 }
 
-/** 按指定主题重绘容器内所有 Mermaid 图表（供首次渲染与亮暗切换无闪烁复用） */
+function syncMermaidStyleButtons(block: HTMLElement, activeStyle: MermaidStyle): void {
+  for (const btn of Array.from(block.querySelectorAll<HTMLButtonElement>('[data-mermaid-style]'))) {
+    const isActive = btn.dataset.mermaidStyle === activeStyle;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', String(isActive));
+  }
+}
+
+function setMermaidEngineNote(block: HTMLElement, label: string, title?: string): void {
+  const note = block.querySelector<HTMLElement>('[data-mermaid-engine-note]');
+  if (!note) return;
+  if (!label) {
+    note.textContent = '';
+    note.classList.add('hidden');
+    note.removeAttribute('title');
+    return;
+  }
+  note.textContent = label;
+  note.classList.remove('hidden');
+  if (title) {
+    note.title = title;
+  }
+}
+
+/** 按指定主题与风格重绘容器内所有 Mermaid 图表（beautiful-mermaid 默认 + 官方 Mermaid 11 自动兜底） */
 export async function renderMermaidForTheme(
   container: HTMLElement,
-  isDark: boolean
+  isDark: boolean,
+  options: { assetOrigin?: string; style?: MermaidStyle } = {}
 ): Promise<void> {
-  if (typeof window === 'undefined' || !window.mermaid) return;
+  if (typeof window === 'undefined') return;
   const blocks = Array.from(container.querySelectorAll<HTMLElement>('.mermaid-block'));
   if (blocks.length === 0) return;
 
-  window.mermaid.initialize(getMermaidConfig(isDark));
+  const assetOrigin = options.assetOrigin || '';
+  const targetStyle: MermaidStyle = options.style ?? 'beautiful';
+
+  const ensureBeautifulLoaded = async (): Promise<BeautifulMermaidApi | null> => {
+    if (window.__LOP_BEAUTIFUL_MERMAID__) return window.__LOP_BEAUTIFUL_MERMAID__;
+    if (!assetOrigin) return null;
+    try {
+      await loadScriptOnce(`${assetOrigin}/__vendor__/mermaid/beautiful-mermaid.js`);
+      return window.__LOP_BEAUTIFUL_MERMAID__ ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  let officialMermaidInitializedLook: 'classic' | 'handDrawn' | null = null;
+  const ensureOfficialMermaid = async (look: 'classic' | 'handDrawn'): Promise<MermaidApi | null> => {
+    if (!window.mermaid && assetOrigin) {
+      try {
+        await loadScriptOnce(`${assetOrigin}/__vendor__/mermaid/mermaid.min.js`);
+      } catch {
+        return null;
+      }
+    }
+    if (!window.mermaid) return null;
+    if (officialMermaidInitializedLook !== look) {
+      window.mermaid.initialize(getMermaidConfig(isDark, look));
+      officialMermaidInitializedLook = look;
+    }
+    return window.mermaid;
+  };
 
   for (const block of blocks) {
+    syncMermaidStyleButtons(block, targetStyle);
     const source = block.dataset.mermaidSource ?? '';
     const stage = block.querySelector<HTMLElement>('[data-mermaid-stage]');
     const errBox = block.querySelector<HTMLElement>('[data-mermaid-error]');
@@ -1790,6 +1826,7 @@ export async function renderMermaidForTheme(
 
     if (!source.trim()) {
       stage.innerHTML = '';
+      setMermaidEngineNote(block, '');
       if (errBox) {
         errBox.hidden = false;
         errBox.textContent = 'Mermaid 图表内容为空。';
@@ -1797,25 +1834,76 @@ export async function renderMermaidForTheme(
       continue;
     }
 
+    // 1) 精致模式：优先走 beautiful-mermaid，不支持或报错时静默自动兜底到官方 Mermaid 11
+    let usedFallback = false;
+    if (targetStyle === 'beautiful') {
+      const bmApi = await ensureBeautifulLoaded();
+      if (bmApi) {
+        try {
+          const svg = await bmApi.renderSvg(source, isDark);
+          stage.innerHTML = svg;
+          stage.dataset.renderedTheme = isDark ? 'dark' : 'light';
+          block.dataset.renderedEngine = 'beautiful';
+          setMermaidEngineNote(block, '');
+          block.classList.remove('is-error');
+          block.classList.add('is-rendered');
+          if (errBox) {
+            errBox.hidden = true;
+            errBox.textContent = '';
+          }
+          const svgEl = stage.querySelector('svg');
+          if (svgEl) {
+            svgEl.style.maxWidth = '100%';
+            svgEl.style.height = 'auto';
+          }
+          continue;
+        } catch {
+          usedFallback = true;
+        }
+      } else {
+        usedFallback = true;
+      }
+    }
+
+    // 2) 官方 Mermaid 11 精调经典 / 手绘 / 自动兜底
+    const look: 'classic' | 'handDrawn' = targetStyle === 'handDrawn' ? 'handDrawn' : 'classic';
+    const official = await ensureOfficialMermaid(look);
+    if (!official) {
+      block.classList.remove('is-rendered');
+      block.classList.add('is-error');
+      stage.innerHTML = '';
+      setMermaidEngineNote(block, '');
+      if (errBox) {
+        errBox.hidden = false;
+        errBox.textContent = 'Mermaid 离线引擎加载失败，已展开源码。';
+      }
+      if (fold) fold.open = true;
+      continue;
+    }
+
     const renderId = `lmp-mmd-svg-${++mermaidRenderSeq}`;
     try {
-      const { svg } = await window.mermaid.render(renderId, source);
+      const { svg } = await official.render(renderId, source);
       stage.innerHTML = svg;
       stage.dataset.renderedTheme = isDark ? 'dark' : 'light';
+      block.dataset.renderedEngine = usedFallback ? 'mermaid-fallback' : look;
+      setMermaidEngineNote(
+        block,
+        usedFallback ? '官方兜底' : '',
+        usedFallback ? '该图种或语法暂不支持精致引擎，已由官方 Mermaid 11 自动兜底渲染' : undefined
+      );
       block.classList.remove('is-error');
       block.classList.add('is-rendered');
       if (errBox) {
         errBox.hidden = true;
         errBox.textContent = '';
       }
-      // 让 SVG 响应式缩放不越界
       const svgEl = stage.querySelector('svg');
       if (svgEl) {
         svgEl.style.maxWidth = '100%';
         svgEl.style.height = 'auto';
       }
     } catch (err) {
-      // 清理 Mermaid 失败时可能残留到 document.body 的临时错误节点
       const stray = document.getElementById(`d${renderId}`);
       if (stray) stray.remove();
 
@@ -1823,6 +1911,7 @@ export async function renderMermaidForTheme(
       block.classList.remove('is-rendered');
       block.classList.add('is-error');
       stage.innerHTML = '';
+      setMermaidEngineNote(block, '');
       if (errBox) {
         errBox.hidden = false;
         errBox.textContent = `图表渲染失败：${msg.split('\n')[0] || '语法错误'}`;
@@ -1863,6 +1952,21 @@ function flashButtonLabel(btn: HTMLButtonElement, label: string, duration = 1500
   btn.classList.add('is-copied');
   window.setTimeout(() => {
     btn.textContent = prev;
+    btn.classList.remove('is-copied');
+  }, duration);
+}
+
+function flashIconCopied(btn: HTMLButtonElement, duration = 1500): void {
+  const prevHtml = btn.dataset.origHtml ?? btn.innerHTML;
+  const prevTitle = btn.dataset.origTitle ?? btn.title;
+  btn.dataset.origHtml = prevHtml;
+  btn.dataset.origTitle = prevTitle;
+  btn.innerHTML = renderMediaIconSvg('check', 13);
+  btn.title = '已复制源码';
+  btn.classList.add('is-copied');
+  window.setTimeout(() => {
+    btn.innerHTML = prevHtml;
+    btn.title = prevTitle;
     btn.classList.remove('is-copied');
   }, duration);
 }
@@ -1970,18 +2074,30 @@ function createShelfCardElement(
     playBtn.className = 'shelf-play-btn';
     playBtn.title = '原地试播';
     playBtn.setAttribute('aria-label', '原地试播');
-    playBtn.textContent = '▶';
+    playBtn.innerHTML = renderMediaIconSvg('play', 18);
 
     const badge = document.createElement('span');
     badge.className = 'shelf-badge';
     badge.textContent = '视频';
+
+    const pipBtn = document.createElement('button');
+    pipBtn.type = 'button';
+    pipBtn.className = 'shelf-pip-btn';
+    pipBtn.dataset.openMiniPlayer = '';
+    pipBtn.dataset.mediaTarget = entry.target;
+    pipBtn.dataset.mediaKind = 'video';
+    pipBtn.dataset.mediaSrc = entry.url;
+    pipBtn.dataset.mediaTitle = entry.title;
+    pipBtn.title = '在右下角悬浮小窗播放（可边读边看）';
+    pipBtn.setAttribute('aria-label', '悬浮小窗播放');
+    pipBtn.innerHTML = renderMediaIconSvg('miniPlayer', 14);
 
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
     stopBtn.className = 'shelf-stop-btn';
     stopBtn.title = '停止播放';
     stopBtn.setAttribute('aria-label', '停止播放');
-    stopBtn.textContent = '×';
+    stopBtn.innerHTML = renderMediaIconSvg('close', 13);
 
     const activatePlayback = (ev: Event): void => {
       ev.preventDefault();
@@ -2039,7 +2155,7 @@ function createShelfCardElement(
       activatePlayback(ev);
     });
 
-    thumb.append(video, playBtn, stopBtn, badge);
+    thumb.append(video, playBtn, pipBtn, stopBtn, badge);
 
     const meta = document.createElement('div');
     meta.className = 'shelf-meta';
@@ -2049,15 +2165,46 @@ function createShelfCardElement(
     titleEl.title = entry.title;
     titleEl.textContent = entry.title;
 
-    const actionBtn = document.createElement('button');
-    actionBtn.type = 'button';
-    actionBtn.className = 'shelf-action-btn';
-    actionBtn.dataset.openLocalTarget = entry.target;
-    actionBtn.dataset.mediaKind = 'video';
-    actionBtn.title = '在本工作台影院模式展开';
-    actionBtn.textContent = '影院展开';
+    const actions = document.createElement('div');
+    actions.className = 'shelf-actions';
 
-    meta.append(titleEl, actionBtn);
+    const miniBtn = document.createElement('button');
+    miniBtn.type = 'button';
+    miniBtn.className = 'shelf-icon-btn is-mini';
+    miniBtn.dataset.openMiniPlayer = '';
+    miniBtn.dataset.mediaTarget = entry.target;
+    miniBtn.dataset.mediaKind = 'video';
+    miniBtn.dataset.mediaSrc = entry.url;
+    miniBtn.dataset.mediaTitle = entry.title;
+    miniBtn.title = '在右下角悬浮小窗播放（边读边看）';
+    miniBtn.setAttribute('aria-label', '悬浮小窗播放');
+    miniBtn.innerHTML = renderMediaIconSvg('miniPlayer', 14);
+
+    const pluginBtn = document.createElement('button');
+    pluginBtn.type = 'button';
+    pluginBtn.className = 'shelf-icon-btn';
+    pluginBtn.dataset.openMediaPlugin = '';
+    pluginBtn.dataset.mediaTarget = entry.target;
+    pluginBtn.dataset.mediaKind = 'video';
+    pluginBtn.dataset.mediaSrc = entry.url;
+    pluginBtn.dataset.mediaTitle = entry.title;
+    pluginBtn.title = '同步进度并在反重力影音预览插件中打开';
+    pluginBtn.setAttribute('aria-label', '在影音预览插件中打开');
+    pluginBtn.innerHTML = renderMediaIconSvg('mediaPlugin', 14);
+
+    const localBtn = document.createElement('button');
+    localBtn.type = 'button';
+    localBtn.className = 'shelf-icon-btn';
+    localBtn.dataset.openLocalPlayer = '';
+    localBtn.dataset.mediaTarget = entry.target;
+    localBtn.dataset.mediaKind = 'video';
+    localBtn.dataset.mediaTitle = entry.title;
+    localBtn.title = '用本机播放器打开 (IINA / QuickTime / VLC)';
+    localBtn.setAttribute('aria-label', '用本机播放器打开');
+    localBtn.innerHTML = renderMediaIconSvg('localPlayer', 14);
+
+    actions.append(miniBtn, pluginBtn, localBtn);
+    meta.append(titleEl, actions);
     card.append(thumb, meta);
     return card;
   }
@@ -2076,15 +2223,46 @@ function createShelfCardElement(
     titleEl.title = entry.title;
     titleEl.textContent = entry.title;
 
-    const actionBtn = document.createElement('button');
-    actionBtn.type = 'button';
-    actionBtn.className = 'shelf-action-btn';
-    actionBtn.dataset.openLocalTarget = entry.target;
-    actionBtn.dataset.mediaKind = 'audio';
-    actionBtn.title = '在本工作台展开播放';
-    actionBtn.textContent = '展开播放';
+    const actions = document.createElement('div');
+    actions.className = 'shelf-actions';
 
-    top.append(icon, titleEl, actionBtn);
+    const miniBtn = document.createElement('button');
+    miniBtn.type = 'button';
+    miniBtn.className = 'shelf-icon-btn is-mini';
+    miniBtn.dataset.openMiniPlayer = '';
+    miniBtn.dataset.mediaTarget = entry.target;
+    miniBtn.dataset.mediaKind = 'audio';
+    miniBtn.dataset.mediaSrc = entry.url;
+    miniBtn.dataset.mediaTitle = entry.title;
+    miniBtn.title = '在右下角悬浮小窗连续收听';
+    miniBtn.setAttribute('aria-label', '悬浮小窗收听');
+    miniBtn.innerHTML = renderMediaIconSvg('miniPlayer', 14);
+
+    const pluginBtn = document.createElement('button');
+    pluginBtn.type = 'button';
+    pluginBtn.className = 'shelf-icon-btn';
+    pluginBtn.dataset.openMediaPlugin = '';
+    pluginBtn.dataset.mediaTarget = entry.target;
+    pluginBtn.dataset.mediaKind = 'audio';
+    pluginBtn.dataset.mediaSrc = entry.url;
+    pluginBtn.dataset.mediaTitle = entry.title;
+    pluginBtn.title = '在反重力影音预览插件中打开';
+    pluginBtn.setAttribute('aria-label', '在影音预览插件中打开');
+    pluginBtn.innerHTML = renderMediaIconSvg('mediaPlugin', 14);
+
+    const localBtn = document.createElement('button');
+    localBtn.type = 'button';
+    localBtn.className = 'shelf-icon-btn';
+    localBtn.dataset.openLocalPlayer = '';
+    localBtn.dataset.mediaTarget = entry.target;
+    localBtn.dataset.mediaKind = 'audio';
+    localBtn.dataset.mediaTitle = entry.title;
+    localBtn.title = '用本机播放器打开';
+    localBtn.setAttribute('aria-label', '用本机播放器打开');
+    localBtn.innerHTML = renderMediaIconSvg('localPlayer', 14);
+
+    actions.append(miniBtn, pluginBtn, localBtn);
+    top.append(icon, titleEl, actions);
 
     const audio = document.createElement('audio');
     audio.className = 'shelf-audio';
@@ -2184,9 +2362,10 @@ function createShelfCardElement(
 
   const actionBtn = document.createElement('button');
   actionBtn.type = 'button';
-  actionBtn.className = 'shelf-action-btn';
+  actionBtn.className = 'shelf-icon-btn';
   actionBtn.title = '在本工作台原地打开预览';
-  actionBtn.textContent = '原地打开';
+  actionBtn.setAttribute('aria-label', '在本工作台原地打开预览');
+  actionBtn.innerHTML = renderMediaIconSvg('expand', 14);
 
   meta.append(badge, actionBtn);
   card.append(docBody, meta);
@@ -2374,10 +2553,28 @@ export async function enhanceRenderedDocument(
     }
   };
 
-  // 1) 代码高亮主题（仅在文档含代码块时或已存在时按需同步）
+  // 1) 代码高亮主题与离线语法高亮包（仅在文档含代码块时按需加载）
   const hasCode = options.hasCode ?? Boolean(container.querySelector('.code-block pre code'));
+  const vendorTasks: Promise<void>[] = [];
   if (hasCode && assetOrigin) {
     syncHljsTheme(assetOrigin, isDark);
+    vendorTasks.push(
+      loadScriptOnce(`${assetOrigin}/__vendor__/hljs/hljs-bundle.js`)
+        .then(() => {
+          const api = window.__LOP_HLJS__;
+          if (!api) return;
+          for (const codeEl of Array.from(container.querySelectorAll<HTMLElement>('.code-block pre code[data-code-lang]'))) {
+            if (codeEl.dataset.hljsDone === '1') continue;
+            const lang = (codeEl.dataset.codeLang || '').trim();
+            if (lang) {
+              api.highlightElement(codeEl, lang);
+            }
+          }
+        })
+        .catch(() => {
+          // 离线高亮包加载失败时保留已转义纯文本
+        })
+    );
   }
 
   // 2) 绑定代码复制与标题锚点复制（仅首次绑定）
@@ -2408,7 +2605,6 @@ export async function enhanceRenderedDocument(
   // 3) 并行加载 KaTeX 与 Mermaid（仅在存在对应节点时触发，零多余请求）
   const hasMathNodes = options.hasMath ?? Boolean(container.querySelector('.math-block, .math-inline'));
   const hasMermaidNodes = options.hasMermaid ?? Boolean(container.querySelector('.mermaid-block'));
-  const vendorTasks: Promise<void>[] = [];
 
   if (hasMathNodes && assetOrigin) {
     ensureStylesheetOnce(`${assetOrigin}/__vendor__/katex/katex.min.css`, 'katex-css');
@@ -2441,19 +2637,10 @@ export async function enhanceRenderedDocument(
 
   if (hasMermaidNodes && assetOrigin) {
     vendorTasks.push(
-      loadScriptOnce(`${assetOrigin}/__vendor__/mermaid/mermaid.min.js`)
-        .then(() => renderMermaidForTheme(container, isDark))
-        .catch(() => {
-          for (const block of Array.from(container.querySelectorAll<HTMLElement>('.mermaid-block'))) {
-            const errBox = block.querySelector<HTMLElement>('[data-mermaid-error]');
-            const fold = block.querySelector<HTMLDetailsElement>('.mermaid-source-fold');
-            if (errBox) {
-              errBox.hidden = false;
-              errBox.textContent = 'Mermaid 离线引擎加载失败，已展开源码。';
-            }
-            if (fold) fold.open = true;
-          }
-        })
+      renderMermaidForTheme(container, isDark, {
+        assetOrigin,
+        style: options.mermaidStyle ?? 'beautiful',
+      })
     );
   }
 
@@ -2504,6 +2691,8 @@ export async function enhanceRenderedDocument(
           isDark,
           hasMermaid: parsed.hasMermaid,
           hasMath: parsed.hasMath,
+          mermaidStyle: options.mermaidStyle,
+          onMermaidStyleChange: options.onMermaidStyleChange,
           resolveEmbed,
           resolveAssetUrl,
           onOpenLightbox,
@@ -2540,13 +2729,32 @@ export async function enhanceRenderedDocument(
   }
 
   for (const block of Array.from(container.querySelectorAll<HTMLElement>('.mermaid-block'))) {
+    for (const styleBtn of Array.from(block.querySelectorAll<HTMLButtonElement>('[data-mermaid-style]'))) {
+      if (styleBtn.dataset.bound === '1') continue;
+      styleBtn.dataset.bound = '1';
+      styleBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rawStyle = styleBtn.dataset.mermaidStyle;
+        if (rawStyle !== 'beautiful' && rawStyle !== 'classic' && rawStyle !== 'handDrawn') return;
+        const rootContainer = block.closest<HTMLElement>('#md-article') ?? container;
+        const curDark = document.documentElement.getAttribute('data-theme') === 'dark';
+        void renderMermaidForTheme(rootContainer, curDark, {
+          assetOrigin,
+          style: rawStyle,
+        }).then(() => {
+          options.onMermaidStyleChange?.(rawStyle);
+        });
+      });
+    }
+
     const copyBtn = block.querySelector<HTMLButtonElement>('button[data-mermaid-action="copy"]');
     if (copyBtn && copyBtn.dataset.bound !== '1') {
       copyBtn.dataset.bound = '1';
       copyBtn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        void doCopy(block.dataset.mermaidSource ?? '').then(() => flashButtonLabel(copyBtn, '已复制'));
+        void doCopy(block.dataset.mermaidSource ?? '').then(() => flashIconCopied(copyBtn));
       });
     }
 

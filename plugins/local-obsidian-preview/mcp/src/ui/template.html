@@ -92,6 +92,17 @@
           </svg>
         </button>
 
+        <span id="standalone-badge" class="standalone-badge hidden" title="当前运行在独立常驻窗口，切换 Antigravity 会话不会重载或中断音视频">常驻</span>
+
+        <button id="open-standalone-btn" class="icon-btn" type="button" title="在独立常驻窗口打开（切换会话不重载、音视频不断流）" aria-label="在独立常驻窗口打开">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.6" y="6.6" width="10.4" height="9.8" rx="2" />
+            <path d="M7.6 6.6V5.2a1.8 1.8 0 0 1 1.8-1.8h6.2a1.8 1.8 0 0 1 1.8 1.8v6.2a1.8 1.8 0 0 1-1.8 1.8H13" />
+            <path d="M10.8 7.8h3.4v3.4" />
+            <line x1="14" y1="8" x2="10.2" y2="11.8" />
+          </svg>
+        </button>
+
         <!-- 外部打开 Split Button -->
         <div class="split-btn" id="external-split-btn">
           <button id="open-obsidian-btn" class="split-main" type="button" title="用 Obsidian 打开当前文档">
@@ -335,6 +346,10 @@
 
   <!-- 外部打开 Split Button 下拉菜单 -->
   <div id="external-menu" class="popover-menu hidden" role="menu" aria-label="外部打开方式">
+    <button class="menu-item" type="button" role="menuitem" data-ext-action="standalone">
+      <span>在独立常驻窗口打开</span>
+    </button>
+    <div class="menu-divider" data-ext-action="standalone"></div>
     <button class="menu-item" type="button" role="menuitem" data-ext-action="obsidian">
       <span>用 Obsidian 打开</span>
     </button>
@@ -437,6 +452,65 @@
       <span id="lightbox-hint" class="lightbox-hint">滚轮缩放 · 双击 1×/2× · 拖拽平移 · ←/→ 切图 · Esc 关闭</span>
     </div>
   </div>
+
+  <!-- 右下角悬浮小窗播放器（边读边看 / 滚动自动接力 / 横竖屏自适应 / 常驻进度条与倍速） -->
+  <section id="mini-player" class="mini-player hidden" data-size="m" role="region" aria-label="悬浮小窗播放器">
+    <div id="mini-player-header" class="mini-player-header" title="按住顶栏可拖拽位置">
+      <div class="mini-player-title-wrap">
+        <span id="mini-player-kind" class="mini-player-kind" aria-hidden="true"></span>
+        <span id="mini-player-title" class="mini-player-title">媒体播放</span>
+      </div>
+      <div class="mini-player-tools">
+        <button id="mini-player-locate-btn" class="mp-btn" type="button" title="定位回原文引用位置" aria-label="定位回原文引用位置"></button>
+        <button id="mini-player-size-btn" class="mp-btn" type="button" title="切换小窗尺寸（当前 M）" aria-label="切换小窗尺寸"></button>
+        <button id="mini-player-pip-btn" class="mp-btn hidden" type="button" title="系统原生画中画" aria-label="系统原生画中画"></button>
+        <button id="mini-player-plugin-btn" class="mp-btn mp-btn-accent" type="button" title="同步进度并在反重力影音预览插件中续播" aria-label="在影音预览插件中续播"></button>
+        <button id="mini-player-local-btn" class="mp-btn" type="button" title="用本机播放器打开 (IINA / QuickTime / VLC 等)" aria-label="用本机播放器打开"></button>
+        <button id="mini-player-expand-btn" class="mp-btn" type="button" title="切入影院全舞台展开" aria-label="切入影院全舞台展开"></button>
+        <button id="mini-player-close-btn" class="mp-btn" type="button" title="关闭小窗" aria-label="关闭小窗"></button>
+      </div>
+    </div>
+    <div id="mini-player-stage" class="mini-player-stage">
+      <video id="mini-player-video" class="mini-player-video" playsinline preload="metadata"></video>
+      <div id="mini-player-stage-overlay" class="mp-stage-overlay hidden" aria-hidden="true"></div>
+      <audio id="mini-player-audio" class="hidden" preload="metadata"></audio>
+    </div>
+    <div id="mini-player-controls" class="mini-player-controls">
+      <div id="mini-player-progress" class="mp-progress-wrap" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+        <div class="mp-progress-track">
+          <div id="mini-player-buffered" class="mp-progress-buffered"></div>
+          <div id="mini-player-played" class="mp-progress-played"></div>
+          <div id="mini-player-thumb" class="mp-progress-thumb"></div>
+        </div>
+        <div id="mini-player-seek-tip" class="mp-seek-tip hidden" aria-hidden="true">00:00</div>
+      </div>
+      <div class="mp-controls-row">
+        <div class="mp-controls-left">
+          <button id="mini-player-play-btn" class="mp-ctrl-btn mp-play-btn" type="button" title="播放/暂停" aria-label="播放"></button>
+          <span id="mini-player-time" class="mp-time">00:00 / 00:00</span>
+        </div>
+        <div class="mp-controls-right">
+          <div class="mp-speed-wrap">
+            <button id="mini-player-speed-btn" class="mp-speed-btn" type="button" title="切换播放倍速" aria-label="切换播放倍速" aria-haspopup="menu" aria-expanded="false">1×</button>
+            <div id="mini-player-speed-menu" class="mp-speed-menu hidden" role="menu" aria-label="播放倍速">
+              <button type="button" class="mp-speed-opt" role="menuitemradio" data-speed="2">2×</button>
+              <button type="button" class="mp-speed-opt" role="menuitemradio" data-speed="1.5">1.5×</button>
+              <button type="button" class="mp-speed-opt" role="menuitemradio" data-speed="1.25">1.25×</button>
+              <button type="button" class="mp-speed-opt is-selected" role="menuitemradio" data-speed="1">1×</button>
+              <button type="button" class="mp-speed-opt" role="menuitemradio" data-speed="0.75">0.75×</button>
+            </div>
+          </div>
+          <div class="mp-volume-wrap">
+            <button id="mini-player-mute-btn" class="mp-ctrl-btn" type="button" title="静音/取消静音" aria-label="静音"></button>
+            <input id="mini-player-volume" class="mp-volume-slider" type="range" min="0" max="1" step="0.05" value="0.9" aria-label="音量" />
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 本机播放器选择菜单（由画廊/内嵌卡/悬浮小窗/影院舞台共享复用） -->
+  <div id="player-open-menu" class="popover-menu player-open-menu hidden" role="menu" aria-label="选择本机播放器打开"></div>
 
   <!-- 图片链接悬停预览气泡 -->
   <div id="img-hover-preview" class="img-hover-preview hidden" aria-hidden="true">
