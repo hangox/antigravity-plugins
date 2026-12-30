@@ -6,15 +6,15 @@
 
 ## 一、30 秒速览（可直接转发群公告）
 
-如果你平时在用 **Google Antigravity** 写代码、看设计稿/QA 报告、处理音视频或整理 Markdown 笔记，强烈推荐装一下这套自研增强工具：
+如果你平时在用 **Google Antigravity** 写代码、看设计稿/QA 报告、处理音视频或整理 Markdown 笔记，这套自研增强工具可以按需选装：
 
-- **三件套必装插件（全部开箱即用，一条命令直装）**：
+- **常用预览三件套（全部开箱即用，一条命令直装）**：
   - `local-html-preview`（v2.5.0）：点 `.html` 直接在右侧渲染设计稿/报告，多标签切换 + 划词/元素点选批注直接变成输入框 pill
   - `local-media-preview`（v1.0.7）：点本地音视频直接流式播放，**突破宿主 200 MB 限制**，按项目记音量/倍速 + 逐帧截帧批注
   - `local-obsidian-preview`（v1.4.0）：点 `.md` 进入全离线 Obsidian 工作台，双链/Mermaid/KaTeX 全渲染，同窗口畅看关联图片/视频/HTML/PDF，还带右下角不断流悬浮小播
 - **进阶可选插件**：
   - `ego-browser-preview`（v1.3.0）：搭配 `ego-lite` 使用，在右侧面板实时盯着并远程操控 Agent 浏览器，支持置顶小窗（PiP）与红点批注纠偏
-- **macOS 伴随助手（强烈推荐）**：
+- **macOS 伴随助手（按需体验）**：
   - **AgyPulse · 反反重力条**（v1.3.4）：零修改客户端的原生液态玻璃浮窗——实时看速度/缓存/配额/每日消耗、**大文件直接拖放填路径（破 200 MB）**、切会话自动 Recap 回顾、后台高耗提醒、内核级 SSD 异常写入防烧盘守护、桌面萌宠陪伴，且同步适配 Codex 桌面版
 
 仓库主页：<https://github.com/hangox/antigravity-plugins>  
@@ -37,7 +37,7 @@ AgyPulse 下载：<https://github.com/hangox/AgyPulse/releases>
 
 ## 三、推荐安装组合
 
-### 组合 1：日常必装三件套 + AgyPulse（推荐所有同学）
+### 组合 1：预览三件套 + AgyPulse（零依赖，按需选装）
 
 全部**零前置依赖、开箱即用**：
 

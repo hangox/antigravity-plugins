@@ -8,13 +8,13 @@
 
 ## 全景速查表
 
-| 名称 | 类型 / 目录 / 标识 | 最新版本 | 解决什么痛点 | 前置依赖 | 推荐人群 / 安装入口 |
+| 名称 | 类型 / 目录 / 标识 | 最新版本 | 解决什么痛点 | 前置依赖 | 适用场景 / 安装入口 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **反重力网页预览** | 插件 · [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.5.0` | 在右侧面板直接渲染本地 HTML 设计稿、多文件站点与 QA 报告，多标签切换 + 划词/元素批注 pill 回传 | **开箱即用** | **必装** · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
-| **反重力影音预览** | 插件 · [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.7` | 本地 HTTP Range 流式播放，**突破宿主 200 MB 限制**，11 种音视频格式秒开 + 时间码截帧批注 pill | **开箱即用** | **必装** · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
-| **反重力 Obsidian 预览** | 插件 · [`plugins/local-obsidian-preview`](plugins/local-obsidian-preview/README.md)<br>`local-obsidian-preview` | `1.4.0` | 接管 `.md` / `.markdown`，全离线渲染 Obsidian 扩展语法 + Vault 全格式原地预览 + 四维接力媒体播放 | **开箱即用** | **必装** · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-obsidian-preview` |
-| **反重力 Ego 浏览器预览** | 插件 · [`plugins/ego-browser-preview`](plugins/ego-browser-preview/README.md)<br>`ego-browser-preview` | `1.3.0` | 实时直播与远程操控 `ego-browser` 任务空间，支持四档 Retina 画质、右下角置顶 PiP 浮窗与红点批注纠偏 | 需安装 [`ego-lite`](https://github.com/citrolabs/ego-lite) | 进阶（网页自动化） · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/ego-browser-preview` |
-| **AgyPulse · 反反重力条** | macOS 原生 App · [hangox/AgyPulse](https://github.com/hangox/AgyPulse) | `v1.3.4` | 零修改进程外伴随浮窗：实时速率/缓存/配额、大文件拖放填路径（破 200 MB）、Recap 回顾、SSD 写入守护、桌面萌宠与 Codex 双宿主支持 | macOS 14+（推荐授予辅助功能权限） | **强烈推荐** · [GitHub Releases 下载公证通用版](https://github.com/hangox/AgyPulse/releases) |
+| **反重力网页预览** | 插件 · [`plugins/local-html-preview`](plugins/local-html-preview/README.md)<br>`local-html-preview` | `2.5.0` | 在右侧面板直接渲染本地 HTML 设计稿、多文件站点与 QA 报告，多标签切换 + 划词/元素批注 pill 回传 | **开箱即用** | 看设计稿 / HTML · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview` |
+| **反重力影音预览** | 插件 · [`plugins/local-media-preview`](plugins/local-media-preview/README.md)<br>`local-media-preview` | `1.0.7` | 本地 HTTP Range 流式播放，**突破宿主 200 MB 限制**，11 种音视频格式秒开 + 时间码截帧批注 pill | **开箱即用** | 看本地音视频 · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview` |
+| **反重力 Obsidian 预览** | 插件 · [`plugins/local-obsidian-preview`](plugins/local-obsidian-preview/README.md)<br>`local-obsidian-preview` | `1.4.0` | 接管 `.md` / `.markdown`，全离线渲染 Obsidian 扩展语法 + Vault 全格式原地预览 + 四维接力媒体播放 | **开箱即用** | 看 Markdown / 笔记 · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-obsidian-preview` |
+| **反重力 Ego 浏览器预览** | 插件 · [`plugins/ego-browser-preview`](plugins/ego-browser-preview/README.md)<br>`ego-browser-preview` | `1.3.0` | 实时直播与远程操控 `ego-browser` 任务空间，支持四档 Retina 画质、右下角置顶 PiP 浮窗与红点批注纠偏 | 需安装 [`ego-lite`](https://github.com/citrolabs/ego-lite) | 网页自动化 · `agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/ego-browser-preview` |
+| **AgyPulse · 反反重力条** | macOS 原生 App · [hangox/AgyPulse](https://github.com/hangox/AgyPulse) | `v1.3.4` | 零修改进程外伴随浮窗：实时速率/缓存/配额、大文件拖放填路径（破 200 MB）、Recap 回顾、SSD 写入守护、桌面萌宠与 Codex 双宿主支持 | macOS 14+（推荐授予辅助功能权限） | 日常遥测 / 伴随 · [GitHub Releases 下载公证通用版](https://github.com/hangox/AgyPulse/releases) |
 
 ---
 
@@ -33,7 +33,7 @@ https://raw.githubusercontent.com/hangox/antigravity-plugins/main/marketplace.js
 仓库已包含各插件预构建产物（`mcp/dist/` 及 Sidecar `dist/`），安装后**无需构建即可直接运行**：
 
 ```bash
-# 日常必装三件套（全部开箱即用）
+# 常用预览三件套（全部开箱即用，按需选装）
 agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-html-preview
 agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-media-preview
 agy plugin install https://github.com/hangox/antigravity-plugins/tree/main/plugins/local-obsidian-preview
