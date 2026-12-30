@@ -1,3 +1,4 @@
+import { terminateChild } from '../../../../shared/terminate-child.ts';
 /**
  * macOS 原生置顶悬浮小窗（PiP）管理器
  * - 优先使用预编译的 dist/ego-pip-helper
@@ -5,11 +6,13 @@
  * - 监听子进程 exit 事件同步状态，并在 MCP Server 退出时必定清理避免残留僵尸窗口
  */
 
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export type PipResult = { ok: boolean; error?: string; open: boolean };
 export interface PipWindowOptions {
   dataDir: string;
   helperBinaryPath?: string;
@@ -23,6 +26,17 @@ export class PipWindowManager {
   private readonly helperBinaryPath?: string;
   private readonly spawnFn: typeof spawn;
   private readonly onStatusChange?: (open: boolean) => void;
+
+  private readonly controller = new AbortController();
+  private preparing?: Promise<string>;
+  private generation = 0;
+  private readonly stopping = new Set<Promise<void>>();
+
+  async shutdown(): Promise<void> {
+    this.controller.abort();
+    this.close();
+    await Promise.allSettled([...this.stopping, this.preparing]);
+  }
 
   private proc: ChildProcess | null = null;
   private lastOpenError = '';
@@ -48,7 +62,7 @@ export class PipWindowManager {
   }
 
   /** 解析或按需编译 ego-pip-helper 二进制路径 */
-  private resolveHelperBinary(): string {
+  private async resolveHelperBinary(): Promise<string> {
     if (this.helperBinaryPath && existsSync(this.helperBinaryPath)) {
       return this.helperBinaryPath;
     }
@@ -84,16 +98,18 @@ export class PipWindowManager {
     }
 
     mkdirSync(this.dataDir, { recursive: true });
-    execFileSync(
+    await promisify(execFile)(
       'swiftc',
       ['-O', swiftSource, '-framework', 'Cocoa', '-framework', 'WebKit', '-o', compiledPath],
-      { stdio: 'pipe', timeout: 60_000 }
+      { signal: this.controller.signal, timeout: 60_000 }
     );
     chmodSync(compiledPath, 0o755);
     return compiledPath;
   }
 
-  open(url: string): { ok: boolean; error?: string; open: boolean } {
+  async open(url: string): Promise<PipResult> {
+    const generation = this.generation;
+    if (this.controller.signal.aborted) return { ok: false, error: '浮窗服务已关闭', open: false };
     if (!this.isSupported()) {
       this.lastOpenError = '当前系统暂不支持原生置顶浮窗（仅支持 macOS）';
       return { ok: false, error: this.lastOpenError, open: false };
@@ -103,7 +119,9 @@ export class PipWindowManager {
     }
 
     try {
-      const binPath = this.resolveHelperBinary();
+      const binPath = await (this.preparing ??= this.resolveHelperBinary().finally(() => { this.preparing = undefined; }));
+      if (generation !== this.generation) return { ok: false, error: '浮窗打开已取消', open: false };
+      if (this.isOpen()) return { ok: true, open: true };
       mkdirSync(this.dataDir, { recursive: true });
       const child = this.spawnFn(
         binPath,
@@ -160,20 +178,24 @@ export class PipWindowManager {
   }
 
   close(): { ok: boolean; open: boolean } {
+    this.generation++;
     const child = this.proc;
     this.proc = null;
     if (child && child.exitCode === null) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // 忽略关闭异常
-      }
+      const task = terminateChild(child);
+      this.stopping.add(task);
+      void task.finally(() => this.stopping.delete(task));
       this.onStatusChange?.(false);
     }
     return { ok: true, open: false };
   }
 
-  toggle(url: string): { ok: boolean; error?: string; open: boolean } {
+  action(cmd: 'open' | 'close' | 'toggle', url: string): PipResult | Promise<PipResult> {
+    if (cmd === 'open') return this.open(url);
+    return cmd === 'close' ? this.close() : this.toggle(url);
+  }
+
+  async toggle(url: string): Promise<PipResult> {
     if (this.isOpen()) {
       return this.close();
     }

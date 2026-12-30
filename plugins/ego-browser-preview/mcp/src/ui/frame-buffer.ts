@@ -51,6 +51,7 @@ export function createFrameBuffer(
       latest = shown = 0;
       busy = false;
       front.classList.remove('visible');
+      front.removeAttribute('src');
       back.removeAttribute('src');
     },
   };

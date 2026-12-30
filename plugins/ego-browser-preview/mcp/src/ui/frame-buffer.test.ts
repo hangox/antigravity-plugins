@@ -3,20 +3,28 @@ import { createFrameBuffer } from './frame-buffer.ts';
 
 function setup() {
   const visible = new Set<string>();
+  const removedAttrs: Array<{ key: string; attr: string }> = [];
   const pending: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
   function image(key: string) {
-    return {
+    const img = {
+      src: '',
       classList: { add: () => visible.add(key), remove: () => visible.delete(key) },
-      removeAttribute() {},
+      removeAttribute(attr: string) {
+        removedAttrs.push({ key, attr });
+        if (attr === 'src') img.src = '';
+      },
       decode() {
         const request = Promise.withResolvers<void>();
         pending.push(request);
         return request.promise;
       },
-    } as unknown as HTMLImageElement;
+    };
+    return img as unknown as HTMLImageElement;
   }
-  const frames = createFrameBuffer(image('A'), image('B'), String, () => {});
-  return { frames, pending, visible };
+  const imgA = image('A');
+  const imgB = image('B');
+  const frames = createFrameBuffer(imgA, imgB, String, () => {});
+  return { frames, pending, visible, removedAttrs, imgA, imgB };
 }
 
 test('连续换帧只解码最新积压帧，坏帧保留原图且可以重试', async () => {
@@ -59,4 +67,24 @@ test('重连后旧流解码结果不能覆盖新流', async () => {
   expect([...visible]).toEqual(['B']);
   frames.reset();
   expect(visible.size).toBe(0);
+});
+
+test('reset 会同时清空 front 与 back 双缓冲 img 的 src 释放位图内存', async () => {
+  const { frames, pending, visible, removedAttrs, imgA, imgB } = setup();
+  const f1 = frames.load(1);
+  pending[0].resolve();
+  await f1;
+  const f2 = frames.load(2);
+  pending[1].resolve();
+  await f2;
+  expect(imgA.src).toBe('2');
+  expect(imgB.src).toBe('1');
+
+  removedAttrs.length = 0;
+  frames.reset();
+  expect(visible.size).toBe(0);
+  expect(frames.ready).toBe(false);
+  expect(imgA.src).toBe('');
+  expect(imgB.src).toBe('');
+  expect(removedAttrs.map((r) => `${r.key}:${r.attr}`).sort()).toEqual(['A:src', 'B:src']);
 });

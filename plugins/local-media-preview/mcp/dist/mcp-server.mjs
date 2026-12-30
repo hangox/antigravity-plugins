@@ -6966,6 +6966,171 @@ var require_dist = __commonJS((exports, module) => {
   exports.default = formatsPlugin;
 });
 
+// ../../../shared/child-tasks.ts
+import { execFile } from "node:child_process";
+
+// ../../../shared/terminate-child.ts
+function terminateChild(child, graceMs = 450) {
+  if (child.exitCode !== null || child.signalCode != null || !child.pid)
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer;
+    const done = () => {
+      clearTimeout(timer);
+      child.off("exit", done);
+      child.off("close", done);
+      resolve();
+    };
+    const signal = (sig) => {
+      try {
+        if (child.exitCode === null && child.signalCode == null)
+          child.kill(sig);
+      } catch {}
+    };
+    child.once("exit", done);
+    child.once("close", done);
+    timer = setTimeout(() => {
+      timer = setTimeout(done, 250);
+      signal("SIGKILL");
+    }, graceMs);
+    signal("SIGTERM");
+  });
+}
+
+// ../../../shared/child-tasks.ts
+class ChildTasks {
+  children = new Set;
+  closing;
+  run(command, args, options) {
+    if (this.closing || this.children.size >= 16)
+      return Promise.reject(new Error("外部命令正在关闭或已达并发上限"));
+    return new Promise((resolve, reject) => {
+      const child = execFile(command, args, { ...options, encoding: "utf8" }, (error, stdout, stderr) => {
+        if (error)
+          reject(error);
+        else
+          resolve({ stdout, stderr });
+      });
+      this.children.add(child);
+      child.once("close", () => this.children.delete(child));
+    });
+  }
+  close(drainMs = 1300) {
+    return this.closing ??= this.finish(drainMs);
+  }
+  async finish(drainMs) {
+    if (!this.children.size)
+      return;
+    if (drainMs > 0) {
+      await new Promise((resolve) => {
+        const done = () => {
+          if (this.children.size)
+            return;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(resolve, drainMs);
+        for (const child of this.children)
+          child.once("close", done);
+      });
+    }
+    await Promise.all([...this.children].map((child) => terminateChild(child)));
+  }
+}
+
+// ../../../shared/background.ts
+import { Worker, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+function serveTasks(tasks) {
+  const port = parentPort;
+  if (!port)
+    return;
+  let tail = Promise.resolve();
+  port.on("message", ({ id, name, args }) => {
+    tail = tail.then(async () => {
+      try {
+        if (!Object.hasOwn(tasks, name))
+          throw new Error("未知后台任务");
+        const value = await tasks[name](...args);
+        port.postMessage({ id, value });
+      } catch (err) {
+        port.postMessage({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  });
+}
+
+class Background {
+  timeout;
+  worker;
+  next = 0;
+  closed = false;
+  idle;
+  pending = new Map;
+  path;
+  constructor(url, timeout = 15000) {
+    this.timeout = timeout;
+    this.path = fileURLToPath(new URL(url.endsWith(".ts") ? "./tasks.ts" : "./tasks.mjs", url));
+  }
+  start() {
+    const worker = new Worker(this.path);
+    this.worker = worker;
+    worker.on("message", (reply) => {
+      if (this.worker !== worker)
+        return;
+      this.pending.get(reply.id)?.(reply);
+      if (!this.pending.size) {
+        worker.unref();
+        this.idle = setTimeout(() => this.stop(worker, "后台线程空闲"), 60000);
+        this.idle.unref?.();
+      }
+    });
+    worker.on("error", (err) => this.stop(worker, String(err)));
+    worker.on("exit", () => this.stop(worker, "后台线程已退出"));
+    return worker;
+  }
+  stop(worker, error) {
+    if (worker !== this.worker)
+      return;
+    this.worker = undefined;
+    clearTimeout(this.idle);
+    for (const [id, finish] of this.pending)
+      finish({ id, error });
+    worker.terminate();
+  }
+  async run(name, ...args) {
+    if (this.closed)
+      throw new Error("后台任务服务已关闭");
+    if (this.pending.size >= 64)
+      throw new Error("后台任务过多，请稍后重试");
+    clearTimeout(this.idle);
+    const worker = this.worker ?? this.start();
+    worker.ref();
+    const id = ++this.next;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.stop(worker, "后台任务超时"), this.timeout);
+      this.pending.set(id, ({ value, error }) => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (error !== undefined)
+          reject(new Error(error));
+        else
+          resolve(value);
+      });
+      try {
+        worker.postMessage({ id, name, args });
+      } catch (err) {
+        this.pending.get(id)?.({ id, error: String(err) });
+      }
+    });
+  }
+  close() {
+    this.closed = true;
+    if (this.worker)
+      this.stop(this.worker, "后台任务服务已关闭");
+  }
+}
+
 // node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
 var L = "text/html;profile=mcp-app";
@@ -34934,16 +35099,16 @@ class StdioServerTransport {
 import { appendFileSync, existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename3, dirname as dirname3, join as join3, resolve as resolve2 } from "node:path";
-import { fileURLToPath as fileURLToPath2, pathToFileURL } from "node:url";
+import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 
 // src/frame-capture.ts
-import { execFile } from "node:child_process";
+import { execFile as execFile2 } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
-var execFileAsync = promisify(execFile);
+var execFileAsync = promisify(execFile2);
 var MAX_FRAME_PNG_BYTES = 15 * 1024 * 1024;
 var MAX_SAVED_FRAMES = 50;
 var PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -35084,6 +35249,53 @@ class VideoProgressStore {
   }
 }
 
+// ../../../shared/collections.ts
+var encoded = new WeakMap;
+function putRecent(map3, key, value, limit, evict) {
+  if (limit < 1)
+    return;
+  map3.delete(key);
+  while (map3.size >= limit) {
+    const first = map3.entries().next();
+    if (first.done)
+      break;
+    map3.delete(first.value[0]);
+    evict?.(...first.value);
+  }
+  map3.set(key, value);
+}
+class IndexCache extends Map {
+  limit;
+  count;
+  constructor(limit, count) {
+    super();
+    this.limit = limit;
+    this.count = count;
+  }
+  get(key) {
+    const value = super.get(key);
+    if (value !== undefined) {
+      super.delete(key);
+      super.set(key, value);
+    }
+    return value;
+  }
+  set(key, value) {
+    super.delete(key);
+    super.set(key, value);
+    let total = 0;
+    for (const item of this.values())
+      total += this.count(item);
+    for (const [root, item] of this) {
+      if (total <= this.limit)
+        break;
+      super.delete(root);
+      total -= this.count(item);
+    }
+    return this;
+  }
+}
+
 // ../../../shared/lifecycle-guard.ts
 var DEFAULT_PARENT_CHECK_INTERVAL_MS = 1500;
 var DEFAULT_FORCE_EXIT_TIMEOUT_MS = 2500;
@@ -35106,21 +35318,7 @@ function readEnvPositiveInt(key, fallback) {
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
-function setBoundedMapEntry(map3, key, value, maxEntries) {
-  if (maxEntries <= 0)
-    return;
-  if (map3.has(key)) {
-    map3.delete(key);
-  } else {
-    while (map3.size >= maxEntries) {
-      const oldestKey = map3.keys().next().value;
-      if (oldestKey === undefined)
-        break;
-      map3.delete(oldestKey);
-    }
-  }
-  map3.set(key, value);
-}
+var startupParent = process.ppid;
 function closeHttpServerGracefully(server, options = {}) {
   const timeoutMs = options.timeoutMs ?? 1500;
   return new Promise((resolvePromise) => {
@@ -35192,7 +35390,7 @@ function installProcessLifecycleGuard(options) {
   const stdinObj = options.stdin ?? process.stdin;
   const stdoutObj = options.stdout ?? process.stdout;
   const allowInitParent = options.allowInitParent ?? (process.env.AGY_ALLOW_PID1_PARENT === "1" || process.platform !== "darwin");
-  const initialPpid = getPpid();
+  const initialPpid = options.getPpid ? getPpid() : startupParent;
   let shuttingDown = false;
   let disposed = false;
   let parentTimer = null;
@@ -35208,19 +35406,22 @@ function installProcessLifecycleGuard(options) {
     }
   };
   let restoreTransportOnClose = null;
-  const detachAllListeners = () => {
+  const detachAllListeners = (final = true) => {
     if (parentTimer) {
       clearInterval(parentTimer);
       parentTimer = null;
     }
-    for (const [sig, handler] of signalHandlers) {
-      process.off(sig, handler);
-    }
-    signalHandlers.clear();
+    if (final)
+      for (const [sig, handler] of signalHandlers) {
+        process.off(sig, handler);
+      }
+    if (final)
+      signalHandlers.clear();
     if (watchStdio) {
       removeEventListenerCompat(stdinObj, "end", onStdinEnd);
       removeEventListenerCompat(stdinObj, "close", onStdinClose);
-      removeEventListenerCompat(stdoutObj, "error", onStdoutError);
+      if (final)
+        removeEventListenerCompat(stdoutObj, "error", onStdoutError);
     }
     if (restoreTransportOnClose) {
       restoreTransportOnClose();
@@ -35231,12 +35432,19 @@ function installProcessLifecycleGuard(options) {
     if (shuttingDown || disposed)
       return;
     shuttingDown = true;
-    detachAllListeners();
+    detachAllListeners(false);
     console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
+    const finish = () => {
+      if (disposed)
+        return;
+      disposed = true;
+      detachAllListeners();
+      exitFn(0);
+    };
     forceExitTimer = setTimeout(() => {
       forceExitTimer = null;
       console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
-      exitFn(0);
+      finish();
     }, Math.max(100, forceExitTimeoutMs));
     forceExitTimer.unref?.();
     Promise.resolve().then(() => onShutdown(reason)).catch((err) => {
@@ -35246,13 +35454,13 @@ function installProcessLifecycleGuard(options) {
         clearTimeout(forceExitTimer);
         forceExitTimer = null;
       }
-      exitFn(0);
+      finish();
     });
   };
   for (const sig of signals) {
     const handler = () => triggerShutdown(`signal:${sig}`);
     signalHandlers.set(sig, handler);
-    process.once(sig, handler);
+    process.on(sig, handler);
   }
   if (watchStdio) {
     stdinObj.once("end", onStdinEnd);
@@ -35305,12 +35513,78 @@ function installProcessLifecycleGuard(options) {
   };
 }
 
+// ../../../shared/directory-scan.ts
+import { opendir } from "node:fs/promises";
+import { opendirSync } from "node:fs";
+
+class DirectoryScan {
+  maxDirs;
+  maxEntries;
+  directories = 0;
+  entries = 0;
+  constructor(maxDirs = 25000, maxEntries = 500000) {
+    this.maxDirs = maxDirs;
+    this.maxEntries = maxEntries;
+  }
+  get exhausted() {
+    return this.directories >= this.maxDirs || this.entries >= this.maxEntries;
+  }
+  async* readAsync(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    try {
+      for await (const entry of await opendir(path, { bufferSize: 128 })) {
+        if (this.entries >= this.maxEntries)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {}
+  }
+  *read(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    let dir;
+    try {
+      dir = opendirSync(path, { bufferSize: 128 });
+      while (this.entries < this.maxEntries) {
+        const entry = dir.readSync();
+        if (!entry)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {} finally {
+      dir?.closeSync();
+    }
+  }
+}
+
+// ../../../shared/send-file-stream.ts
+import { createReadStream } from "node:fs";
+import { pipeline as pipeline2 } from "node:stream/promises";
+async function sendFileStream(path, res, range) {
+  if (res.destroyed || res.writableEnded)
+    return;
+  try {
+    await pipeline2(createReadStream(path, range), res);
+  } catch (err) {
+    const code = err.code;
+    if (code !== "ERR_STREAM_PREMATURE_CLOSE" && code !== "ECONNRESET") {
+      console.error("静态文件传输异常", err);
+    }
+    if (!res.destroyed)
+      res.destroy();
+  }
+}
+
 // src/media-http.ts
-import { execFile as execFile2 } from "node:child_process";
+import { execFile as execFile3 } from "node:child_process";
 import { createHash, randomBytes as randomBytes2 } from "node:crypto";
 import {
   closeSync,
-  createReadStream,
   existsSync as existsSync3,
   mkdirSync as mkdirSync3,
   openSync,
@@ -35323,15 +35597,15 @@ import {
   unlinkSync as unlinkSync2,
   writeFileSync as writeFileSync3
 } from "node:fs";
-import { readdir as readdirAsync, realpath as realpathAsync } from "node:fs/promises";
+import { realpath as realpathAsync } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { basename as basename2, delimiter, dirname as dirname2, extname as extname2, isAbsolute, join as join2, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { promisify as promisify2 } from "node:util";
 var MAX_MEDIA_INDEX_ROOTS = 16;
 var MAX_BRAIN_CONV_CACHE_ENTRIES = 8;
-var execFileAsync2 = promisify2(execFile2);
+var execFileAsync2 = promisify2(execFile3);
 var BIND_HOST = "127.0.0.1";
 var MAX_SCAN_DEPTH = 6;
 var MAX_INDEX_DEPTH = 10;
@@ -35347,7 +35621,7 @@ var MAX_SIBLING_FILES = 200;
 var MEDIA_CACHE_CONTROL = "private, max-age=300";
 var metadataCache = new Map;
 var lastSavedStateJsonByPath = new Map;
-var mediaIndexCache = new Map;
+var mediaIndexCache = new IndexCache(1e5, (entry) => entry.totalFiles);
 var warmingMediaRoots = new Set;
 var brainConvCache = new Map;
 var SKIP_DIRS = new Set([
@@ -35540,7 +35814,7 @@ function resolveInputPath(rawInput) {
   }
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      return resolve(fileURLToPath(trimmed));
+      return resolve(fileURLToPath2(trimmed));
     } catch {
       return null;
     }
@@ -35743,20 +36017,32 @@ function parseFraction(raw) {
   const val = Number.parseFloat(trimmed);
   return Number.isFinite(val) ? val : 0;
 }
-async function probeMediaMetadata(realPath) {
-  let cacheKey = "";
+var defaultProbes = new ChildTasks;
+var probes = new WeakMap;
+async function probeMediaMetadata(realPath, group = defaultProbes) {
   try {
     const st = statSync2(realPath);
-    cacheKey = `${realPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+    const cacheKey = [realPath, st.size, st.mtimeMs, st.ctimeMs].join("|");
     const cached2 = metadataCache.get(cacheKey);
-    if (cached2) {
+    if (cached2)
       return cached2;
-    }
+    const probing = probes.get(group) ?? new Map;
+    probes.set(group, probing);
+    const current = probing.get(cacheKey);
+    if (current)
+      return current;
+    if (probing.size >= 4)
+      return null;
+    const pending = probeOnce(realPath, cacheKey, group).finally(() => probing.delete(cacheKey));
+    probing.set(cacheKey, pending);
+    return pending;
   } catch {
     return null;
   }
+}
+async function probeOnce(realPath, cacheKey, group) {
   try {
-    const { stdout } = await execFileAsync2("ffprobe", ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", realPath], {
+    const { stdout } = await group.run("ffprobe", ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", realPath], {
       encoding: "utf-8",
       timeout: 2500,
       maxBuffer: 2 * 1024 * 1024
@@ -35811,7 +36097,11 @@ function listSiblingMediaFiles(realFilePath) {
   }
   const seen = new Set;
   const items = [];
+  const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+  entries = entries.filter((entry) => isMediaFilename(entry.name)).sort((a, b) => collator.compare(a.name, b.name));
   for (const entry of entries) {
+    if (items.length === MAX_SIBLING_FILES)
+      break;
     if (!entry.isFile() && !entry.isSymbolicLink()) {
       continue;
     }
@@ -35839,8 +36129,7 @@ function listSiblingMediaFiles(realFilePath) {
       });
     } catch {}
   }
-  items.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true, sensitivity: "base" }));
-  return items.slice(0, MAX_SIBLING_FILES);
+  return items.sort((a, b) => collator.compare(a.name, b.name));
 }
 
 class MediaRegistry {
@@ -35860,7 +36149,7 @@ class MediaRegistry {
       mtimeMs: st.mtimeMs,
       streamUrl: `/media/${fileId}`
     };
-    this.#entries.set(fileId, info);
+    putRecent(this.#entries, fileId, info, 1024);
     return info;
   }
   getInfo(fileId) {
@@ -35975,20 +36264,7 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
       res.end();
       return;
     }
-    const stream2 = createReadStream(realPath, { start, end });
-    res.on("close", () => {
-      if (!stream2.destroyed) {
-        stream2.destroy();
-      }
-    });
-    stream2.on("error", (err) => {
-      console.error("[local-media-preview] 分片流读取失败:", err);
-      if (!res.headersSent) {
-        res.writeHead(500);
-      }
-      res.end();
-    });
-    stream2.pipe(res);
+    sendFileStream(realPath, res, { start, end });
     return;
   }
   res.writeHead(200, {
@@ -36003,20 +36279,7 @@ function handleMediaRequest(req, res, registry2, fileId, method) {
     res.end();
     return;
   }
-  const stream = createReadStream(realPath);
-  res.on("close", () => {
-    if (!stream.destroyed) {
-      stream.destroy();
-    }
-  });
-  stream.on("error", (err) => {
-    console.error("[local-media-preview] 完整流读取失败:", err);
-    if (!res.headersSent) {
-      res.writeHead(500);
-    }
-    res.end();
-  });
-  stream.pipe(res);
+  sendFileStream(realPath, res);
 }
 function saveVideoProgress(res, file2, params, store) {
   if (file2?.kind !== "video") {
@@ -36229,6 +36492,7 @@ function buildMediaIndexSync(rootReal, maxDepth = MAX_INDEX_DEPTH, deadlineMs) {
   const byBaseName = new Map;
   const dirMtimes = [];
   const visitedDirs = new Set([rootReal]);
+  const scan = new DirectoryScan;
   const stack = [{ dir: rootReal, depth: 0 }];
   let totalFiles = 0;
   let completed = true;
@@ -36237,6 +36501,8 @@ function buildMediaIndexSync(rootReal, maxDepth = MAX_INDEX_DEPTH, deadlineMs) {
       completed = false;
       break;
     }
+    if (scan.exhausted)
+      break;
     const current = stack.pop();
     if (!current)
       continue;
@@ -36245,13 +36511,7 @@ function buildMediaIndexSync(rootReal, maxDepth = MAX_INDEX_DEPTH, deadlineMs) {
         dirMtimes.push({ dir: current.dir, mtimeMs: statSync2(current.dir).mtimeMs });
       } catch {}
     }
-    let entries;
-    try {
-      entries = readdirSync2(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
+    for (const entry of scan.read(current.dir)) {
       if (totalFiles >= MAX_INDEX_FILES) {
         completed = false;
         break;
@@ -36305,7 +36565,7 @@ function buildMediaIndexSync(rootReal, maxDepth = MAX_INDEX_DEPTH, deadlineMs) {
     byBaseName,
     totalFiles
   };
-  setBoundedMapEntry(mediaIndexCache, rootReal, record3, MAX_MEDIA_INDEX_ROOTS);
+  putRecent(mediaIndexCache, rootReal, record3, MAX_MEDIA_INDEX_ROOTS);
   return record3;
 }
 async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
@@ -36320,7 +36580,7 @@ async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
   }
   if (!isPathAllowedFast(rootReal))
     return;
-  if (warmingMediaRoots.has(rootReal))
+  if (isBroadSystemDir(rootReal) || warmingMediaRoots.has(rootReal))
     return;
   if (getFreshMediaIndex(rootReal, maxDepth))
     return;
@@ -36338,10 +36598,11 @@ async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
     const byBaseName = new Map;
     const dirMtimes = [];
     const visitedDirs = new Set([rootReal]);
+    const scan = new DirectoryScan;
     const stack = [{ dir: rootReal, depth: 0 }];
     let totalFiles = 0;
     let dirCount = 0;
-    while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+    while (!scan.exhausted && stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
       const current = stack.pop();
       if (!current)
         continue;
@@ -36354,13 +36615,7 @@ async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
           dirMtimes.push({ dir: current.dir, mtimeMs: statSync2(current.dir).mtimeMs });
         } catch {}
       }
-      let entries;
-      try {
-        entries = await readdirAsync(current.dir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dir)) {
         if (totalFiles >= MAX_INDEX_FILES)
           break;
         const name = entry.name;
@@ -36401,7 +36656,7 @@ async function warmMediaIndexAsync(rootDir, maxDepth = MAX_INDEX_DEPTH) {
         }
       }
     }
-    setBoundedMapEntry(mediaIndexCache, rootReal, {
+    putRecent(mediaIndexCache, rootReal, {
       rootReal,
       rootMtimeMs,
       dirMtimes,
@@ -36513,7 +36768,7 @@ function getBrainConvIndex(brainDir) {
     } catch {}
   }
   convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  setBoundedMapEntry(brainConvCache, brainReal, {
+  putRecent(brainConvCache, brainReal, {
     brainReal,
     rootMtimeMs,
     builtAt: Date.now(),
@@ -37062,7 +37317,7 @@ function resolveUiHtmlPath() {
   if (envPath && existsSync4(envPath)) {
     return envPath;
   }
-  const currentDir = dirname3(fileURLToPath2(import.meta.url));
+  const currentDir = dirname3(fileURLToPath3(import.meta.url));
   const candidates = [
     join3(currentDir, "ui.html"),
     join3(currentDir, "..", "dist", "ui.html"),
@@ -37092,6 +37347,8 @@ function appendDebugLog(dataDir, entry) {
   return logPath;
 }
 async function createMediaMcpRuntime(options = {}) {
+  const probes2 = new ChildTasks;
+  const background = new Background(import.meta.url);
   const dataDir = options.dataDir ?? join3(homedir2(), ".gemini", "antigravity", "plugin_data", "local-media-preview");
   const brainDir = options.brainDir ?? (process.env.LMP_BRAIN_DIR?.trim() || join3(homedir2(), ".gemini", "antigravity", "brain"));
   const statePath = join3(dataDir, "state.json");
@@ -37137,8 +37394,8 @@ async function createMediaMcpRuntime(options = {}) {
   async function buildMediaPayload(filePath, knownRoots = []) {
     const fileInfo = mediaHttp.registry.register(filePath);
     const projectInfo = detectProjectForFile(fileInfo.path, knownRoots);
-    const mediaMeta = await probeMediaMetadata(fileInfo.path);
-    const siblings = listSiblingMediaFiles(fileInfo.path);
+    const mediaMeta = await probeMediaMetadata(fileInfo.path, probes2);
+    const siblings = await background.run("listSiblingMediaFiles", fileInfo.path);
     const stateChanged = state.lastFile !== fileInfo.path || state.recentFiles[0] !== fileInfo.path || state.recentRoots[0] !== projectInfo.projectKey;
     if (stateChanged) {
       state.lastFile = fileInfo.path;
@@ -37151,7 +37408,7 @@ async function createMediaMcpRuntime(options = {}) {
       fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
     if (projectInfo.projectKey) {
       setImmediate(() => {
-        warmMediaIndexAsync(projectInfo.projectKey);
+        background.run("warmMediaIndexAsync", projectInfo.projectKey).catch(() => {});
       });
     }
     return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
@@ -37295,7 +37552,7 @@ async function createMediaMcpRuntime(options = {}) {
     const incomingName = args?.file?.name || "";
     const incomingUri = args?.file?.resourceUri || "";
     const roots = await getClientRootPaths();
-    const resolution = await resolveMediaCandidates({
+    const resolution = await background.run("resolveMediaCandidates", {
       fileName: incomingName,
       resourceUri: incomingUri,
       roots,
@@ -37513,9 +37770,9 @@ async function createMediaMcpRuntime(options = {}) {
     };
   });
   const close = async () => {
+    background.close();
     cachedUiHtml = null;
-    await server.close().catch(() => {});
-    await mediaHttp.close();
+    await Promise.all([server.close().catch(() => {}), mediaHttp.close(), probes2.close(0)]);
   };
   return { server, mediaHttp, debugLogPath, close };
 }

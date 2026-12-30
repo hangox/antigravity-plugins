@@ -1,3 +1,6 @@
+import { ChildTasks } from '../../../../shared/child-tasks.ts';
+import { Background } from '../../../../shared/background.ts';
+import type { tasks } from './tasks.ts';
 /**
  * Local Media Preview MCP Server
  * - 通过 stdio 提供 MCP 工具与 ui://local-media-preview/app.html MCP App 视图资源
@@ -29,17 +32,14 @@ import {
   detectProjectForFile,
   isPathAllowed,
   listOpenWithApps,
-  listSiblingMediaFiles,
   loadPersistedState,
   openInExternalPlayer,
   probeMediaMetadata,
   pushRecentUnique,
   resolveEffectiveAudioPref,
   resolveInputPath,
-  resolveMediaCandidates,
   savePersistedState,
   startMediaHttpServer,
-  warmMediaIndexAsync,
   type EffectiveAudioPref,
   type MediaFileInfo,
   type MediaHttpHandle,
@@ -142,6 +142,8 @@ interface BuiltMediaPayload {
 export async function createMediaMcpRuntime(
   options: MediaSessionOptions = {}
 ): Promise<MediaMcpRuntime> {
+  const probes = new ChildTasks();
+  const background = new Background<typeof tasks>(import.meta.url);
   const dataDir =
     options.dataDir ??
     join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'local-media-preview');
@@ -206,8 +208,8 @@ export async function createMediaMcpRuntime(
   ): Promise<BuiltMediaPayload> {
     const fileInfo = mediaHttp.registry.register(filePath);
     const projectInfo = detectProjectForFile(fileInfo.path, knownRoots);
-    const mediaMeta = await probeMediaMetadata(fileInfo.path);
-    const siblings = listSiblingMediaFiles(fileInfo.path);
+    const mediaMeta = await probeMediaMetadata(fileInfo.path, probes);
+    const siblings = await background.run('listSiblingMediaFiles', fileInfo.path);
 
     const stateChanged =
       state.lastFile !== fileInfo.path ||
@@ -224,7 +226,7 @@ export async function createMediaMcpRuntime(
     if (fileInfo.kind === 'video') fileInfo.resumeTimeSec = videoProgress.read(fileInfo);
     if (projectInfo.projectKey) {
       setImmediate(() => {
-        void warmMediaIndexAsync(projectInfo.projectKey);
+        void background.run('warmMediaIndexAsync', projectInfo.projectKey).catch(() => {});
       });
     }
     return { fileInfo, mediaMeta, projectInfo, audioPref, siblings };
@@ -410,7 +412,7 @@ export async function createMediaMcpRuntime(
       const roots = await getClientRootPaths();
 
       // 关键：严禁读取媒体内容字节，仅按 URI/最近记录/工作区/回退目录/brain/Spotlight 反查本地路径
-      const resolution = await resolveMediaCandidates({
+      const resolution = await background.run('resolveMediaCandidates', {
         fileName: incomingName,
         resourceUri: incomingUri,
         roots,
@@ -692,9 +694,9 @@ export async function createMediaMcpRuntime(
   );
 
   const close = async (): Promise<void> => {
+    background.close();
     cachedUiHtml = null;
-    await server.close().catch(() => {});
-    await mediaHttp.close();
+    await Promise.all([server.close().catch(() => {}), mediaHttp.close(), probes.close(0)]);
   };
 
   return { server, mediaHttp, debugLogPath, close };

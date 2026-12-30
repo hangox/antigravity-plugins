@@ -7,14 +7,14 @@
 <style>
   :root {
     color-scheme: light dark;
-    --bg-primary: light-dark(#f3f5f7,#181b20);
-    --bg-secondary: light-dark(#fff,#22262c);
-    --text-primary: light-dark(#202934,#edf2f7);
-    --text-secondary: light-dark(#596675,#adb9c7);
-    --border-primary: light-dark(#e2e7ec,#353b44);
-    --border-secondary: light-dark(#cdd5dd,#495260);
-    --accent: light-dark(#067568,#68dfc9);
-    --soft: light-dark(#def4ee,#163f39);
+    --bg-primary: light-dark(#f8fafc,#0f172a);
+    --bg-secondary: light-dark(#ffffff,#1e293b);
+    --text-primary: light-dark(#0f172a,#f1f5f9);
+    --text-secondary: light-dark(#64748b,#94a3b8);
+    --border-primary: light-dark(#e2e8f0,#334155);
+    --border-secondary: light-dark(#cbd5e1,#475569);
+    --accent: light-dark(#2563eb,#60a5fa);
+    --soft: light-dark(#eff6ff,#1e3a5f);
   }
   :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] { color-scheme: dark; }
@@ -54,12 +54,12 @@
   .topbar strong { font-size: 15px; letter-spacing: -.5px; }
   .dot, .chip-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--text-secondary); flex: none; }
   .dot { margin-left: 8px; }
-  .working { background: #10b78c; }
+  .working { background: light-dark(#2563eb,#60a5fa); }
   .dot.waiting_user, .waiting_user .chip-dot { background: #efa739; }
   .error, .disconnected { background: #ed6060; }
   #statusText, .space-strip, .nav-btn, .tab-chip, .fps-stat { color: var(--text-secondary); }
   .icon, .nav-btn { justify-content: center; width: 28px; padding: 0; }
-  .btn.primary, .pip-btn { background: var(--accent); color: var(--bg-secondary); font-weight: 600; padding: 0 13px; }
+  .btn.primary, .pip-btn { background: var(--accent); color: light-dark(#ffffff,#0f172a); font-weight: 600; padding: 0 13px; }
   .btn.primary:hover:enabled, .pip-btn:hover:enabled { background: var(--accent); filter: brightness(.92); }
   .space-strip, .tab-strip, .transport { overflow-x: auto; scrollbar-width: none; }
   .space-strip { padding: 6px 11px; gap: 10px; white-space: nowrap; font-size: 11px; }
@@ -97,8 +97,6 @@
   .empty-state p { color: var(--text-secondary); margin-bottom: 20px; }
   .empty-actions { display: flex; justify-content: center; gap: 8px; }
   #emptyRefreshBtn { border: 1px solid var(--border-secondary); }
-  .user-spaces { max-width: 320px; margin: 20px auto 0; text-align: left; color: var(--text-secondary); }
-  .user-spaces ul { list-style: none; max-height: 100px; overflow: auto; overflow-wrap: anywhere; }
   @media (max-width: 405px) { .fps-stat { display: none; } }
   @media (max-width: 340px) {
     .topbar, .transport { padding-inline: 6px; gap: 2px; }
@@ -261,10 +259,6 @@
         <button class="btn pip-btn" id="emptyPipBtn">打开浮窗</button>
         <button class="btn" id="emptyRefreshBtn">刷新状态</button>
       </div>
-      <div class="user-spaces hidden" id="userSpacesBox">
-        <strong>个人空间 · 仅显示名称和标题</strong>
-        <ul id="userSpacesList"></ul>
-      </div>
     </div>
   </main>
   <div class="transport">
@@ -275,10 +269,17 @@
     <button class="btn icon" id="pauseBtn" disabled title="暂停预览" aria-label="暂停预览">
       <svg class="pause" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><svg class="play" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8z"/></svg>
     </button>
+    <select class="fps-select" id="qualitySelect" title="画面清晰度档位">
+        <option value="auto" selected>自动</option>
+        <option value="standard">标准</option>
+        <option value="hd">高清</option>
+        <option value="ultra">超清</option>
+      </select>
     <select class="fps-select" id="fpsSelect" title="采样帧率档位">
-        <option value="800">1 FPS</option>
-        <option value="400" selected>2.5 FPS</option>
-        <option value="250">4 FPS</option>
+        <option value="333">3 FPS</option>
+        <option value="125">8 FPS</option>
+        <option value="66" selected>15 FPS</option>
+        <option value="42">24 FPS</option>
       </select>
   </div>
 

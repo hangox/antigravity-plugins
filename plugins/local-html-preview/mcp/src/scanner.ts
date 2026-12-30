@@ -1,3 +1,5 @@
+import { IndexCache } from '../../../../shared/collections';
+import { DirectoryScan } from '../../../../shared/directory-scan.ts';
 /**
  * 本地 HTML 文件扫描、安全路径校验与变更指纹计算模块
  */
@@ -15,7 +17,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
+import { realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -576,7 +578,7 @@ interface HtmlIndexCacheEntry {
 const MAX_HTML_INDEX_ROOTS = 16;
 const MAX_BRAIN_CACHE_DIRS = 8;
 
-const htmlIndexCache = new Map<string, HtmlIndexCacheEntry>();
+const htmlIndexCache = new IndexCache<HtmlIndexCacheEntry>(40_000, entry => entry.files.length);
 const warmingHtmlRoots = new Set<string>();
 
 /** 清理指定根目录（或全部）的 HTML 索引缓存 */
@@ -642,19 +644,13 @@ function getHtmlDirectoryIndex(rootDir: string, maxDepth: number): IndexedHtmlFi
   const files: IndexedHtmlFile[] = [];
   const seenFiles = new Set<string>();
   const visitedSymlinkDirs = new Set<string>([realRoot]);
+  const scan = new DirectoryScan();
 
   const walk = (dirPath: string, relPrefix: string, depth: number): void => {
     if (depth > maxDepth || files.length >= MAX_COLLECT_CANDIDATES) {
       return;
     }
-    let entries;
-    try {
-      entries = readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
+    for (const entry of scan.read(dirPath)) {
       if (files.length >= MAX_COLLECT_CANDIDATES) {
         break;
       }
@@ -755,24 +751,23 @@ export async function warmHtmlIndexAsync(rootDir: string, maxDepth = MAX_SCAN_DE
     const files: IndexedHtmlFile[] = [];
     const seenFiles = new Set<string>();
     const visitedSymlinkDirs = new Set<string>([realRoot]);
+    const scan = new DirectoryScan();
     const queue: Array<{ dirPath: string; relPrefix: string; depth: number }> = [
       { dirPath: absRoot, relPrefix: '', depth: 0 },
     ];
     let processedDirs = 0;
 
-    while (queue.length > 0 && files.length < MAX_COLLECT_CANDIDATES) {
-      const current = queue.shift()!;
+    let cursor = 0;
+    while (!scan.exhausted && cursor < queue.length && files.length < MAX_COLLECT_CANDIDATES) {
+      const current = queue[cursor++];
+      if (cursor >= 2048 && cursor * 2 >= queue.length) {
+        queue.splice(0, cursor);
+        cursor = 0;
+      }
       if (current.depth > maxDepth) {
         continue;
       }
-      let entries;
-      try {
-        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dirPath)) {
         if (files.length >= MAX_COLLECT_CANDIDATES) break;
         const entryPath = join(current.dirPath, entry.name);
         const entryRelPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
@@ -910,6 +905,27 @@ export function scanHtmlFiles(rawInputs: string[], options: ScanHtmlOptions = {}
     }));
 }
 
+/** 校验指定本地文件是否存在、允许访问且大小与 SHA-256 指纹完全匹配 */
+export function verifyFileContentMatches(filePath: string, targetSize: number, targetHash: string): Buffer | null {
+  if (!isPathAllowed(filePath) || !existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size !== targetSize) {
+      return null;
+    }
+    const buf = readFileSync(filePath);
+    if (buf.byteLength !== targetSize) {
+      return null;
+    }
+    const digest = createHash('sha256').update(buf).digest('hex');
+    return digest === targetHash ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface PreviewFingerprint {
   exists: boolean;
   mtimeMs: number;
@@ -922,6 +938,7 @@ const WATCH_SUBDIRS = ['images', 'img', 'screenshots', 'qa-shots', 'assets', 'cs
 /**
  * 计算 HTML 文件及其同目录和常用资源子目录的变更指纹，用于前端热刷新判定
  */
+const previewCache = new Map<string, { signature: string; expires: number; result: PreviewFingerprint }>();
 export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint {
   if (!isPathAllowed(htmlPath)) {
     return { exists: false, mtimeMs: 0, fingerprint: 'forbidden' };
@@ -937,10 +954,22 @@ export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint 
     let totalSize = st.size;
 
     const parentDir = dirname(htmlPath);
+    const dirs = [parentDir, ...WATCH_SUBDIRS.map(sub => join(parentDir, sub))];
+    const signature = [st.ino, st.mtimeMs, st.ctimeMs, st.size, ...dirs.map(dir => {
+      try {
+        const meta = statSync(dir, { bigint: true, throwIfNoEntry: false });
+        return meta ? [meta.ino, meta.mtimeNs, meta.ctimeNs, meta.size].join('/') : '';
+      } catch {
+        return '';
+      }
+    })].join(':');
+    const cached = previewCache.get(htmlPath);
+    // 原地改写资源未必改变目录时间，定期复核文件元数据。
+    if (cached?.signature === signature && Date.now() < cached.expires) return cached.result;
     const collectDir = (dir: string, limit: number): void => {
       let checked = 0;
       try {
-        const entries = readdirSync(dir, { withFileTypes: true });
+        const entries = new DirectoryScan().read(dir);
         for (const entry of entries) {
           if (checked >= limit) {
             break;
@@ -978,11 +1007,13 @@ export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint 
       }
     }
 
-    return {
+    const result = {
       exists: true,
       mtimeMs: st.mtimeMs,
-      fingerprint: `${fileCount}:${Math.round(maxMtime)}:${totalSize}`,
+      fingerprint: `${fileCount}:${maxMtime}:${totalSize}:${st.mtimeMs}:${st.ctimeMs}`,
     };
+    setBoundedMapEntry(previewCache, htmlPath, { signature, expires: Date.now() + 10000, result }, 128);
+    return result;
   } catch {
     return { exists: false, mtimeMs: 0, fingerprint: 'missing' };
   }

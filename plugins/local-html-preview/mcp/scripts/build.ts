@@ -49,9 +49,9 @@ async function main(): Promise<void> {
 
   // 2. 打包 Node.js MCP Server
   const serverBuild = await Bun.build({
-    entrypoints: [join(MCP_ROOT, 'src', 'mcp-server.ts')],
+    entrypoints: [join(MCP_ROOT, 'src', 'mcp-server.ts'), join(MCP_ROOT, 'src', 'tasks.ts')],
     outdir: DIST_DIR,
-    naming: 'mcp-server.mjs',
+    naming: '[name].mjs',
     target: 'node',
     format: 'esm',
   });

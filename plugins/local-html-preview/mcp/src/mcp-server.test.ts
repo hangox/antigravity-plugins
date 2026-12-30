@@ -169,6 +169,7 @@ describe('HTML 桥接注入单元测试', () => {
     expect(computeHtmlPriority(htmlPath)).toBe(90);
     const fp1 = computePreviewFingerprint(htmlPath);
     expect(fp1.exists).toBe(true);
+    expect(computePreviewFingerprint(htmlPath)).toBe(fp1);
 
     writeFileSync(join(shotsDir, 'b.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
     const fp2 = computePreviewFingerprint(htmlPath);
@@ -479,6 +480,11 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(uiText).toContain('find-next-btn');
       expect(uiText).toContain('find-close-btn');
       expect(uiText).toContain('lhp:find-query');
+      expect(uiText).toContain('tab-bar');
+      expect(uiText).toContain('tab-list');
+      expect(uiText).toContain('open-host-tab-btn');
+      expect(uiText).toContain('tab-context-menu');
+      expect(uiText).toContain('com.google.antigravity/toggle-aux-pane');
 
       const uiContentMeta = (
         uiContent as {
@@ -516,6 +522,9 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
         currentFingerprint: string;
       };
       expect(sc.currentFile.path).toBe(targetHtml);
+      expect((fileCall.structuredContent as { deferredList: boolean }).deferredList).toBe(true);
+      const listing = await client.callTool({ name: 'app_scan_html', arguments: { listOnly: true } });
+      expect((listing.structuredContent as { files: Array<{path:string}> }).files.some(f => f.path === targetHtml)).toBe(true);
       expect(sc.currentPreviewUrl).toMatch(/^\/site\/[a-f0-9]{12}\//);
 
       // 无需 token 即可直接访问预览页并包含布局保护/标注注入脚本，静态资源 URL 保持原样
@@ -1091,6 +1100,94 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       );
       expect(assetRes.status).toBe(200);
       expect(await assetRes.text()).toBe('ok-asset');
+    } finally {
+      await client.close();
+    }
+  });
+
+  test('openTabs 与 activeTab 持久化、敏感路径过滤及 preview_html 恢复与增量切换', async () => {
+    const siteRoot = createTempDir('lhp-tabs-site-');
+    mkdirSync(join(siteRoot, 'pages'), { recursive: true });
+    const firstHtml = join(siteRoot, 'pages', 'first.html');
+    const secondHtml = join(siteRoot, 'pages', 'second.html');
+    const thirdHtml = join(siteRoot, 'pages', 'third.html');
+    writeFileSync(firstHtml, '<title>First Tab</title><h1>First</h1>');
+    writeFileSync(secondHtml, '<title>Second Tab</title><h1>Second</h1>');
+    writeFileSync(thirdHtml, '<title>Third Tab</title><h1>Third</h1>');
+
+    const dataDir = createTempDir('lhp-tabs-data-');
+    const transport = new StdioClientTransport({
+      command: 'node',
+      args: [DIST_MCP_SERVER, `--data-dir=${dataDir}`],
+      stderr: 'pipe',
+    });
+    const client = new Client(
+      { name: 'lhp-tabs-client', version: '1.0.0' },
+      { capabilities: {} }
+    );
+    await client.connect(transport);
+    try {
+      const forbiddenPath = join(homedir(), '.ssh', 'id_rsa');
+      const missingHtml = join(siteRoot, 'pages', 'deleted.html');
+
+      const updateRes = await client.callTool({
+        name: 'app_update_state',
+        arguments: {
+          openTabs: [firstHtml, secondHtml, forbiddenPath, missingHtml, firstHtml],
+          activeTab: secondHtml,
+        },
+      });
+      expect(updateRes.isError).not.toBe(true);
+      const updatedState = (
+        updateRes.structuredContent as {
+          state?: { openTabs?: string[]; activeTab?: string };
+        }
+      ).state;
+      // 敏感路径被过滤且去重
+      expect(updatedState?.openTabs).toEqual([firstHtml, secondHtml, missingHtml]);
+      expect(updatedState?.activeTab).toBe(secondHtml);
+
+      // 无参打开 preview_html：恢复 activeTab 并过滤已不存在文件
+      const restoreRes = await client.callTool({
+        name: 'preview_html',
+        arguments: {},
+      });
+      expect(restoreRes.isError).not.toBe(true);
+      const restoreSc = restoreRes.structuredContent as {
+        currentFile?: { path: string };
+        openTabFiles?: Array<{ path: string; previewUrl: string }>;
+        state?: { openTabs?: string[]; activeTab?: string };
+      };
+      expect(restoreSc.currentFile?.path).toBe(secondHtml);
+      expect(restoreSc.openTabFiles?.map((t) => t.path)).toEqual([firstHtml, secondHtml]);
+      expect(restoreSc.state?.openTabs).toEqual([firstHtml, secondHtml]);
+      expect(restoreSc.openTabFiles?.every((t) => t.previewUrl.startsWith('/site/'))).toBe(true);
+
+      // 显式指定第三个文件：currentFile 切到 thirdHtml，同时仍返回原有 openTabFiles
+      const switchRes = await client.callTool({
+        name: 'preview_html',
+        arguments: { filePath: thirdHtml },
+      });
+      expect(switchRes.isError).not.toBe(true);
+      const switchSc = switchRes.structuredContent as {
+        currentFile?: { path: string };
+        openTabFiles?: Array<{ path: string }>;
+      };
+      expect(switchSc.currentFile?.path).toBe(thirdHtml);
+      expect(switchSc.openTabFiles?.map((t) => t.path)).toEqual([firstHtml, secondHtml]);
+
+      // 显式传入目录：优先打开目录扫描结果而非旧 activeTab
+      const dirRes = await client.callTool({
+        name: 'preview_html',
+        arguments: { filePath: join(siteRoot, 'pages') },
+      });
+      expect(dirRes.isError).not.toBe(true);
+      const dirSc = dirRes.structuredContent as {
+        currentFile?: { path: string };
+        openTabFiles?: Array<{ path: string }>;
+      };
+      expect([firstHtml, secondHtml, thirdHtml]).toContain(dirSc.currentFile?.path);
+      expect(dirSc.openTabFiles?.map((t) => t.path)).toEqual([firstHtml, secondHtml]);
     } finally {
       await client.close();
     }

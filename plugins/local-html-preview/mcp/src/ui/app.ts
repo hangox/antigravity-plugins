@@ -6,6 +6,11 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import { SourceViewer } from './source-viewer.ts';
+import {
+  TabStore,
+  type TabItem,
+  type TabViewMode,
+} from './tab-store.ts';
 
 interface HtmlFileRecord {
   path: string;
@@ -31,6 +36,8 @@ interface FindBarPosition {
 interface PersistedState {
   recentRoots: string[];
   recentFiles: string[];
+  openTabs: string[];
+  activeTab: string;
   lastFile: string;
   autoReload: boolean;
   viewportMode: ViewportMode;
@@ -44,9 +51,11 @@ interface FileViewerInput {
 }
 
 interface ToolPayload {
+  deferredList?: boolean;
   mode?: 'file_viewer';
   previewOrigin?: string;
   files?: HtmlFileRecord[];
+  openTabFiles?: HtmlFileRecord[];
   roots?: string[];
   directFile?: HtmlFileRecord | null;
   currentFile?: HtmlFileRecord | null;
@@ -140,7 +149,19 @@ const els = {
   autoReloadLabel: document.getElementById('auto-reload-label') as HTMLLabelElement,
   autoReloadCheckbox: document.getElementById('auto-reload-checkbox') as HTMLInputElement,
   copyPathBtn: document.getElementById('copy-path-btn') as HTMLButtonElement,
+  openHostTabBtn: document.getElementById('open-host-tab-btn') as HTMLButtonElement,
   openExternalBtn: document.getElementById('open-external-btn') as HTMLButtonElement,
+  tabBar: document.getElementById('tab-bar') as HTMLDivElement,
+  tabList: document.getElementById('tab-list') as HTMLDivElement,
+  tabAddBtn: document.getElementById('tab-add-btn') as HTMLButtonElement,
+  tabContextMenu: document.getElementById('tab-context-menu') as HTMLDivElement,
+  ctxTabPopout: document.getElementById('ctx-tab-popout') as HTMLButtonElement,
+  ctxTabReload: document.getElementById('ctx-tab-reload') as HTMLButtonElement,
+  ctxTabCopyPath: document.getElementById('ctx-tab-copy-path') as HTMLButtonElement,
+  ctxTabClose: document.getElementById('ctx-tab-close') as HTMLButtonElement,
+  ctxTabCloseOthers: document.getElementById('ctx-tab-close-others') as HTMLButtonElement,
+  ctxTabCloseRight: document.getElementById('ctx-tab-close-right') as HTMLButtonElement,
+  ctxTabCloseAll: document.getElementById('ctx-tab-close-all') as HTMLButtonElement,
   statusChip: document.getElementById('status-chip') as HTMLSpanElement,
   previewScroll: document.getElementById('preview-scroll') as HTMLDivElement,
   frameBox: document.getElementById('frame-box') as HTMLDivElement,
@@ -224,6 +245,8 @@ const appState = {
   persistedState: {
     recentRoots: [],
     recentFiles: [],
+    openTabs: [],
+    activeTab: '',
     lastFile: '',
     autoReload: true,
     viewportMode: 'fill' as ViewportMode,
@@ -233,11 +256,12 @@ const appState = {
   currentFile: null as HtmlFileRecord | null,
   currentPreviewUrl: '',
   currentFingerprint: '',
-  viewMode: 'web' as 'web' | 'source',
+  viewMode: 'web' as TabViewMode,
   pendingScrollRestore: null as { x: number; y: number } | null,
   searchQuery: '',
   pickMode: false,
   contextMenuTargetId: '',
+  tabContextMenuPath: '',
   annotationDrawerScope: 'current' as 'current' | 'all',
   pendingReloadAfterCompose: false,
   hasReceivedInitialResult: false,
@@ -286,7 +310,99 @@ const lightboxState = {
   dragOriginTy: 0,
 };
 
-const app = new App({ name: 'Local HTML Preview', version: '2.4.4' }, {});
+const tabStore = new TabStore<HTMLIFrameElement>();
+let persistTabsTimer = 0;
+
+// 避免在前端 bundle 重复引入整包 zod，按 ZodType 协议提供零开销透传 schema
+const ToggleAuxPaneResultSchema = {
+  parse: (value: unknown) => value,
+  safeParse: (value: unknown) => ({ success: true as const, data: value }),
+  '~standard': {
+    version: 1 as const,
+    vendor: 'lhp',
+    validate: (value: unknown) => ({ value }),
+  },
+};
+
+function pathToFileUri(absPath: string): string {
+  const normalized = absPath.replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return normalized.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+async function openInHostFileTab(absPath: string): Promise<boolean> {
+  if (!absPath) {
+    setStatus('请先打开一个本地 HTML 文件', 'error');
+    return false;
+  }
+  const fileName = absPath.split('/').pop() || absPath;
+  try {
+    const res = (await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri: pathToFileUri(absPath) },
+      },
+      ToggleAuxPaneResultSchema
+    )) as { isError?: boolean } | null | undefined;
+    if (!res || !res.isError) {
+      setStatus(`已在 Antigravity 独立标签页打开：${fileName}`, 'ok');
+      return true;
+    }
+  } catch {
+    // 宿主不支持或拒绝该扩展方法时给出友好提示
+  }
+  setStatus('当前宿主视图不支持拆出独立标签页，可直接使用应用内标签栏切换', 'error');
+  return false;
+}
+
+function getActiveIframe(): HTMLIFrameElement | null {
+  if (appState.surfaceMode === 'file_viewer') {
+    return els.iframe;
+  }
+  return tabStore.getActive()?.iframeEl ?? null;
+}
+
+function isKnownIframeSource(source: MessageEventSource | null): boolean {
+  if (!source) return false;
+  if (appState.surfaceMode === 'file_viewer') {
+    return els.iframe.contentWindow === source;
+  }
+  for (const tab of tabStore.list()) {
+    if (tab.iframeEl && tab.iframeEl.contentWindow === source) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hideTabContextMenu(): void {
+  appState.tabContextMenuPath = '';
+  els.tabContextMenu.classList.add('hidden');
+}
+
+function schedulePersistTabs(): void {
+  if (appState.surfaceMode !== 'aux_pane') return;
+  if (persistTabsTimer) {
+    clearTimeout(persistTabsTimer);
+  }
+  persistTabsTimer = window.setTimeout(() => {
+    persistTabsTimer = 0;
+    const snapshot = tabStore.serializeState();
+    appState.persistedState.openTabs = snapshot.openTabs;
+    appState.persistedState.activeTab = snapshot.activeTab;
+    void callAppTool('app_update_state', {
+      openTabs: snapshot.openTabs,
+      activeTab: snapshot.activeTab,
+    }).catch(() => {
+      // 忽略状态写入失败
+    });
+  }, 200);
+}
+
+const app = new App({ name: 'Local HTML Preview', version: '2.5.0' }, {});
 
 const FIND_BAR_POS_STORAGE_KEY = 'lhp:find-bar-pos:v1';
 
@@ -510,9 +626,14 @@ async function syncContextPillsToHost(): Promise<void> {
   }
 }
 
-function postToPreviewIframe(type: string, payload: Record<string, unknown> = {}): void {
+function postToPreviewIframe(
+  type: string,
+  payload: Record<string, unknown> = {},
+  targetIframe?: HTMLIFrameElement | null
+): void {
   try {
-    const win = els.iframe.contentWindow;
+    const iframe = targetIframe === undefined ? getActiveIframe() : targetIframe;
+    const win = iframe?.contentWindow;
     if (!win) return;
     const targetOrigin = appState.previewOrigin || '*';
     win.postMessage({ type, payload }, targetOrigin);
@@ -521,8 +642,12 @@ function postToPreviewIframe(type: string, payload: Record<string, unknown> = {}
   }
 }
 
-async function captureIframeScrollAsync(): Promise<{ x: number; y: number } | null> {
-  if (appState.viewMode !== 'web' || !els.iframe.contentWindow) return null;
+async function captureIframeScrollAsync(
+  targetIframe?: HTMLIFrameElement | null
+): Promise<{ x: number; y: number } | null> {
+  const iframe = targetIframe === undefined ? getActiveIframe() : targetIframe;
+  if (!iframe?.contentWindow) return null;
+  if (targetIframe === undefined && appState.viewMode !== 'web') return null;
   const requestId = `scr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -533,7 +658,7 @@ async function captureIframeScrollAsync(): Promise<{ x: number; y: number } | nu
       clearTimeout(timer);
       resolve(pos);
     });
-    postToPreviewIframe('lhp:get-scroll', { requestId });
+    postToPreviewIframe('lhp:get-scroll', { requestId }, iframe);
   });
 }
 
@@ -567,8 +692,10 @@ function computeOverlayPosition(
   overlayWidth: number,
   overlayHeight: number
 ): { left: number; top: number } {
-  const ir = isIframeCoord ? els.iframe.getBoundingClientRect() : null;
-  const scale = isIframeCoord && ir && els.iframe.offsetWidth > 0 ? ir.width / els.iframe.offsetWidth : 1;
+  const activeIframe = isIframeCoord ? getActiveIframe() : null;
+  const ir = activeIframe ? activeIframe.getBoundingClientRect() : null;
+  const scale =
+    activeIframe && ir && activeIframe.offsetWidth > 0 ? ir.width / activeIframe.offsetWidth : 1;
   const baseLeft = isIframeCoord && ir ? ir.left + anchorRect.left * scale : anchorRect.left;
   const baseTop = isIframeCoord && ir ? ir.top + anchorRect.top * scale : anchorRect.top;
   const baseBottom = isIframeCoord && ir ? ir.top + anchorRect.bottom * scale : anchorRect.bottom;
@@ -1488,12 +1615,23 @@ function renderDrawer(): void {
     for (const item of items) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `file-item${item.path === currentPath ? ' active' : ''}`;
+      btn.className = 'file-item';
       btn.title = item.path;
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'file-item-title-row';
+
+      if (tabStore.has(item.path)) {
+        const openDot = document.createElement('span');
+        openDot.className = 'file-item-open-dot';
+        openDot.title = '已在标签页中打开';
+        titleRow.appendChild(openDot);
+      }
 
       const titleEl = document.createElement('div');
       titleEl.className = 'file-item-title';
       titleEl.textContent = item.title;
+      titleRow.appendChild(titleEl);
 
       const metaEl = document.createElement('div');
       metaEl.className = 'file-item-meta';
@@ -1507,16 +1645,51 @@ function renderDrawer(): void {
 
       metaEl.appendChild(pathSpan);
       metaEl.appendChild(timeSpan);
-      btn.appendChild(titleEl);
+      btn.appendChild(titleRow);
       btn.appendChild(metaEl);
 
       btn.addEventListener('click', () => {
         toggleDrawer(false);
         void openHtmlFile(item.path);
       });
-      els.drawerList.appendChild(btn);
+
+      const row = document.createElement('div');
+      row.className = `file-item-row${item.path === currentPath ? ' active' : ''}`;
+      row.appendChild(btn);
+
+      const popoutBtn = document.createElement('button');
+      popoutBtn.type = 'button';
+      popoutBtn.className = 'file-item-popout';
+      popoutBtn.textContent = '↗';
+      popoutBtn.title = '在 Antigravity 独立标签页打开';
+      popoutBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleDrawer(false);
+        void openInHostFileTab(item.path);
+      });
+      row.appendChild(popoutBtn);
+
+      els.drawerList.appendChild(row);
     }
   }
+}
+
+function applyIframeViewportStyle(
+  iframe: HTMLIFrameElement,
+  isFramed: boolean,
+  targetW: number,
+  innerH: number,
+  scale: number
+): void {
+  if (!isFramed) {
+    iframe.style.width = '100%';
+    iframe.style.height = '100%';
+    iframe.style.transform = 'none';
+    return;
+  }
+  iframe.style.width = `${targetW}px`;
+  iframe.style.height = `${innerH}px`;
+  iframe.style.transform = scale < 0.999 ? `scale(${scale.toFixed(4)})` : 'none';
 }
 
 function applyViewportLayout(): void {
@@ -1540,9 +1713,15 @@ function applyViewportLayout(): void {
   if (!isFramed) {
     els.frameBox.style.width = '100%';
     els.frameBox.style.height = '100%';
-    els.iframe.style.width = '100%';
-    els.iframe.style.height = '100%';
-    els.iframe.style.transform = 'none';
+    if (appState.surfaceMode === 'file_viewer') {
+      applyIframeViewportStyle(els.iframe, false, 0, 0, 1);
+    } else {
+      for (const tab of tabStore.list()) {
+        if (tab.iframeEl) {
+          applyIframeViewportStyle(tab.iframeEl, false, 0, 0, 1);
+        }
+      }
+    }
     return;
   }
 
@@ -1561,9 +1740,15 @@ function applyViewportLayout(): void {
 
   els.frameBox.style.width = `${boxW}px`;
   els.frameBox.style.height = `${boxH}px`;
-  els.iframe.style.width = `${targetW}px`;
-  els.iframe.style.height = `${innerH}px`;
-  els.iframe.style.transform = scale < 0.999 ? `scale(${scale.toFixed(4)})` : 'none';
+  if (appState.surfaceMode === 'file_viewer') {
+    applyIframeViewportStyle(els.iframe, true, targetW, innerH, scale);
+  } else {
+    for (const tab of tabStore.list()) {
+      if (tab.iframeEl) {
+        applyIframeViewportStyle(tab.iframeEl, true, targetW, innerH, scale);
+      }
+    }
+  }
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -1595,6 +1780,9 @@ function applySurfaceChrome(): void {
   els.copyPathBtn.classList.toggle('hidden', !hasDiskPath);
   els.openExternalBtn.classList.toggle('hidden', !hasDiskPath);
   els.autoReloadLabel.classList.toggle('hidden', !hasDiskPath);
+  els.openHostTabBtn.classList.toggle('hidden', isFileViewer || !appState.currentFile);
+  els.tabBar.classList.toggle('hidden', isFileViewer || tabStore.size() === 0);
+  els.iframe.classList.toggle('hidden', !isFileViewer);
 }
 
 interface ResolveFileResult {
@@ -1784,11 +1972,18 @@ async function loadSourceForCurrentFile(): Promise<void> {
     syncAnnotationsToViews();
     return;
   }
+  const activeTab = appState.surfaceMode === 'aux_pane' ? tabStore.getActive() : undefined;
   try {
     const data = await callAppTool<{ filePath: string; content: string; size: number; truncated: boolean }>(
       'app_get_source',
       { filePath: appState.currentFile.path }
     );
+    if (activeTab) {
+      activeTab.sourceCache = data;
+    }
+    if (appState.currentFile?.path !== data.filePath && appState.currentFile?.path !== activeTab?.path) {
+      return;
+    }
     els.sourcePathLabel.textContent = data.filePath;
     els.sourceSizeLabel.textContent = `${formatBytes(data.size)}${data.truncated ? ' (已截断前 1.5MB)' : ''}`;
     sourceViewer.setContent(data.content || '');
@@ -1798,8 +1993,12 @@ async function loadSourceForCurrentFile(): Promise<void> {
   }
 }
 
-async function setViewMode(mode: 'web' | 'source'): Promise<void> {
+async function setViewMode(mode: TabViewMode): Promise<void> {
   appState.viewMode = mode === 'source' ? 'source' : 'web';
+  const activeTab = appState.surfaceMode === 'aux_pane' ? tabStore.getActive() : undefined;
+  if (activeTab) {
+    activeTab.viewMode = appState.viewMode;
+  }
   const isSource = appState.viewMode === 'source';
   hideSelectionCapsule();
   if (isSource) {
@@ -1815,17 +2014,444 @@ async function setViewMode(mode: 'web' | 'source'): Promise<void> {
   els.sourceView.classList.toggle('active', isSource);
   updateFindBarUi();
   if (isSource) {
-    await loadSourceForCurrentFile();
+    if (activeTab?.sourceCache) {
+      els.sourcePathLabel.textContent = activeTab.sourceCache.filePath;
+      els.sourceSizeLabel.textContent = `${formatBytes(activeTab.sourceCache.size)}${activeTab.sourceCache.truncated ? ' (已截断前 1.5MB)' : ''}`;
+      sourceViewer.setContent(activeTab.sourceCache.content || '');
+      syncAnnotationsToViews();
+    } else {
+      await loadSourceForCurrentFile();
+    }
   }
+}
+
+function disposeTabIframe(tab: TabItem<HTMLIFrameElement>): void {
+  const frame = tab.iframeEl;
+  tab.iframeEl = null;
+  tab.iframeLoaded = false;
+  if (frame) {
+    try {
+      frame.src = 'about:blank';
+    } catch {
+      // 忽略释放异常
+    }
+    frame.remove();
+  }
+}
+
+function mountTabIframe(tab: TabItem<HTMLIFrameElement>): HTMLIFrameElement {
+  if (tab.iframeEl) {
+    return tab.iframeEl;
+  }
+  const iframe = document.createElement('iframe');
+  iframe.className = 'preview-iframe tab-iframe';
+  iframe.title = `本地 HTML 网页预览 - ${tab.file.title || tab.file.name}`;
+  iframe.setAttribute('allow', 'clipboard-write');
+  iframe.dataset.tabPath = tab.path;
+  iframe.addEventListener('load', () => {
+    tab.iframeLoaded = true;
+    const wasPreserveScroll = tab.preserveScrollOnNextLoad;
+    tab.preserveScrollOnNextLoad = false;
+    if (tab.pendingScrollRestore) {
+      const pos = tab.pendingScrollRestore;
+      tab.pendingScrollRestore = null;
+      postToPreviewIframe('lhp:scroll-to', pos, iframe);
+    }
+    if (tabStore.getActivePath() === tab.path && appState.surfaceMode === 'aux_pane') {
+      postToPreviewIframe('lhp:set-pick-mode', { enabled: appState.pickMode }, iframe);
+      syncAnnotationsToViews();
+      if (appState.viewMode === 'web' && findState.open && findState.query) {
+        dispatchWebFindQuery({
+          preferIndex: wasPreserveScroll ? Math.max(0, findState.current - 1) : 0,
+          scroll: !wasPreserveScroll,
+        });
+      }
+    }
+  });
+  els.frameBox.appendChild(iframe);
+  tab.iframeEl = iframe;
+  return iframe;
+}
+
+function sleepOverflowIframes(keepPath: string): void {
+  const candidates = tabStore.selectIframeToSleep(keepPath);
+  for (const oldTab of candidates) {
+    const oldFrame = oldTab.iframeEl;
+    if (!oldFrame) continue;
+    // 先尝试捕获滚动位置再休眠，确保切回时恢复
+    void captureIframeScrollAsync(oldFrame).then((pos) => {
+      if (pos) {
+        oldTab.savedScrollPos = pos;
+      }
+      if (oldTab.iframeEl === oldFrame && tabStore.getActivePath() !== oldTab.path) {
+        disposeTabIframe(oldTab);
+        renderTabBar();
+      }
+    });
+  }
+}
+
+function renderTabBar(): void {
+  if (appState.surfaceMode !== 'aux_pane') {
+    els.tabBar.classList.add('hidden');
+    return;
+  }
+  const tabs = tabStore.list();
+  els.tabBar.classList.toggle('hidden', tabs.length === 0);
+  if (tabs.length === 0) {
+    els.tabList.innerHTML = '';
+    return;
+  }
+
+  const labels = tabStore.computeDisplayLabels();
+  const activePath = tabStore.getActivePath();
+  const annCounts = new Map<string, number>();
+  for (const item of appState.annotations.items) {
+    annCounts.set(item.filePath, (annCounts.get(item.filePath) ?? 0) + 1);
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const tab of tabs) {
+    const label = labels.get(tab.path) ?? { title: tab.file.title || tab.file.name, sub: '' };
+    const isActive = tab.path === activePath;
+    const annCount = annCounts.get(tab.path) ?? 0;
+
+    const btn = document.createElement('div');
+    btn.className = `tab-item${isActive ? ' active' : ''}${tab.iframeEl ? '' : ' dormant'}`;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(isActive));
+    btn.title = tab.path;
+    btn.dataset.tabPath = tab.path;
+
+    const titleWrap = document.createElement('span');
+    titleWrap.className = 'tab-title-wrap';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'tab-title';
+    titleEl.textContent = label.title;
+    titleWrap.appendChild(titleEl);
+
+    if (label.sub) {
+      const subEl = document.createElement('span');
+      subEl.className = 'tab-sub';
+      subEl.textContent = `· ${label.sub}`;
+      titleWrap.appendChild(subEl);
+    }
+    btn.appendChild(titleWrap);
+
+    if (annCount > 0) {
+      const dot = document.createElement('span');
+      dot.className = 'tab-ann-dot';
+      dot.textContent = String(annCount);
+      dot.title = `${annCount} 条待发送批注/引用`;
+      btn.appendChild(dot);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'tab-close';
+    closeBtn.textContent = '×';
+    closeBtn.title = '关闭标签';
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void closeTabByPath(tab.path);
+    });
+    btn.appendChild(closeBtn);
+
+    btn.addEventListener('click', () => {
+      hideTabContextMenu();
+      if (tabStore.getActivePath() !== tab.path) {
+        void activateTab(tab.path);
+      }
+    });
+
+    btn.addEventListener('auxclick', (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        void closeTabByPath(tab.path);
+      }
+    });
+
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      showTabContextMenu(tab.path, e.clientX, e.clientY);
+    });
+
+    frag.appendChild(btn);
+  }
+
+  els.tabList.innerHTML = '';
+  els.tabList.appendChild(frag);
+}
+
+function showTabContextMenu(tabPath: string, clientX: number, clientY: number): void {
+  hideImageContextMenu();
+  appState.tabContextMenuPath = tabPath;
+  els.tabContextMenu.classList.remove('hidden');
+  const tabs = tabStore.list();
+  const idx = tabs.findIndex((t) => t.path === tabPath);
+  els.ctxTabCloseOthers.classList.toggle('hidden', tabs.length <= 1);
+  els.ctxTabCloseRight.classList.toggle('hidden', idx < 0 || idx >= tabs.length - 1);
+
+  const menuW = els.tabContextMenu.offsetWidth || 168;
+  const menuH = els.tabContextMenu.offsetHeight || 220;
+  const margin = 8;
+  const left = Math.min(Math.max(margin, clientX), Math.max(margin, window.innerWidth - menuW - margin));
+  const top = Math.min(Math.max(margin, clientY), Math.max(margin, window.innerHeight - menuH - margin));
+  els.tabContextMenu.style.left = `${Math.round(left)}px`;
+  els.tabContextMenu.style.top = `${Math.round(top)}px`;
+}
+
+function applyClosedTabsResult(removed: TabItem<HTMLIFrameElement>[], nextActivePath: string): void {
+  for (const tab of removed) {
+    disposeTabIframe(tab);
+  }
+  if (!nextActivePath) {
+    appState.currentFile = null;
+    appState.currentPreviewUrl = '';
+    appState.currentFingerprint = '';
+    els.pathInput.value = '';
+    closeWebFindBar();
+    els.emptyState.classList.remove('hidden');
+    applySurfaceChrome();
+    renderTabBar();
+    renderFileSelect();
+    renderDrawer();
+    renderAnnotationDrawer();
+    schedulePersistTabs();
+    setStatus('已关闭全部标签页');
+    return;
+  }
+  void activateTab(nextActivePath, { skipStatCheck: false });
+}
+
+async function closeTabByPath(path: string): Promise<void> {
+  const { removed, nextActivePath } = tabStore.close(path);
+  if (removed.length === 0) return;
+  applyClosedTabsResult(removed, nextActivePath);
+}
+
+async function activateTab(
+  path: string,
+  opts: { forceReload?: boolean; preserveScroll?: boolean; skipStatCheck?: boolean } = {}
+): Promise<void> {
+  const existing = tabStore.get(path);
+  if (!existing) return;
+
+  hideSelectionCapsule();
+  hideImageContextMenu();
+  hideTabContextMenu();
+  closeImageLightbox();
+  if (appState.annotations.composerOpen) {
+    closeAnnotationPopover();
+  }
+
+  tabStore.openOrActivate(existing.file, {
+    previewUrl: existing.previewUrl,
+    fingerprint: existing.fingerprint,
+  });
+
+  // 切换所有已挂载 tab-iframe 可见状态
+  for (const tab of tabStore.list()) {
+    if (tab.iframeEl) {
+      tab.iframeEl.classList.toggle('active', tab.path === existing.path);
+    }
+  }
+
+  appState.currentFile = existing.file;
+  appState.currentPreviewUrl = existing.previewUrl;
+  appState.currentFingerprint = existing.fingerprint;
+  els.pathInput.value = existing.path;
+  els.emptyState.classList.add('hidden');
+  applySurfaceChrome();
+
+  // 恢复该标签独立的网页/源码模式
+  appState.viewMode = existing.viewMode;
+  const isSource = appState.viewMode === 'source';
+  if (isSource && appState.pickMode) {
+    setPickMode(false);
+  }
+  els.modeWebBtn.classList.toggle('active', !isSource);
+  els.modeSourceBtn.classList.toggle('active', isSource);
+  els.previewScroll.classList.toggle('hidden', isSource);
+  els.sourceView.classList.toggle('active', isSource);
+  updateFindBarUi();
+
+  const needsMount = !existing.iframeEl;
+  if (needsMount) {
+    if (!existing.previewUrl) {
+      try {
+        const res = await callAppTool<ToolPayload>('app_open_html', { filePath: existing.path });
+        if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
+        if (res.file) existing.file = res.file;
+        existing.previewUrl = res.previewUrl || existing.file.previewUrl || '';
+        existing.fingerprint = res.fingerprint || '';
+        appState.currentFile = existing.file;
+        appState.currentPreviewUrl = existing.previewUrl;
+        appState.currentFingerprint = existing.fingerprint;
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err), 'error');
+        return;
+      }
+    }
+    const iframe = mountTabIframe(existing);
+    iframe.classList.add('active');
+    if (existing.savedScrollPos) {
+      existing.pendingScrollRestore = existing.savedScrollPos;
+      existing.savedScrollPos = null;
+    }
+    applyViewportLayout();
+    iframe.src = buildIframeSrc(existing.previewUrl);
+    sleepOverflowIframes(existing.path);
+  } else {
+    const iframe = existing.iframeEl!;
+    iframe.classList.add('active');
+    applyViewportLayout();
+
+    if (opts.forceReload) {
+      existing.preserveScrollOnNextLoad = Boolean(opts.preserveScroll);
+      existing.pendingScrollRestore = opts.preserveScroll
+        ? await captureIframeScrollAsync(iframe)
+        : null;
+      iframe.src = buildIframeSrc(existing.previewUrl);
+      existing.sourceCache = null;
+    } else {
+      postToPreviewIframe('lhp:set-pick-mode', { enabled: appState.pickMode }, iframe);
+      if (appState.viewMode === 'web' && findState.open && findState.query) {
+        dispatchWebFindQuery({ preferIndex: 0, scroll: false });
+      }
+      // 切回已保活标签时静默检查磁盘指纹，仅变化时才热刷新
+      if (appState.persistedState.autoReload && !opts.skipStatCheck) {
+        const expectedPath = existing.path;
+        void callAppTool<{ exists: boolean; fingerprint: string }>('app_stat_html', {
+          filePath: expectedPath,
+        })
+          .then(async (statRes) => {
+            if (!statRes.exists || !statRes.fingerprint) return;
+            if (!existing.fingerprint) {
+              existing.fingerprint = statRes.fingerprint;
+              if (tabStore.getActivePath() === expectedPath) {
+                appState.currentFingerprint = statRes.fingerprint;
+              }
+              return;
+            }
+            if (statRes.fingerprint !== existing.fingerprint) {
+              existing.fingerprint = statRes.fingerprint;
+              existing.sourceCache = null;
+              if (tabStore.getActivePath() === expectedPath) {
+                appState.currentFingerprint = statRes.fingerprint;
+              }
+              if (existing.iframeEl) {
+                existing.preserveScrollOnNextLoad = true;
+                existing.pendingScrollRestore = await captureIframeScrollAsync(existing.iframeEl);
+                existing.iframeEl.src = buildIframeSrc(existing.previewUrl);
+              }
+              if (tabStore.getActivePath() === expectedPath && appState.viewMode === 'source') {
+                await loadSourceForCurrentFile();
+              }
+              if (tabStore.getActivePath() === expectedPath) {
+                setStatus(`检测到变更，已自动热刷新 (${new Date().toLocaleTimeString()})`, 'ok');
+              }
+            }
+          })
+          .catch(() => {
+            // 忽略后台静默探测失败
+          });
+      }
+    }
+  }
+
+  renderTabBar();
+  renderFileSelect();
+  renderDrawer();
+  renderAnnotationDrawer();
+  syncAnnotationsToViews();
+
+  const activeTabEl = [...els.tabList.querySelectorAll<HTMLElement>('.tab-item')].find(
+    (el) => el.dataset.tabPath === existing.path
+  );
+  activeTabEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+  if (isSource) {
+    if (existing.sourceCache && !opts.forceReload) {
+      els.sourcePathLabel.textContent = existing.sourceCache.filePath;
+      els.sourceSizeLabel.textContent = `${formatBytes(existing.sourceCache.size)}${existing.sourceCache.truncated ? ' (已截断前 1.5MB)' : ''}`;
+      sourceViewer.setContent(existing.sourceCache.content || '');
+      syncAnnotationsToViews();
+    } else {
+      await loadSourceForCurrentFile();
+    }
+  }
+
+  schedulePersistTabs();
+
+  const modeTag = existing.file.relPath || existing.file.name;
+  setStatus(
+    needsMount || opts.forceReload
+      ? `已加载 · ${modeTag}（划词按 C 批注 / ⌘L 引用）`
+      : `已切换 · ${modeTag}`
+  );
 }
 
 async function openHtmlFile(filePath: string, preserveScroll = false): Promise<void> {
   if (!filePath) return;
+
+  // file_viewer 模式仍保持单 iframe 行为
+  if (appState.surfaceMode === 'file_viewer') {
+    hideSelectionCapsule();
+    closeImageLightbox();
+    try {
+      findState.preserveScrollOnNextLoad = preserveScroll;
+      appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
+      const res = await callAppTool<ToolPayload>('app_open_html', { filePath });
+      if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
+      if (res.state) {
+        appState.persistedState = res.state;
+        syncFindBarPosFromState(res.state);
+      }
+
+      appState.currentFile = res.file ?? {
+        path: filePath,
+        root: '',
+        relPath: '',
+        name: filePath.split('/').pop() || filePath,
+        dirGroup: '.',
+        title: filePath,
+        size: 0,
+        mtimeMs: 0,
+        priority: 0,
+        mountId: '',
+        previewUrl: res.previewUrl || '',
+      };
+      appState.currentPreviewUrl = res.previewUrl || '';
+      appState.currentFingerprint = res.fingerprint || '';
+
+      els.emptyState.classList.add('hidden');
+      els.pathInput.value = appState.currentFile.path;
+      els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
+      renderAnnotationDrawer();
+      applyViewportLayout();
+      if (appState.viewMode === 'source') {
+        await loadSourceForCurrentFile();
+      }
+      setStatus(`已加载 · ${appState.currentFile.relPath || appState.currentFile.name}（划词按 C 批注 / ⌘L 引用）`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+    return;
+  }
+
+  // aux_pane 模式：若已在标签页中且非强制刷新，直接 0ms 瞬时切换
+  if (!preserveScroll && tabStore.has(filePath)) {
+    await activateTab(filePath);
+    return;
+  }
+
   hideSelectionCapsule();
   closeImageLightbox();
   try {
-    findState.preserveScrollOnNextLoad = preserveScroll;
-    appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
     const res = await callAppTool<ToolPayload>('app_open_html', { filePath });
     if (res.previewOrigin) appState.previewOrigin = res.previewOrigin;
     if (res.state) {
@@ -1833,41 +2459,37 @@ async function openHtmlFile(filePath: string, preserveScroll = false): Promise<v
       syncFindBarPosFromState(res.state);
     }
 
-    appState.currentFile = res.file ?? {
+    const fileRecord: HtmlFileRecord = res.file ?? {
       path: filePath,
       root: '',
       relPath: '',
       name: filePath.split('/').pop() || filePath,
       dirGroup: '.',
-      title: filePath,
+      title: filePath.split('/').pop() || filePath,
       size: 0,
       mtimeMs: 0,
       priority: 0,
       mountId: '',
       previewUrl: res.previewUrl || '',
     };
-    appState.currentPreviewUrl = res.previewUrl || '';
-    appState.currentFingerprint = res.fingerprint || '';
 
     if (res.file && !appState.files.some((f) => f.path === res.file!.path)) {
       appState.files.unshift(res.file);
     }
 
-    els.emptyState.classList.add('hidden');
-    els.pathInput.value = appState.currentFile.path;
-    els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
-
-    renderFileSelect();
-    renderDrawer();
-    renderAnnotationDrawer();
-    applyViewportLayout();
-
-    if (appState.viewMode === 'source') {
-      await loadSourceForCurrentFile();
+    const { evictedTabs } = tabStore.openOrActivate(fileRecord, {
+      previewUrl: res.previewUrl || fileRecord.previewUrl || '',
+      fingerprint: res.fingerprint || '',
+    });
+    for (const evicted of evictedTabs) {
+      disposeTabIframe(evicted);
     }
 
-    const modeTag = appState.currentFile.relPath || appState.currentFile.name;
-    setStatus(`已加载 · ${modeTag}（划词按 C 批注 / ⌘L 引用）`);
+    await activateTab(fileRecord.path, {
+      forceReload: preserveScroll,
+      preserveScroll,
+      skipStatCheck: true,
+    });
   } catch (err) {
     setStatus(err instanceof Error ? err.message : String(err), 'error');
   }
@@ -1895,30 +2517,69 @@ function applyPayloadFromServer(data: ToolPayload): void {
   if (Array.isArray(data.files)) appState.files = data.files;
   if (Array.isArray(data.roots)) appState.roots = data.roots;
 
-  const targetFile = data.currentFile ?? data.directFile ?? null;
-  if (targetFile && (data.currentPreviewUrl || targetFile.previewUrl)) {
-    appState.currentFile = targetFile;
-    appState.currentPreviewUrl = data.currentPreviewUrl || targetFile.previewUrl;
-    appState.currentFingerprint = data.currentFingerprint || '';
-
-    els.emptyState.classList.add('hidden');
-    els.pathInput.value = targetFile.path;
-    els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
-
-    const modeTag = targetFile.relPath || targetFile.name;
-    setStatus(`已加载 · ${modeTag}（划词按 C 批注 / ⌘L 引用）`);
-  } else {
-    appState.currentFile = null;
-    appState.currentPreviewUrl = '';
-    closeWebFindBar();
-    els.emptyState.classList.remove('hidden');
-    setStatus('未扫描到 HTML 文件');
+  // 仅用历史标签补充惰性占位项，绝不销毁当前已保活的标签与 iframe
+  if (Array.isArray(data.openTabFiles) && data.openTabFiles.length > 0) {
+    tabStore.seedLazyTabs(data.openTabFiles);
   }
 
+  const targetFile = data.currentFile ?? data.directFile ?? null;
+  if (targetFile && (data.currentPreviewUrl || targetFile.previewUrl)) {
+    const existingTab = tabStore.get(targetFile.path);
+    const nextPreviewUrl = data.currentPreviewUrl || targetFile.previewUrl;
+    const nextFingerprint = data.currentFingerprint || '';
+    const fingerprintChanged = Boolean(
+      existingTab?.iframeEl &&
+        existingTab.fingerprint &&
+        nextFingerprint &&
+        existingTab.fingerprint !== nextFingerprint
+    );
+
+    const { evictedTabs } = tabStore.openOrActivate(targetFile, {
+      previewUrl: nextPreviewUrl,
+      fingerprint: nextFingerprint,
+    });
+    for (const evicted of evictedTabs) {
+      disposeTabIframe(evicted);
+    }
+
+    if (data.deferredList) {
+      void callAppTool<ToolPayload>('app_scan_html', { listOnly: true })
+        .then((list) => {
+          if (!list.files) return;
+          appState.files = list.files.some((item) => item.path === targetFile.path)
+            ? list.files
+            : [targetFile, ...list.files];
+          renderFileSelect();
+          renderDrawer();
+        })
+        .catch(() => {});
+    }
+
+    void activateTab(targetFile.path, {
+      forceReload: fingerprintChanged,
+      preserveScroll: fingerprintChanged,
+      skipStatCheck: true,
+    });
+    return;
+  }
+
+  if (tabStore.size() > 0) {
+    const fallbackActive = tabStore.getActivePath() || tabStore.list()[0].path;
+    void activateTab(fallbackActive);
+    return;
+  }
+
+  appState.currentFile = null;
+  appState.currentPreviewUrl = '';
+  closeWebFindBar();
+  els.emptyState.classList.remove('hidden');
+  applySurfaceChrome();
+  renderTabBar();
   renderFileSelect();
   renderDrawer();
   renderAnnotationDrawer();
   applyViewportLayout();
+  setStatus('未扫描到 HTML 文件');
 }
 
 async function runScan(customPath = ''): Promise<void> {
@@ -1980,12 +2641,13 @@ els.iframe.addEventListener('load', () => {
 });
 
 window.addEventListener('message', (event) => {
-  if (!els.iframe.contentWindow || event.source !== els.iframe.contentWindow) return;
+  if (!isKnownIframeSource(event.source)) return;
   if (appState.previewOrigin && event.origin !== appState.previewOrigin) return;
   const data = event.data as { type?: string; payload?: Record<string, unknown> } | null;
   if (!data || typeof data.type !== 'string') return;
   const payload = data.payload || {};
 
+  // 允许任意已注册 iframe（含后台正在休眠的标签）回传滚动位置
   if (data.type === 'lhp:scroll-state') {
     const reqId = typeof payload.requestId === 'string' ? payload.requestId : '';
     const resolver = pendingScrollWaiters.get(reqId);
@@ -1995,6 +2657,10 @@ window.addEventListener('message', (event) => {
     }
     return;
   }
+
+  // 其余 UI 交互消息仅响应当前激活的 iframe，杜绝后台标签干扰当前画面
+  const activeIframe = getActiveIframe();
+  if (!activeIframe?.contentWindow || event.source !== activeIframe.contentWindow) return;
 
   if (data.type === 'lhp:selection') {
     if (typeof payload.text !== 'string' || !payload.rect) return;
@@ -2189,7 +2855,7 @@ function finishFindBarDrag(e: PointerEvent): void {
   findState.dragPointerId = -1;
   findState.movedDuringDrag = false;
   els.findBar.classList.remove('dragging');
-  els.iframe.style.pointerEvents = '';
+  els.frameBox.classList.remove('dragging-overlay');
   document.body.style.userSelect = '';
   window.removeEventListener('pointermove', onFindBarPointerMove);
   window.removeEventListener('pointerup', finishFindBarDrag);
@@ -2243,7 +2909,7 @@ els.findBar.addEventListener('pointerdown', (e) => {
   findState.dragOriginTop = barRect.top - stageRect.top;
   findState.movedDuringDrag = false;
   els.findBar.classList.add('dragging');
-  els.iframe.style.pointerEvents = 'none';
+  els.frameBox.classList.add('dragging-overlay');
   document.body.style.userSelect = 'none';
   window.addEventListener('pointermove', onFindBarPointerMove);
   window.addEventListener('pointerup', finishFindBarDrag);
@@ -2469,12 +3135,93 @@ els.lightboxViewport.addEventListener('click', (e) => {
 });
 
 window.addEventListener('mousedown', (e) => {
+  const target = e.target as Node | null;
   if (!els.imageContextMenu.classList.contains('hidden')) {
-    const target = e.target as Node | null;
     if (!target || !els.imageContextMenu.contains(target)) {
       hideImageContextMenu();
     }
   }
+  if (!els.tabContextMenu.classList.contains('hidden')) {
+    if (!target || !els.tabContextMenu.contains(target)) {
+      hideTabContextMenu();
+    }
+  }
+});
+
+// 标签页与独立拆出按钮事件绑定
+els.tabAddBtn.addEventListener('click', () => toggleDrawer(true));
+els.tabList.addEventListener(
+  'wheel',
+  (e) => {
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      els.tabList.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }
+  },
+  { passive: false }
+);
+
+els.openHostTabBtn.addEventListener('click', () => {
+  const targetPath = appState.currentFile?.path || '';
+  void openInHostFileTab(targetPath);
+});
+
+els.ctxTabPopout.addEventListener('click', () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (targetPath) {
+    void openInHostFileTab(targetPath);
+  }
+});
+
+els.ctxTabReload.addEventListener('click', () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (targetPath) {
+    void activateTab(targetPath, { forceReload: true, preserveScroll: true, skipStatCheck: true });
+  }
+});
+
+els.ctxTabCopyPath.addEventListener('click', async () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (!targetPath) return;
+  try {
+    await navigator.clipboard.writeText(targetPath);
+    setStatus('已复制文件绝对路径', 'ok');
+  } catch {
+    setStatus('剪贴板不可用，请手动复制输入框路径', 'error');
+  }
+});
+
+els.ctxTabClose.addEventListener('click', () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (targetPath) {
+    void closeTabByPath(targetPath);
+  }
+});
+
+els.ctxTabCloseOthers.addEventListener('click', () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (!targetPath) return;
+  const { removed, nextActivePath } = tabStore.closeOthers(targetPath);
+  applyClosedTabsResult(removed, nextActivePath);
+});
+
+els.ctxTabCloseRight.addEventListener('click', () => {
+  const targetPath = appState.tabContextMenuPath;
+  hideTabContextMenu();
+  if (!targetPath) return;
+  const { removed, nextActivePath } = tabStore.closeToRight(targetPath);
+  applyClosedTabsResult(removed, nextActivePath);
+});
+
+els.ctxTabCloseAll.addEventListener('click', () => {
+  hideTabContextMenu();
+  const { removed, nextActivePath } = tabStore.closeAll();
+  applyClosedTabsResult(removed, nextActivePath);
 });
 
 els.popoverCloseBtn.addEventListener('click', () => closeAnnotationPopover());
@@ -2622,6 +3369,8 @@ window.addEventListener('keydown', (e) => {
       closeImageLightbox();
     } else if (appState.annotations.composerOpen) {
       closeAnnotationPopover();
+    } else if (!els.tabContextMenu.classList.contains('hidden')) {
+      hideTabContextMenu();
     } else if (!els.imageContextMenu.classList.contains('hidden')) {
       hideImageContextMenu();
     } else if (findState.open) {
@@ -2633,6 +3382,30 @@ window.addEventListener('keydown', (e) => {
       hideSelectionCapsule();
     }
     return;
+  }
+
+  // 应用内多标签页快捷键：Alt+[ / Alt+]
+  if (
+    appState.surfaceMode === 'aux_pane' &&
+    !isEditable &&
+    !lightboxState.open &&
+    e.altKey &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    tabStore.size() > 1
+  ) {
+    if (e.key === '[') {
+      e.preventDefault();
+      const next = tabStore.stepActive(-1);
+      if (next) void activateTab(next);
+      return;
+    }
+    if (e.key === ']') {
+      e.preventDefault();
+      const next = tabStore.stepActive(1);
+      if (next) void activateTab(next);
+      return;
+    }
   }
 
   const keyLower = e.key.toLowerCase();
@@ -2753,9 +3526,20 @@ setInterval(async () => {
         return;
       }
       appState.currentFingerprint = statRes.fingerprint;
-      findState.preserveScrollOnNextLoad = true;
-      appState.pendingScrollRestore = await captureIframeScrollAsync();
-      els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
+      const activeTab = appState.surfaceMode === 'aux_pane' ? tabStore.getActive() : undefined;
+      if (activeTab) {
+        activeTab.fingerprint = statRes.fingerprint;
+        activeTab.sourceCache = null;
+        activeTab.preserveScrollOnNextLoad = true;
+        activeTab.pendingScrollRestore = await captureIframeScrollAsync(activeTab.iframeEl);
+        if (activeTab.iframeEl) {
+          activeTab.iframeEl.src = buildIframeSrc(activeTab.previewUrl);
+        }
+      } else {
+        findState.preserveScrollOnNextLoad = true;
+        appState.pendingScrollRestore = await captureIframeScrollAsync();
+        els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
+      }
       if (appState.viewMode === 'source') {
         await loadSourceForCurrentFile();
       }

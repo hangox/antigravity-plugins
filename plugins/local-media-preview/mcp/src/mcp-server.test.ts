@@ -27,6 +27,7 @@ import {
   isPathAllowed,
   listOpenWithApps,
   listSiblingMediaFiles,
+  MediaRegistry,
   loadPersistedState,
   openInExternalPlayer,
   parseByteRange,
@@ -762,4 +763,20 @@ describe('MCP stdio 端到端测试', () => {
     expect(prefGlobal.inheritedFrom).toBe('global');
     expect(prefGlobal.muted).toBe(false);
   }, 15_000);
+});
+
+test('大量媒体轮换后限制注册记录并只返回自然序前 200 项', () => {
+  const dir = createTempDir('media-file-limit-');
+  const registry = new MediaRegistry();
+  const ids: string[] = [];
+  for (let i = 0; i < 1025; i++) {
+    const path = join(dir, '视频' + i + '.mp4');
+    writeFileSync(path, '测试');
+    ids.push(registry.register(path).fileId);
+  }
+  expect(registry.getInfo(ids[0])).toBeUndefined();
+  const newest = registry.getInfo(ids.at(-1)!)!;
+  const items = listSiblingMediaFiles(newest.path);
+  expect(items).toHaveLength(200);
+  expect(items.at(-1)?.name).toBe('视频199.mp4');
 });

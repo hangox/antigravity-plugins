@@ -1,3 +1,7 @@
+import { ChildTasks } from '../../../../shared/child-tasks.ts';
+import { DirectoryScan } from '../../../../shared/directory-scan.ts';
+import { sendFileStream } from '../../../../shared/send-file-stream.ts';
+import { IndexCache, putRecent } from '../../../../shared/collections.ts';
 /**
  * 本地 HTTP Range 流媒体服务、项目音频偏好记忆、ffprobe 元数据探测与文件路径反查模块
  * - 仅监听 127.0.0.1 随机端口，通过 32 位 hex token 鉴权，并完整返回 CORS 头以支持 canvas 截帧与 Web Audio 频谱
@@ -10,7 +14,6 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
-  createReadStream,
   existsSync,
   mkdirSync,
   openSync,
@@ -23,7 +26,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { readdir as readdirAsync, realpath as realpathAsync } from 'node:fs/promises';
+import { realpath as realpathAsync } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -87,7 +90,7 @@ interface BrainConvCacheEntry {
   convDirs: BrainConvEntry[];
 }
 
-const mediaIndexCache = new Map<string, MediaIndexCacheEntry>();
+const mediaIndexCache = new IndexCache<MediaIndexCacheEntry>(100_000, entry => entry.totalFiles);
 const warmingMediaRoots = new Set<string>();
 const brainConvCache = new Map<string, BrainConvCacheEntry>();
 
@@ -665,21 +668,30 @@ function parseFraction(raw: unknown): number {
 }
 
 /** 使用 ffprobe 快速探测音视频流元数据（按路径+大小+修改时间内存缓存，失败静默返回 null） */
-export async function probeMediaMetadata(realPath: string): Promise<MediaMetadata | null> {
-  let cacheKey = '';
+const defaultProbes = new ChildTasks();
+const probes = new WeakMap<ChildTasks, Map<string, Promise<MediaMetadata | null>>>();
+export async function probeMediaMetadata(realPath: string, group = defaultProbes): Promise<MediaMetadata | null> {
   try {
     const st = statSync(realPath);
-    cacheKey = `${realPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+    const cacheKey = [realPath, st.size, st.mtimeMs, st.ctimeMs].join('|');
     const cached = metadataCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
+    if (cached) return cached;
+    const probing = probes.get(group) ?? new Map<string, Promise<MediaMetadata | null>>();
+    probes.set(group, probing);
+    const current = probing.get(cacheKey);
+    if (current) return current;
+    if (probing.size >= 4) return null;
+    const pending = probeOnce(realPath, cacheKey, group).finally(() => probing.delete(cacheKey));
+    probing.set(cacheKey, pending);
+    return pending;
   } catch {
     return null;
   }
+}
 
+async function probeOnce(realPath: string, cacheKey: string, group: ChildTasks): Promise<MediaMetadata | null> {
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await group.run(
       'ffprobe',
       ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', realPath],
       {
@@ -754,7 +766,10 @@ export function listSiblingMediaFiles(realFilePath: string): SiblingMediaItem[] 
 
   const seen = new Set<string>();
   const items: SiblingMediaItem[] = [];
+  const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+  entries = entries.filter(entry => isMediaFilename(entry.name)).sort((a,b) => collator.compare(a.name,b.name));
   for (const entry of entries) {
+    if (items.length === MAX_SIBLING_FILES) break;
     if (!entry.isFile() && !entry.isSymbolicLink()) {
       continue;
     }
@@ -785,10 +800,7 @@ export function listSiblingMediaFiles(realFilePath: string): SiblingMediaItem[] 
     }
   }
 
-  items.sort((a, b) =>
-    a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
-  );
-  return items.slice(0, MAX_SIBLING_FILES);
+  return items.sort((a, b) => collator.compare(a.name, b.name));
 }
 
 /** 单文件媒体注册表：仅暴露显式注册的单个音视频文件 */
@@ -810,7 +822,7 @@ export class MediaRegistry {
       mtimeMs: st.mtimeMs,
       streamUrl: `/media/${fileId}`,
     };
-    this.#entries.set(fileId, info);
+    putRecent(this.#entries, fileId, info, 1024);
     return info;
   }
 
@@ -958,20 +970,7 @@ function handleMediaRequest(
       return;
     }
 
-    const stream = createReadStream(realPath, { start, end });
-    res.on('close', () => {
-      if (!stream.destroyed) {
-        stream.destroy();
-      }
-    });
-    stream.on('error', (err) => {
-      console.error('[local-media-preview] 分片流读取失败:', err);
-      if (!res.headersSent) {
-        res.writeHead(500);
-      }
-      res.end();
-    });
-    stream.pipe(res);
+    void sendFileStream(realPath, res, { start, end });
     return;
   }
 
@@ -989,20 +988,7 @@ function handleMediaRequest(
     return;
   }
 
-  const stream = createReadStream(realPath);
-  res.on('close', () => {
-    if (!stream.destroyed) {
-      stream.destroy();
-    }
-  });
-  stream.on('error', (err) => {
-    console.error('[local-media-preview] 完整流读取失败:', err);
-    if (!res.headersSent) {
-      res.writeHead(500);
-    }
-    res.end();
-  });
-  stream.pipe(res);
+  void sendFileStream(realPath, res);
 }
 
 /** 仅接受已注册视频当前版本的进度，避免旧面板覆盖重新导出的文件。 */
@@ -1272,6 +1258,7 @@ function buildMediaIndexSync(
   const byBaseName = new Map<string, IndexedMediaEntry[]>();
   const dirMtimes: Array<{ dir: string; mtimeMs: number }> = [];
   const visitedDirs = new Set<string>([rootReal]);
+  const scan = new DirectoryScan();
   const stack: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
   let totalFiles = 0;
   let completed = true;
@@ -1281,6 +1268,7 @@ function buildMediaIndexSync(
       completed = false;
       break;
     }
+    if (scan.exhausted) break;
     const current = stack.pop();
     if (!current) continue;
     if (
@@ -1294,14 +1282,7 @@ function buildMediaIndexSync(
         // 忽略目录 stat 异常
       }
     }
-    let entries;
-    try {
-      entries = readdirSync(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
+    for (const entry of scan.read(current.dir)) {
       if (totalFiles >= MAX_INDEX_FILES) {
         completed = false;
         break;
@@ -1381,7 +1362,7 @@ export async function warmMediaIndexAsync(
     return;
   }
   if (!isPathAllowedFast(rootReal)) return;
-  if (warmingMediaRoots.has(rootReal)) return;
+  if (isBroadSystemDir(rootReal) || warmingMediaRoots.has(rootReal)) return;
   if (getFreshMediaIndex(rootReal, maxDepth)) return;
 
   warmingMediaRoots.add(rootReal);
@@ -1398,11 +1379,12 @@ export async function warmMediaIndexAsync(
     const byBaseName = new Map<string, IndexedMediaEntry[]>();
     const dirMtimes: Array<{ dir: string; mtimeMs: number }> = [];
     const visitedDirs = new Set<string>([rootReal]);
+    const scan = new DirectoryScan();
     const stack: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
     let totalFiles = 0;
     let dirCount = 0;
 
-    while (stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
+    while (!scan.exhausted && stack.length > 0 && totalFiles < MAX_INDEX_FILES) {
       const current = stack.pop();
       if (!current) continue;
       dirCount += 1;
@@ -1421,14 +1403,7 @@ export async function warmMediaIndexAsync(
         }
       }
 
-      let entries;
-      try {
-        entries = await readdirAsync(current.dir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dir)) {
         if (totalFiles >= MAX_INDEX_FILES) break;
         const name = entry.name;
         const fullPath = join(current.dir, name);

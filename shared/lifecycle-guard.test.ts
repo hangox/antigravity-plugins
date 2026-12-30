@@ -1,17 +1,26 @@
 /**
- * 进程生命周期守卫单元测试 + 全部 6 个插件（含 2 个 Sidecar）真实孤儿化回归测试
+ * 进程生命周期守卫单元测试 + 动态发现全部插件（含 Sidecar）真实孤儿化回归测试
  * 验证：
  * 1. installProcessLifecycleGuard 覆盖 stdin end/close、transport.onclose、父 PID 巡检与超时强退兜底
- * 2. 真实拉起全部 6 个插件的 dist/mcp-server.mjs，完成 MCP initialize 握手后：
+ * 2. 动态发现 plugins/ 下存在 mcp/dist/mcp-server.mjs 的插件，完成 MCP initialize 握手后：
  *    - 关闭 stdin 管道 → 5 秒内干净退出，零残留进程与监听端口
  *    - 模拟父进程被 SIGKILL 强杀（且第三方持有 stdin 写端不发 EOF）→ 仅凭父 PID 存活巡检 5 秒内干净退出，零残留进程与端口
- * 3. 真实拉起 2 个 Sidecar（ego_ui / hub_ui）dist/server.mjs，模拟父进程被 SIGKILL 强杀 → 5 秒内干净退出且释放端口
+ * 3. 动态发现 plugins/ 下存在 sidecars/<name>/dist/server.mjs 的 Sidecar，模拟父进程被 SIGKILL 强杀 → 5 秒内干净退出且释放端口
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -25,25 +34,52 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..');
 
-const ALL_MCP_PLUGINS = [
-  { name: 'ego-browser-preview', hasRuntimeJson: true },
-  { name: 'local-html-preview', hasRuntimeJson: false },
-  { name: 'local-media-preview', hasRuntimeJson: false },
-  { name: 'local-obsidian-preview', hasRuntimeJson: false },
-  { name: 'agy-session-hub', hasRuntimeJson: true },
-  { name: 'agy-session-board', hasRuntimeJson: false },
-] as const;
+/** 动态发现当前仓库中带有 mcp/dist/mcp-server.mjs 的插件 */
+function discoverMcpPlugins(): Array<{ name: string; hasRuntimeJson: boolean }> {
+  const pluginsRoot = join(REPO_ROOT, 'plugins');
+  if (!existsSync(pluginsRoot)) return [];
+  const entries = readdirSync(pluginsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
-const ALL_SIDECARS = [
-  {
-    name: 'ego-browser-preview/sidecars/ego_ui',
-    entry: join(REPO_ROOT, 'plugins', 'ego-browser-preview', 'sidecars', 'ego_ui', 'dist', 'server.mjs'),
-  },
-  {
-    name: 'agy-session-hub/sidecars/hub_ui',
-    entry: join(REPO_ROOT, 'plugins', 'agy-session-hub', 'sidecars', 'hub_ui', 'dist', 'server.mjs'),
-  },
-] as const;
+  const found: Array<{ name: string; hasRuntimeJson: boolean }> = [];
+  for (const entry of entries) {
+    const distEntry = join(pluginsRoot, entry.name, 'mcp', 'dist', 'mcp-server.mjs');
+    if (!existsSync(distEntry)) continue;
+    const srcEntry = join(pluginsRoot, entry.name, 'mcp', 'src', 'mcp-server.ts');
+    const hasRuntimeJson = existsSync(srcEntry) && readFileSync(srcEntry, 'utf-8').includes('runtime.json');
+    found.push({ name: entry.name, hasRuntimeJson });
+  }
+  return found;
+}
+
+/** 动态发现当前仓库中带有 sidecars/<sidecar>/dist/server.mjs 的 Sidecar */
+function discoverSidecars(): Array<{ name: string; entry: string }> {
+  const pluginsRoot = join(REPO_ROOT, 'plugins');
+  if (!existsSync(pluginsRoot)) return [];
+  const pluginEntries = readdirSync(pluginsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const found: Array<{ name: string; entry: string }> = [];
+  for (const pluginEntry of pluginEntries) {
+    const sidecarsRoot = join(pluginsRoot, pluginEntry.name, 'sidecars');
+    if (!existsSync(sidecarsRoot)) continue;
+    const sidecarEntries = readdirSync(sidecarsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const sc of sidecarEntries) {
+      const entryPath = join(sidecarsRoot, sc.name, 'dist', 'server.mjs');
+      if (existsSync(entryPath)) {
+        found.push({ name: `${pluginEntry.name}/sidecars/${sc.name}`, entry: entryPath });
+      }
+    }
+  }
+  return found;
+}
+
+const ALL_MCP_PLUGINS = discoverMcpPlugins();
+const ALL_SIDECARS = discoverSidecars();
 
 const tempDirs: string[] = [];
 const trackedPids = new Set<number>();
@@ -307,7 +343,7 @@ function hasLifecycleGuardEntry(entryPath: string): boolean {
   return existsSync(entryPath) && readFileSync(entryPath, 'utf-8').includes('parent:gone');
 }
 
-describe('全部 6 个插件 dist/mcp-server.mjs 真实防孤儿回归验证', () => {
+describe(`全部 ${ALL_MCP_PLUGINS.length} 个插件 dist/mcp-server.mjs 真实防孤儿回归验证`, () => {
   for (const plugin of ALL_MCP_PLUGINS) {
     const entryPath = join(REPO_ROOT, 'plugins', plugin.name, 'mcp', 'dist', 'mcp-server.mjs');
     const enabled = hasLifecycleGuardEntry(entryPath);
@@ -468,7 +504,7 @@ describe('全部 6 个插件 dist/mcp-server.mjs 真实防孤儿回归验证', (
   }
 });
 
-describe('全部 2 个 Sidecar dist/server.mjs 父进程 SIGKILL 自动退出回归验证', () => {
+describe(`全部 ${ALL_SIDECARS.length} 个 Sidecar dist/server.mjs 父进程 SIGKILL 自动退出回归验证`, () => {
   for (const sidecar of ALL_SIDECARS) {
     it.skipIf(!hasLifecycleGuardEntry(sidecar.entry))(`${sidecar.name}: 模拟父进程 SIGKILL 后 5 秒内干净退出且释放端口`, async () => {
       expect(existsSync(sidecar.entry)).toBe(true);
@@ -537,5 +573,31 @@ describe('全部 2 个 Sidecar dist/server.mjs 父进程 SIGKILL 自动退出回
       expect(Date.now() - t0).toBeLessThan(5000);
       await waitFor(() => isTcpPortClosed(sidecarPort), 2000);
     }, 15_000);
+  }
+});
+
+it('清理期重复信号及 EPIPE 不打断回收，退出后恢复原监听器数量', async () => {
+  const stdout = new EventEmitter();
+  const stdin = new EventEmitter();
+  const before = process.listenerCount('SIGTERM');
+  let calls = 0;
+  let exits = 0;
+  const dispose = installProcessLifecycleGuard({
+    name: '[关停竞态]', stdin, stdout, watchParent: false,
+    onShutdown: async () => { calls++; await Bun.sleep(25); },
+    exitFn: () => { exits++; },
+  });
+  try {
+    stdin.emit('end');
+    expect(process.listenerCount('SIGTERM')).toBe(before + 1);
+    const handler = process.listeners('SIGTERM').at(-1)!;
+    handler('SIGTERM');
+    stdout.emit('error', { code: 'EPIPE' });
+    await waitFor(() => exits === 1, 1000);
+    expect(calls).toBe(1);
+    expect(process.listenerCount('SIGTERM')).toBe(before);
+    expect(stdout.listenerCount('error')).toBe(0);
+  } finally {
+    dispose();
   }
 });

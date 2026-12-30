@@ -6966,6 +6966,99 @@ var require_dist = __commonJS((exports, module) => {
   exports.default = formatsPlugin;
 });
 
+// ../../../shared/background.ts
+import { Worker, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
+function serveTasks(tasks) {
+  const port = parentPort;
+  if (!port)
+    return;
+  let tail = Promise.resolve();
+  port.on("message", ({ id, name, args }) => {
+    tail = tail.then(async () => {
+      try {
+        if (!Object.hasOwn(tasks, name))
+          throw new Error("未知后台任务");
+        const value = await tasks[name](...args);
+        port.postMessage({ id, value });
+      } catch (err) {
+        port.postMessage({ id, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  });
+}
+
+class Background {
+  timeout;
+  worker;
+  next = 0;
+  closed = false;
+  idle;
+  pending = new Map;
+  path;
+  constructor(url, timeout = 15000) {
+    this.timeout = timeout;
+    this.path = fileURLToPath(new URL(url.endsWith(".ts") ? "./tasks.ts" : "./tasks.mjs", url));
+  }
+  start() {
+    const worker = new Worker(this.path);
+    this.worker = worker;
+    worker.on("message", (reply) => {
+      if (this.worker !== worker)
+        return;
+      this.pending.get(reply.id)?.(reply);
+      if (!this.pending.size) {
+        worker.unref();
+        this.idle = setTimeout(() => this.stop(worker, "后台线程空闲"), 60000);
+        this.idle.unref?.();
+      }
+    });
+    worker.on("error", (err) => this.stop(worker, String(err)));
+    worker.on("exit", () => this.stop(worker, "后台线程已退出"));
+    return worker;
+  }
+  stop(worker, error) {
+    if (worker !== this.worker)
+      return;
+    this.worker = undefined;
+    clearTimeout(this.idle);
+    for (const [id, finish] of this.pending)
+      finish({ id, error });
+    worker.terminate();
+  }
+  async run(name, ...args) {
+    if (this.closed)
+      throw new Error("后台任务服务已关闭");
+    if (this.pending.size >= 64)
+      throw new Error("后台任务过多，请稍后重试");
+    clearTimeout(this.idle);
+    const worker = this.worker ?? this.start();
+    worker.ref();
+    const id = ++this.next;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.stop(worker, "后台任务超时"), this.timeout);
+      this.pending.set(id, ({ value, error }) => {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        if (error !== undefined)
+          reject(new Error(error));
+        else
+          resolve(value);
+      });
+      try {
+        worker.postMessage({ id, name, args });
+      } catch (err) {
+        this.pending.get(id)?.({ id, error: String(err) });
+      }
+    });
+  }
+  close() {
+    this.closed = true;
+    if (this.worker)
+      this.stop(this.worker, "后台任务服务已关闭");
+  }
+}
+
 // node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
 var L = "text/html;profile=mcp-app";
@@ -34890,11 +34983,10 @@ class StdioServerTransport {
 }
 
 // src/mcp-server.ts
-import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { basename as basename3, dirname as dirname4, join as join4, resolve as resolve3 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // src/clipboard-image.ts
 import { execFile, spawn } from "node:child_process";
@@ -35144,6 +35236,53 @@ async function copyImageBufferToClipboard(buffer, mimeType = "image/png") {
   }
 }
 
+// ../../../shared/collections.ts
+var encoded = new WeakMap;
+function putRecent(map3, key, value, limit, evict) {
+  if (limit < 1)
+    return;
+  map3.delete(key);
+  while (map3.size >= limit) {
+    const first = map3.entries().next();
+    if (first.done)
+      break;
+    map3.delete(first.value[0]);
+    evict?.(...first.value);
+  }
+  map3.set(key, value);
+}
+class IndexCache extends Map {
+  limit;
+  count;
+  constructor(limit, count) {
+    super();
+    this.limit = limit;
+    this.count = count;
+  }
+  get(key) {
+    const value = super.get(key);
+    if (value !== undefined) {
+      super.delete(key);
+      super.set(key, value);
+    }
+    return value;
+  }
+  set(key, value) {
+    super.delete(key);
+    super.set(key, value);
+    let total = 0;
+    for (const item of this.values())
+      total += this.count(item);
+    for (const [root, item] of this) {
+      if (total <= this.limit)
+        break;
+      super.delete(root);
+      total -= this.count(item);
+    }
+    return this;
+  }
+}
+
 // ../../../shared/lifecycle-guard.ts
 var DEFAULT_PARENT_CHECK_INTERVAL_MS = 1500;
 var DEFAULT_FORCE_EXIT_TIMEOUT_MS = 2500;
@@ -35166,21 +35305,7 @@ function readEnvPositiveInt(key, fallback) {
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
-function setBoundedMapEntry(map3, key, value, maxEntries) {
-  if (maxEntries <= 0)
-    return;
-  if (map3.has(key)) {
-    map3.delete(key);
-  } else {
-    while (map3.size >= maxEntries) {
-      const oldestKey = map3.keys().next().value;
-      if (oldestKey === undefined)
-        break;
-      map3.delete(oldestKey);
-    }
-  }
-  map3.set(key, value);
-}
+var startupParent = process.ppid;
 function closeHttpServerGracefully(server, options = {}) {
   const timeoutMs = options.timeoutMs ?? 1500;
   return new Promise((resolvePromise) => {
@@ -35252,7 +35377,7 @@ function installProcessLifecycleGuard(options) {
   const stdinObj = options.stdin ?? process.stdin;
   const stdoutObj = options.stdout ?? process.stdout;
   const allowInitParent = options.allowInitParent ?? (process.env.AGY_ALLOW_PID1_PARENT === "1" || process.platform !== "darwin");
-  const initialPpid = getPpid();
+  const initialPpid = options.getPpid ? getPpid() : startupParent;
   let shuttingDown = false;
   let disposed = false;
   let parentTimer = null;
@@ -35268,19 +35393,22 @@ function installProcessLifecycleGuard(options) {
     }
   };
   let restoreTransportOnClose = null;
-  const detachAllListeners = () => {
+  const detachAllListeners = (final = true) => {
     if (parentTimer) {
       clearInterval(parentTimer);
       parentTimer = null;
     }
-    for (const [sig, handler] of signalHandlers) {
-      process.off(sig, handler);
-    }
-    signalHandlers.clear();
+    if (final)
+      for (const [sig, handler] of signalHandlers) {
+        process.off(sig, handler);
+      }
+    if (final)
+      signalHandlers.clear();
     if (watchStdio) {
       removeEventListenerCompat(stdinObj, "end", onStdinEnd);
       removeEventListenerCompat(stdinObj, "close", onStdinClose);
-      removeEventListenerCompat(stdoutObj, "error", onStdoutError);
+      if (final)
+        removeEventListenerCompat(stdoutObj, "error", onStdoutError);
     }
     if (restoreTransportOnClose) {
       restoreTransportOnClose();
@@ -35291,12 +35419,19 @@ function installProcessLifecycleGuard(options) {
     if (shuttingDown || disposed)
       return;
     shuttingDown = true;
-    detachAllListeners();
+    detachAllListeners(false);
     console.error(`${name} 触发优雅退出 (${reason})，正在清理资源...`);
+    const finish = () => {
+      if (disposed)
+        return;
+      disposed = true;
+      detachAllListeners();
+      exitFn(0);
+    };
     forceExitTimer = setTimeout(() => {
       forceExitTimer = null;
       console.error(`${name} 清理超时 (${forceExitTimeoutMs}ms)，强制退出`);
-      exitFn(0);
+      finish();
     }, Math.max(100, forceExitTimeoutMs));
     forceExitTimer.unref?.();
     Promise.resolve().then(() => onShutdown(reason)).catch((err) => {
@@ -35306,13 +35441,13 @@ function installProcessLifecycleGuard(options) {
         clearTimeout(forceExitTimer);
         forceExitTimer = null;
       }
-      exitFn(0);
+      finish();
     });
   };
   for (const sig of signals) {
     const handler = () => triggerShutdown(`signal:${sig}`);
     signalHandlers.set(sig, handler);
-    process.once(sig, handler);
+    process.on(sig, handler);
   }
   if (watchStdio) {
     stdinObj.once("end", onStdinEnd);
@@ -35366,9 +35501,30 @@ function installProcessLifecycleGuard(options) {
 }
 
 // src/preview-http.ts
+import { readFile } from "node:fs/promises";
+
+// ../../../shared/send-file-stream.ts
+import { createReadStream } from "node:fs";
+import { pipeline as pipeline2 } from "node:stream/promises";
+async function sendFileStream(path, res, range) {
+  if (res.destroyed || res.writableEnded)
+    return;
+  try {
+    await pipeline2(createReadStream(path, range), res);
+  } catch (err) {
+    const code = err.code;
+    if (code !== "ERR_STREAM_PREMATURE_CLOSE" && code !== "ECONNRESET") {
+      console.error("静态文件传输异常", err);
+    }
+    if (!res.destroyed)
+      res.destroy();
+  }
+}
+
+// src/preview-http.ts
 import { execFile as execFile3 } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createReadStream, existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { createServer } from "node:http";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename2, dirname as dirname3, extname as extname2, join as join3, resolve as resolve2 } from "node:path";
@@ -37343,6 +37499,55 @@ function injectPreviewLayoutGuard(html) {
   return insertHeadScript(html, buildLayoutGuardScript());
 }
 
+// ../../../shared/directory-scan.ts
+import { opendir } from "node:fs/promises";
+import { opendirSync } from "node:fs";
+
+class DirectoryScan {
+  maxDirs;
+  maxEntries;
+  directories = 0;
+  entries = 0;
+  constructor(maxDirs = 25000, maxEntries = 500000) {
+    this.maxDirs = maxDirs;
+    this.maxEntries = maxEntries;
+  }
+  get exhausted() {
+    return this.directories >= this.maxDirs || this.entries >= this.maxEntries;
+  }
+  async* readAsync(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    try {
+      for await (const entry of await opendir(path, { bufferSize: 128 })) {
+        if (this.entries >= this.maxEntries)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {}
+  }
+  *read(path) {
+    if (this.exhausted)
+      return;
+    this.directories++;
+    let dir;
+    try {
+      dir = opendirSync(path, { bufferSize: 128 });
+      while (this.entries < this.maxEntries) {
+        const entry = dir.readSync();
+        if (!entry)
+          break;
+        this.entries++;
+        yield entry;
+      }
+    } catch {} finally {
+      dir?.closeSync();
+    }
+  }
+}
+
 // src/scanner.ts
 import { execFile as execFile2 } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -37357,10 +37562,10 @@ import {
   realpathSync,
   statSync
 } from "node:fs";
-import { readdir as readdirAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
+import { realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir, tmpdir as tmpdir2 } from "node:os";
 import { basename, dirname as dirname2, extname, isAbsolute, join as join2, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
 var MAX_SCAN_DEPTH = 10;
@@ -37613,7 +37818,7 @@ function resolveInputPath(rawInput) {
   }
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      const fsPath = fileURLToPath(trimmed);
+      const fsPath = fileURLToPath2(trimmed);
       return isAbsolute(fsPath) ? resolve(fsPath) : null;
     } catch {
       return null;
@@ -37780,7 +37985,7 @@ function buildHtmlFileRecord(absFilePath, rootDir) {
 }
 var MAX_HTML_INDEX_ROOTS = 16;
 var MAX_BRAIN_CACHE_DIRS = 8;
-var htmlIndexCache = new Map;
+var htmlIndexCache = new IndexCache(40000, (entry) => entry.files.length);
 var warmingHtmlRoots = new Set;
 function buildLightHtmlRecord(absFilePath, realFilePath, rootDir, relPath, st) {
   const slashIdx = relPath.lastIndexOf("/");
@@ -37818,17 +38023,12 @@ function getHtmlDirectoryIndex(rootDir, maxDepth) {
   const files = [];
   const seenFiles = new Set;
   const visitedSymlinkDirs = new Set([realRoot]);
+  const scan = new DirectoryScan;
   const walk = (dirPath, relPrefix, depth) => {
     if (depth > maxDepth || files.length >= MAX_COLLECT_CANDIDATES) {
       return;
     }
-    let entries;
-    try {
-      entries = readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
+    for (const entry of scan.read(dirPath)) {
       if (files.length >= MAX_COLLECT_CANDIDATES) {
         break;
       }
@@ -37875,7 +38075,7 @@ function getHtmlDirectoryIndex(rootDir, maxDepth) {
     }
   };
   walk(rootDir, "", 0);
-  setBoundedMapEntry(htmlIndexCache, realRoot, {
+  putRecent(htmlIndexCache, realRoot, {
     createdAt: Date.now(),
     rootMtimeMs,
     maxDepth,
@@ -37910,22 +38110,22 @@ async function warmHtmlIndexAsync(rootDir, maxDepth = MAX_SCAN_DEPTH) {
     const files = [];
     const seenFiles = new Set;
     const visitedSymlinkDirs = new Set([realRoot]);
+    const scan = new DirectoryScan;
     const queue = [
       { dirPath: absRoot, relPrefix: "", depth: 0 }
     ];
     let processedDirs = 0;
-    while (queue.length > 0 && files.length < MAX_COLLECT_CANDIDATES) {
-      const current = queue.shift();
+    let cursor = 0;
+    while (!scan.exhausted && cursor < queue.length && files.length < MAX_COLLECT_CANDIDATES) {
+      const current = queue[cursor++];
+      if (cursor >= 2048 && cursor * 2 >= queue.length) {
+        queue.splice(0, cursor);
+        cursor = 0;
+      }
       if (current.depth > maxDepth) {
         continue;
       }
-      let entries;
-      try {
-        entries = await readdirAsync(current.dirPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
+      for await (const entry of scan.readAsync(current.dirPath)) {
         if (files.length >= MAX_COLLECT_CANDIDATES)
           break;
         const entryPath = join2(current.dirPath, entry.name);
@@ -37974,7 +38174,7 @@ async function warmHtmlIndexAsync(rootDir, maxDepth = MAX_SCAN_DEPTH) {
         await new Promise((r) => setImmediate(r));
       }
     }
-    setBoundedMapEntry(htmlIndexCache, realRoot, {
+    putRecent(htmlIndexCache, realRoot, {
       createdAt: Date.now(),
       rootMtimeMs,
       maxDepth,
@@ -38038,7 +38238,27 @@ function scanHtmlFiles(rawInputs, options = {}) {
     priority: item.priority
   }));
 }
+function verifyFileContentMatches(filePath, targetSize, targetHash) {
+  if (!isPathAllowed(filePath) || !existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size !== targetSize) {
+      return null;
+    }
+    const buf = readFileSync(filePath);
+    if (buf.byteLength !== targetSize) {
+      return null;
+    }
+    const digest = createHash("sha256").update(buf).digest("hex");
+    return digest === targetHash ? buf : null;
+  } catch {
+    return null;
+  }
+}
 var WATCH_SUBDIRS = ["images", "img", "screenshots", "qa-shots", "assets", "css", "js", "media", "static"];
+var previewCache = new Map;
 function computePreviewFingerprint(htmlPath) {
   if (!isPathAllowed(htmlPath)) {
     return { exists: false, mtimeMs: 0, fingerprint: "forbidden" };
@@ -38052,10 +38272,22 @@ function computePreviewFingerprint(htmlPath) {
     let fileCount = 1;
     let totalSize = st.size;
     const parentDir = dirname2(htmlPath);
+    const dirs = [parentDir, ...WATCH_SUBDIRS.map((sub) => join2(parentDir, sub))];
+    const signature = [st.ino, st.mtimeMs, st.ctimeMs, st.size, ...dirs.map((dir) => {
+      try {
+        const meta3 = statSync(dir, { bigint: true, throwIfNoEntry: false });
+        return meta3 ? [meta3.ino, meta3.mtimeNs, meta3.ctimeNs, meta3.size].join("/") : "";
+      } catch {
+        return "";
+      }
+    })].join(":");
+    const cached2 = previewCache.get(htmlPath);
+    if (cached2?.signature === signature && Date.now() < cached2.expires)
+      return cached2.result;
     const collectDir = (dir, limit) => {
       let checked = 0;
       try {
-        const entries = readdirSync(dir, { withFileTypes: true });
+        const entries = new DirectoryScan().read(dir);
         for (const entry of entries) {
           if (checked >= limit) {
             break;
@@ -38087,11 +38319,13 @@ function computePreviewFingerprint(htmlPath) {
         collectDir(subPath, MAX_FINGERPRINT_SUBFILES);
       }
     }
-    return {
+    const result = {
       exists: true,
       mtimeMs: st.mtimeMs,
-      fingerprint: `${fileCount}:${Math.round(maxMtime)}:${totalSize}`
+      fingerprint: `${fileCount}:${maxMtime}:${totalSize}:${st.mtimeMs}:${st.ctimeMs}`
     };
+    putRecent(previewCache, htmlPath, { signature, expires: Date.now() + 1e4, result }, 128);
+    return result;
   } catch {
     return { exists: false, mtimeMs: 0, fingerprint: "missing" };
   }
@@ -38142,7 +38376,7 @@ function getSortedBrainConvDirs(absBrainDir) {
     } catch {}
   }
   convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  setBoundedMapEntry(brainConvDirsCache, absBrainDir, {
+  putRecent(brainConvDirsCache, absBrainDir, {
     createdAt: Date.now(),
     brainMtimeMs,
     dirs: convDirs
@@ -38328,6 +38562,7 @@ var execFileAsync3 = promisify3(execFile3);
 var BIND_HOST = "127.0.0.1";
 var MAX_RECENT_ROOTS = 12;
 var MAX_RECENT_FILES = 20;
+var MAX_OPEN_TABS = 16;
 var MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -38368,6 +38603,8 @@ function createDefaultState() {
   return {
     recentRoots: [],
     recentFiles: [],
+    openTabs: [],
+    activeTab: "",
     lastFile: "",
     autoReload: true,
     viewportMode: "fill",
@@ -38383,9 +38620,14 @@ function loadPersistedState(statePath) {
       return fallback;
     }
     const parsed = JSON.parse(readFileSync2(statePath, "utf-8"));
+    const rawOpenTabs = Array.isArray(parsed.openTabs) ? parsed.openTabs.filter((t) => typeof t === "string" && t.trim().length > 0) : [];
+    const openTabs = [...new Set(rawOpenTabs)].slice(0, MAX_OPEN_TABS);
+    const activeTab = typeof parsed.activeTab === "string" ? parsed.activeTab : "";
     const loaded = {
       recentRoots: Array.isArray(parsed.recentRoots) ? parsed.recentRoots.filter((r) => typeof r === "string") : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles.filter((f) => typeof f === "string") : [],
+      openTabs,
+      activeTab,
       lastFile: typeof parsed.lastFile === "string" ? parsed.lastFile : "",
       autoReload: typeof parsed.autoReload === "boolean" ? parsed.autoReload : true,
       viewportMode: parsed.viewportMode === "desktop" || parsed.viewportMode === "mobile" || parsed.viewportMode === "fill" ? parsed.viewportMode : "fill",
@@ -38444,7 +38686,7 @@ class MountRegistry {
       return existing;
     }
     const entry = { mountId, rootPath: absRoot, realRoot };
-    this.#mounts.set(mountId, entry);
+    putRecent(this.#mounts, mountId, entry, 256);
     return entry;
   }
   get(mountId) {
@@ -38478,8 +38720,8 @@ class MountRegistry {
     return { entry, rootDir: chosenRoot };
   }
   buildPreviewUrl(mountId, relPath) {
-    const encoded = relPath.split("/").filter((seg) => seg.length > 0).map((seg) => encodeURIComponent(seg)).join("/");
-    return `/site/${mountId}/${encoded}`;
+    const encoded2 = relPath.split("/").filter((seg) => seg.length > 0).map((seg) => encodeURIComponent(seg)).join("/");
+    return `/site/${mountId}/${encoded2}`;
   }
 }
 function enrichFileWithMount(file2, registry2) {
@@ -38670,7 +38912,7 @@ async function startPreviewHttpServer(options = {}) {
   const registry2 = options.registry ?? new MountRegistry;
   const inlineStore = new InlineHtmlStore;
   let listeningPort = port;
-  const handleSiteRequest = (reqUrl, res) => {
+  const handleSiteRequest = async (reqUrl, res) => {
     const resolved = resolveSiteAssetPath(registry2, reqUrl.pathname, { allowDirectoryIndex: true });
     if (!resolved.ok) {
       res.writeHead(resolved.status, { "Content-Type": "text/plain; charset=utf-8" });
@@ -38680,7 +38922,9 @@ async function startPreviewHttpServer(options = {}) {
     try {
       const { realTarget, stat: st, contentType } = resolved;
       if (isHtmlFilename(realTarget)) {
-        const rawHtml = readFileSync2(realTarget, "utf-8");
+        const rawHtml = await readFile(realTarget, "utf-8");
+        if (res.destroyed)
+          return;
         const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -38694,15 +38938,7 @@ async function startPreviewHttpServer(options = {}) {
         "Content-Length": st.size,
         "Cache-Control": "no-store"
       });
-      const stream = createReadStream(realTarget);
-      stream.on("error", (err) => {
-        console.error("[local-html-preview] 静态资源流读取异常:", err);
-        if (!res.headersSent) {
-          res.writeHead(500);
-        }
-        res.end();
-      });
-      stream.pipe(res);
+      sendFileStream(realTarget, res);
     } catch (err) {
       console.error("[local-html-preview] 处理静态资源失败:", err);
       res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
@@ -38779,7 +39015,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.4.6";
+var SERVER_VERSION = "2.5.0";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -38802,7 +39038,7 @@ function resolveUiHtmlPath() {
   if (envPath && existsSync3(envPath)) {
     return envPath;
   }
-  const currentDir = dirname4(fileURLToPath2(import.meta.url));
+  const currentDir = dirname4(fileURLToPath3(import.meta.url));
   const candidates = [
     join4(currentDir, "ui.html"),
     join4(currentDir, "..", "dist", "ui.html"),
@@ -38815,26 +39051,8 @@ function resolveUiHtmlPath() {
   }
   return join4(currentDir, "..", "dist", "ui.html");
 }
-function verifyFileContentMatches(filePath, targetSize, targetHash) {
-  if (!isPathAllowed(filePath) || !existsSync3(filePath)) {
-    return null;
-  }
-  try {
-    const st = statSync3(filePath);
-    if (!st.isFile() || st.size !== targetSize) {
-      return null;
-    }
-    const buf = readFileSync3(filePath);
-    if (buf.byteLength !== targetSize) {
-      return null;
-    }
-    const digest = createHash2("sha256").update(buf).digest("hex");
-    return digest === targetHash ? buf : null;
-  } catch {
-    return null;
-  }
-}
 async function createPreviewMcpRuntime(options = {}) {
+  const background = new Background(import.meta.url);
   const dataDir = options.dataDir ?? join4(homedir3(), ".gemini", "antigravity", "plugin_data", "local-html-preview");
   const brainDir = options.brainDir ?? (process.env.LHP_BRAIN_DIR?.trim() || join4(homedir3(), ".gemini", "antigravity", "brain"));
   const statePath = join4(dataDir, "state.json");
@@ -38866,11 +39084,11 @@ async function createPreviewMcpRuntime(options = {}) {
     const targets = roots.filter((r) => r && !isOverlyBroadMountRoot(r) && !(brainDir && isPathInsideRoot(r, brainDir)));
     if (targets.length === 0)
       return;
-    setImmediate(() => {
-      for (const root of targets) {
-        warmHtmlIndexAsync(root);
+    (async () => {
+      for (const root of targets.slice(0, 4)) {
+        await background.run("warmHtmlIndexAsync", root);
       }
-    });
+    })().catch(() => {});
   };
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { capabilities: { resources: {}, tools: {} } });
   async function getClientRootPaths() {
@@ -38928,6 +39146,81 @@ async function createPreviewMcpRuntime(options = {}) {
       state.recentFiles = valid;
       savePersistedState(statePath, state);
     }
+  }
+  function resolveOpenTabFiles(knownRoots) {
+    const validPaths = [];
+    const seen = new Set;
+    const mountedRoots = previewHttp.registry.listRootPaths().filter((r) => !(brainDir && isPathInsideRoot(r, brainDir)));
+    for (const raw of state.openTabs) {
+      const resolved = resolveInputPath(raw);
+      if (!resolved || seen.has(resolved) || !isPathAllowed(resolved) || !isHtmlFilename(resolved)) {
+        continue;
+      }
+      if (!existsSync3(resolved)) {
+        continue;
+      }
+      try {
+        if (!statSync3(resolved).isFile()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      seen.add(resolved);
+      validPaths.push(resolved);
+      if (validPaths.length >= MAX_OPEN_TABS) {
+        break;
+      }
+    }
+    let nextActiveTab = state.activeTab;
+    if (nextActiveTab) {
+      const resolvedActive = resolveInputPath(nextActiveTab);
+      if (!resolvedActive || !isPathAllowed(resolvedActive) || !isHtmlFilename(resolvedActive) || !existsSync3(resolvedActive)) {
+        nextActiveTab = "";
+      } else {
+        try {
+          nextActiveTab = statSync3(resolvedActive).isFile() ? resolvedActive : "";
+        } catch {
+          nextActiveTab = "";
+        }
+      }
+    }
+    const tabsChanged = validPaths.length !== state.openTabs.length || validPaths.some((p, i) => p !== state.openTabs[i]) || nextActiveTab !== state.activeTab;
+    if (tabsChanged) {
+      state.openTabs = validPaths;
+      state.activeTab = nextActiveTab;
+      savePersistedState(statePath, state);
+    }
+    const tabFiles = [];
+    for (const absFile of validPaths) {
+      const inBrain = Boolean(brainDir && isPathInsideRoot(absFile, brainDir));
+      const inferredRoot = inferProjectMountRoot(absFile, undefined, brainDir);
+      const candidateRoots = inBrain ? [inferredRoot] : [...knownRoots, ...mountedRoots, inferredRoot];
+      const mounted = previewHttp.registry.mountForFile(absFile, candidateRoots);
+      if (!mounted) {
+        continue;
+      }
+      const record3 = buildHtmlFileRecord(absFile, mounted.rootDir);
+      if (record3) {
+        tabFiles.push({
+          ...record3,
+          mountId: mounted.entry.mountId,
+          previewUrl: previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, record3.relPath)
+        });
+      }
+    }
+    return tabFiles;
+  }
+  async function listFiles(scanInputs) {
+    const scanned = await background.run("scanHtmlFiles", scanInputs);
+    const enrichedFiles = [];
+    for (const item of scanned) {
+      const enriched = enrichFileWithMount(item, previewHttp.registry);
+      if (enriched) {
+        enrichedFiles.push(enriched);
+      }
+    }
+    return enrichedFiles;
   }
   async function scanAndBuildPayload(params) {
     const extraDirs = [];
@@ -38997,19 +39290,20 @@ async function createPreviewMcpRuntime(options = {}) {
     for (const rootDir of scanInputs) {
       previewHttp.registry.mount(rootDir);
     }
-    const scanned = scanHtmlFiles(scanInputs);
-    const enrichedFiles = [];
-    for (const item of scanned) {
-      const enriched = enrichFileWithMount(item, previewHttp.registry);
-      if (enriched) {
-        enrichedFiles.push(enriched);
-      }
-    }
+    const enrichedFiles = directFile && params.deferList ? [] : await listFiles(scanInputs);
     if (directFile && !enrichedFiles.some((f) => f.path === directFile.path)) {
       enrichedFiles.unshift(directFile);
     }
     pruneRecentFiles();
+    const openTabFiles = resolveOpenTabFiles(scanInputs);
     let targetPath = directFile?.path || "";
+    if (!targetPath && !customPathRaw) {
+      if (state.activeTab && isPathAllowed(state.activeTab) && existsSync3(state.activeTab) && isHtmlFilename(state.activeTab)) {
+        targetPath = state.activeTab;
+      } else if (openTabFiles.length > 0) {
+        targetPath = openTabFiles[0].path;
+      }
+    }
     if (!targetPath && enrichedFiles.length > 0) {
       targetPath = enrichedFiles[0].path;
     } else if (!targetPath && state.lastFile && isPathAllowed(state.lastFile) && existsSync3(state.lastFile) && isHtmlFilename(state.lastFile)) {
@@ -39029,6 +39323,7 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     return {
       files: enrichedFiles,
+      openTabFiles,
       roots: scanInputs,
       directFile,
       currentFile,
@@ -39052,7 +39347,7 @@ async function createPreviewMcpRuntime(options = {}) {
     const relPath = toPosixRelativePath(mounted.rootDir, absFile);
     const previewUrl = previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, relPath);
     const record3 = buildHtmlFileRecord(absFile, mounted.rootDir);
-    const fp = computePreviewFingerprint(absFile);
+    const fp = await background.run("computePreviewFingerprint", absFile);
     state.lastFile = absFile;
     state.recentFiles = pushRecentUnique(state.recentFiles, absFile, MAX_RECENT_FILES);
     savePersistedState(statePath, state);
@@ -39113,16 +39408,18 @@ async function createPreviewMcpRuntime(options = {}) {
   }, async (args) => {
     const payload = await scanAndBuildPayload({
       customPath: args?.filePath,
+      deferList: true,
       workspaceDir: args?.workspaceDir,
       rememberCustom: true
     });
-    scheduleWarmRoots(payload.roots);
-    const summary = payload.currentFile ? `已在 Local HTML Preview 打开：${payload.currentFile.path}（共扫描到 ${payload.files.length} 个 HTML 文件）` : `已打开 Local HTML Preview（当前工作区暂未扫描到 HTML 文件，可在面板顶部输入路径打开）`;
+    const summary = payload.currentFile ? `已在 Local HTML Preview 打开：${payload.currentFile.path}${payload.directFile ? "" : "（共扫描到 " + payload.files.length + " 个 HTML 文件）"}` : `已打开 Local HTML Preview（当前工作区暂未扫描到 HTML 文件，可在面板顶部输入路径打开）`;
     return {
       content: [{ type: "text", text: summary }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
+        deferredList: Boolean(payload.directFile),
         files: payload.files,
+        openTabFiles: payload.openTabFiles,
         roots: payload.roots,
         currentFile: payload.currentFile,
         currentPreviewUrl: payload.currentPreviewUrl,
@@ -39213,11 +39510,11 @@ async function createPreviewMcpRuntime(options = {}) {
         return null;
       }
       checkedPaths.add(realKey);
-      const matchedBuf = verifyFileContentMatches(absCandidate, targetSize, targetHash);
+      const matchedBuf = await background.run("verifyFileContentMatches", absCandidate, targetSize, targetHash);
       if (!matchedBuf) {
         return null;
       }
-      const opened = await openHtmlRecord(absCandidate, candidateRoots, matchedBuf);
+      const opened = await openHtmlRecord(absCandidate, candidateRoots, Buffer.from(matchedBuf.buffer, matchedBuf.byteOffset, matchedBuf.byteLength));
       return {
         content: [{ type: "text", text: `matched:${absCandidate}` }],
         structuredContent: {
@@ -39258,7 +39555,7 @@ async function createPreviewMcpRuntime(options = {}) {
         return hit;
     }
     const knownRoots = await getKnownRoots();
-    const scanned = scanHtmlFiles(knownRoots);
+    const scanned = await background.run("scanHtmlFiles", knownRoots);
     const workspaceCandidates = scanned.filter((item) => isSameFilename(item.name, targetName) && item.size === targetSize);
     for (const item of workspaceCandidates) {
       const hit = await tryMatchAndOpen(item.path, knownRoots);
@@ -39266,7 +39563,7 @@ async function createPreviewMcpRuntime(options = {}) {
         return hit;
     }
     if (brainDir) {
-      const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+      const brainCandidates = await background.run("findHtmlCandidatesInBrainDir", brainDir, targetName, targetSize);
       for (const candidate of brainCandidates) {
         const hit = await tryMatchAndOpen(candidate, []);
         if (hit)
@@ -39374,7 +39671,7 @@ async function createPreviewMcpRuntime(options = {}) {
         return hit;
     }
     const knownRoots = await getKnownRoots();
-    const scanned = scanHtmlFiles(knownRoots);
+    const scanned = await background.run("scanHtmlFiles", knownRoots);
     const workspaceCandidates = scanned.filter((item) => isSameFilename(item.name, targetName) && (targetSize === undefined || item.size === targetSize));
     for (const item of workspaceCandidates) {
       const hit = await tryOpenByStat(item.path, knownRoots);
@@ -39382,7 +39679,7 @@ async function createPreviewMcpRuntime(options = {}) {
         return hit;
     }
     if (brainDir) {
-      const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+      const brainCandidates = await background.run("findHtmlCandidatesInBrainDir", brainDir, targetName, targetSize);
       for (const candidate of brainCandidates) {
         const hit = await tryOpenByStat(candidate, []);
         if (hit)
@@ -39428,20 +39725,26 @@ async function createPreviewMcpRuntime(options = {}) {
     description: "扫描工作区或自定义目录下的本地 HTML 文件列表",
     inputSchema: exports_external.object({
       customPath: exports_external.string().optional(),
+      listOnly: exports_external.boolean().optional(),
       rememberCustom: exports_external.boolean().optional()
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
+    if (args?.listOnly) {
+      const roots = await collectKnownRoots();
+      const files = await listFiles(roots);
+      return { content: [{ type: "text", text: "文件列表已更新" }], structuredContent: { files, roots } };
+    }
     const payload = await scanAndBuildPayload({
       customPath: args?.customPath,
       rememberCustom: args?.rememberCustom
     });
-    scheduleWarmRoots(payload.roots);
     return {
       content: [{ type: "text", text: `scanned ${payload.files.length} files` }],
       structuredContent: {
         previewOrigin: previewHttp.origin,
         files: payload.files,
+        openTabFiles: payload.openTabFiles,
         roots: payload.roots,
         directFile: payload.directFile,
         currentFile: payload.currentFile,
@@ -39508,7 +39811,7 @@ async function createPreviewMcpRuntime(options = {}) {
     if (!isPathAllowed(absFile)) {
       throw new Error("安全限制：禁止探测敏感路径");
     }
-    const fp = computePreviewFingerprint(absFile);
+    const fp = await background.run("computePreviewFingerprint", absFile);
     return {
       content: [{ type: "text", text: fp.fingerprint }],
       structuredContent: { ...fp }
@@ -39523,6 +39826,8 @@ async function createPreviewMcpRuntime(options = {}) {
       viewportMode: exports_external.enum(["fill", "desktop", "mobile"]).optional(),
       fitScale: exports_external.boolean().optional(),
       clearRecentFiles: exports_external.boolean().optional(),
+      openTabs: exports_external.array(exports_external.string()).max(32).optional(),
+      activeTab: exports_external.string().optional(),
       findBarPos: exports_external.object({
         right: exports_external.number().min(0).max(1e4),
         top: exports_external.number().min(0).max(1e4)
@@ -39545,6 +39850,33 @@ async function createPreviewMcpRuntime(options = {}) {
     }
     if (args?.clearRecentFiles === true) {
       state.recentFiles = [];
+    }
+    if (Array.isArray(args?.openTabs)) {
+      const nextTabs = [];
+      const seen = new Set;
+      for (const raw of args.openTabs) {
+        const resolved = resolveInputPath(raw);
+        if (!resolved || seen.has(resolved) || !isPathAllowed(resolved) || !isHtmlFilename(resolved)) {
+          continue;
+        }
+        seen.add(resolved);
+        nextTabs.push(resolved);
+        if (nextTabs.length >= MAX_OPEN_TABS) {
+          break;
+        }
+      }
+      state.openTabs = nextTabs;
+    }
+    if (typeof args?.activeTab === "string") {
+      const trimmed = args.activeTab.trim();
+      if (!trimmed) {
+        state.activeTab = "";
+      } else {
+        const resolved = resolveInputPath(trimmed);
+        if (resolved && isPathAllowed(resolved) && isHtmlFilename(resolved)) {
+          state.activeTab = resolved;
+        }
+      }
     }
     if (args?.findBarPos !== undefined) {
       state.findBarPos = args.findBarPos ? {
@@ -39643,6 +39975,7 @@ async function createPreviewMcpRuntime(options = {}) {
     };
   });
   const close = async () => {
+    background.close();
     cachedUiHtml = null;
     try {
       await server.close();
@@ -39651,7 +39984,7 @@ async function createPreviewMcpRuntime(options = {}) {
   };
   return { server, previewHttp, close };
 }
-var currentEntryPath = fileURLToPath2(import.meta.url);
+var currentEntryPath = fileURLToPath3(import.meta.url);
 var invokedPath = process.argv[1] ? resolve3(process.argv[1]) : "";
 if (invokedPath && resolveRealPathSafely(invokedPath) === resolveRealPathSafely(currentEntryPath)) {
   const dataDir = parseDataDirArg(process.argv.slice(2));

@@ -1,3 +1,5 @@
+import { proxyHttp } from '../../../../shared/proxy-http.ts';
+import { UpstreamProbe } from '../../../../shared/upstream-probe.ts';
 /**
  * Ego Browser Preview Sidecar Web 服务
  * - 供 Antigravity 右侧辅助面板通过 sidecar://ego-browser-preview/ego_ui/ 一键直达打开
@@ -21,6 +23,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EgoBridge, type EgoBridgeOptions } from './ego-bridge.ts';
 import { PipWindowManager } from './pip-window.ts';
 import { startPreviewHttpServer, type PreviewHttpHandle } from './preview-http.ts';
+import {
+  closeHttpServerGracefully,
+  installProcessLifecycleGuard,
+} from '../../../../shared/lifecycle-guard.ts';
 
 const SIDECAR_HOST = '127.0.0.1';
 const COOKIE_NAME = 'ego_sidecar_token';
@@ -127,7 +133,7 @@ async function probeMcpUpstream(runtimeFilePath: string): Promise<UpstreamInfo |
       {
         hostname: SIDECAR_HOST,
         port,
-        path: `/api/state?token=${encodeURIComponent(token)}`,
+        path: `/api/ping?token=${encodeURIComponent(token)}`,
         method: 'GET',
         timeout: 800,
       },
@@ -199,6 +205,8 @@ export async function startEgoUiSidecarServer(
   const activeSse = new Set<{ res: ServerResponse; upstreamKey: string }>();
   const watchIntervalMs = options.upstreamWatchIntervalMs ?? 3000;
 
+  let closed = false;
+  const probe = new UpstreamProbe(() => probeMcpUpstream(runtimeFilePath), 5000, Math.min(watchIntervalMs, 1000));
   const stopFallbackWatcher = () => {
     if (fallbackWatchTimer) {
       clearInterval(fallbackWatchTimer);
@@ -238,8 +246,8 @@ export async function startEgoUiSidecarServer(
         stopFallbackWatcher();
         return;
       }
-      void probeMcpUpstream(runtimeFilePath).then((live) => {
-        if (live) {
+      void probe.get().then((live) => {
+        if (!closed && live) {
           reconcileUpstream(live);
         }
       });
@@ -248,7 +256,8 @@ export async function startEgoUiSidecarServer(
   };
 
   const ensureUpstream = async (): Promise<UpstreamInfo> => {
-    const live = await probeMcpUpstream(runtimeFilePath);
+    const live = await probe.get();
+    if (closed) throw new Error('预览服务已停止');
     if (live) {
       const liveKey = getUpstreamKey(live);
       const hasStaleSse = [...activeSse].some((entry) => entry.upstreamKey !== liveKey);
@@ -277,12 +286,12 @@ export async function startEgoUiSidecarServer(
       const http = await startPreviewHttpServer({
         port: 0,
         bridge,
-        onPipAction: (cmd, pipUrl) => {
-          if (cmd === 'open') return pip.open(pipUrl);
-          if (cmd === 'close') return pip.close();
-          return pip.toggle(pipUrl);
-        },
+        onPipAction: pip.action.bind(pip),
       });
+      if (closed) {
+        await Promise.allSettled([http.close(), bridge.destroy(), pip.shutdown()]);
+        throw new Error('预览服务已停止');
+      }
       fallback = { bridge, pip, http };
       ensureFallbackWatcher();
       return { origin: http.origin, port: http.port, token: http.token };
@@ -324,38 +333,13 @@ export async function startEgoUiSidecarServer(
       };
       res.once('close', removeSse);
       res.once('finish', removeSse);
+      res.once('error', removeSse);
     }
 
-    const proxyReq = httpRequest(
-      {
-        hostname: SIDECAR_HOST,
-        port: upstream.port,
-        path: `${upstreamUrl.pathname}${upstreamUrl.search}`,
-        method: req.method,
-        headers,
-      },
-      (proxyRes) => {
-        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-        proxyRes.pipe(res);
-      }
-    );
-
-    proxyReq.on('error', (err) => {
-      if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: `上游预览服务异常: ${err.message}` }));
-      } else {
-        res.destroy();
-      }
-    });
-
-    // 仅在响应连接被客户端提前断开时取消上游请求（勿监听 req 'close'，POST 读完请求体就会触发）
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        proxyReq.destroy();
-      }
-    });
-    req.pipe(proxyReq);
+    proxyHttp(req, res, {
+      hostname: SIDECAR_HOST, port: upstream.port, method: req.method,
+      path: upstreamUrl.pathname + upstreamUrl.search, headers,
+    }, isSse ? 35_000 : 30_000, () => probe.invalidate(upstream));
   };
 
   const server = createServer(async (req, res) => {
@@ -414,6 +398,7 @@ export async function startEgoUiSidecarServer(
 
       if (reqUrl.pathname.startsWith('/api/') || reqUrl.pathname === '/pip') {
         const upstream = await ensureUpstream();
+        if (closed || res.destroyed || req.aborted) return;
         if (setCookieHeader) {
           res.setHeader('Set-Cookie', setCookieHeader);
         }
@@ -456,7 +441,11 @@ export async function startEgoUiSidecarServer(
     port: actualPort,
     token: expectedToken,
     async close() {
+      closed = true;
+      probe.close();
+      const drain = closeHttpServerGracefully(server);
       stopFallbackWatcher();
+      await fallbackInitPromise?.catch(() => {});
       for (const entry of activeSse) {
         try {
           if (!entry.res.destroyed && !entry.res.writableEnded) {
@@ -470,14 +459,9 @@ export async function startEgoUiSidecarServer(
       if (fallback) {
         const old = fallback;
         fallback = null;
-        old.pip.close();
-        await old.http.close().catch(() => {});
-        await old.bridge.destroy().catch(() => {});
+        await Promise.allSettled([old.pip.shutdown(), old.http.close(), old.bridge.destroy()]);
       }
-      await new Promise<void>((resolvePromise) => {
-        server.close(() => resolvePromise());
-        server.closeAllConnections?.();
-      });
+      await drain;
     },
   };
 }
@@ -490,12 +474,12 @@ const isDirectEntry =
 if (isDirectEntry) {
   startEgoUiSidecarServer().then(
     (handle) => {
-      const shutdown = async () => {
-        await handle.close().catch(() => {});
-        process.exit(0);
-      };
-      process.once('SIGINT', () => void shutdown());
-      process.once('SIGTERM', () => void shutdown());
+      installProcessLifecycleGuard({
+        name: '[ego-ui-sidecar]',
+        watchStdio: false,
+        watchParent: true,
+        onShutdown: () => handle.close(),
+      });
       process.stdout.write(`[ego-ui-sidecar] listening on ${handle.origin}\n`);
     },
     (err) => {

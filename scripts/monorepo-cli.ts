@@ -2,10 +2,10 @@
  * Antigravity 插件合集（Monorepo）统一维护脚本
  * - 自动扫描 plugins/<name>/plugin.json 发现所有子插件
  * - 支持子命令：
- *   bun run scripts/monorepo-cli.ts build
- *   bun run scripts/monorepo-cli.ts test
- *   bun run scripts/monorepo-cli.ts validate
- *   bun run scripts/monorepo-cli.ts pack-marketplace --tag catalog-v1.0.0
+ *   bun run scripts/monorepo-cli.ts build [--only a,b] [--tracked-only]
+ *   bun run scripts/monorepo-cli.ts test [--only a,b] [--tracked-only]
+ *   bun run scripts/monorepo-cli.ts validate [--only a,b] [--tracked-only]
+ *   bun run scripts/monorepo-cli.ts pack-marketplace --tag catalog-v1.0.0 [--only a,b | --all]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -40,11 +40,69 @@ interface DiscoveredPlugin {
   manifest: PluginManifest;
 }
 
-/** 自动扫描 plugins/ 下的全部合法插件 */
-function discoverPlugins(): DiscoveredPlugin[] {
+interface FilterOptions {
+  only?: Set<string>;
+  trackedOnly: boolean;
+  all: boolean;
+}
+
+/** 获取已纳入 Git 跟踪的文件集合（不在 Git 仓库中时返回 null） */
+function getTrackedFiles(pathspec: string): Set<string> | null {
+  try {
+    const out = execFileSync('git', ['ls-files', '--', pathspec], {
+      cwd: REPO_ROOT,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const set = new Set<string>();
+    for (const line of out.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    return set;
+  } catch {
+    return null;
+  }
+}
+
+/** 解析过滤参数：--only a,b、--tracked-only、--all */
+function parseFilterOptions(argv: string[]): FilterOptions {
+  const opts: FilterOptions = { trackedOnly: false, all: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--tracked-only') {
+      opts.trackedOnly = true;
+    } else if (arg === '--all') {
+      opts.all = true;
+    } else if (arg === '--only' && i + 1 < argv.length && argv[i + 1].trim()) {
+      opts.only = new Set(
+        argv[i + 1]
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      i += 1;
+    } else if (arg.startsWith('--only=')) {
+      const val = arg.slice('--only='.length).trim();
+      if (val) {
+        opts.only = new Set(
+          val
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+      }
+    }
+  }
+  return opts;
+}
+
+/** 自动扫描 plugins/ 下的全部合法插件（可按 Git 跟踪状态与 --only 过滤） */
+function discoverPlugins(filter?: { only?: Set<string>; trackedOnly?: boolean }): DiscoveredPlugin[] {
   if (!existsSync(PLUGINS_DIR)) {
     return [];
   }
+  const trackedManifests = filter?.trackedOnly ? getTrackedFiles('plugins/*/plugin.json') : null;
   const entries = readdirSync(PLUGINS_DIR, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -54,10 +112,12 @@ function discoverPlugins(): DiscoveredPlugin[] {
     const dirPath = join(PLUGINS_DIR, entry.name);
     const manifestPath = join(dirPath, 'plugin.json');
     if (!existsSync(manifestPath)) continue;
+    if (trackedManifests && !trackedManifests.has(`plugins/${entry.name}/plugin.json`)) continue;
     const raw = JSON.parse(readFileSync(manifestPath, 'utf-8')) as Partial<PluginManifest>;
     if (!raw.name || !raw.version) {
       throw new Error(`插件清单缺少 name 或 version: ${manifestPath}`);
     }
+    if (filter?.only && !filter.only.has(entry.name) && !filter.only.has(raw.name)) continue;
     found.push({
       dirName: entry.name,
       dirPath,
@@ -119,7 +179,7 @@ function runBuildAll(plugins: DiscoveredPlugin[]): void {
   }
 }
 
-function runTestAll(plugins: DiscoveredPlugin[]): void {
+function runTestAll(plugins: DiscoveredPlugin[], trackedOnly: boolean): void {
   const cleanEnv = buildCleanEnv();
   for (const plugin of plugins) {
     const mcpDir = join(plugin.dirPath, 'mcp');
@@ -137,8 +197,19 @@ function runTestAll(plugins: DiscoveredPlugin[]): void {
 
   const sharedDir = join(REPO_ROOT, 'shared');
   if (existsSync(sharedDir)) {
-    console.log('\n==> 测试 仓库共享守护与全插件孤儿回归 (shared)');
-    execFileSync('bun', ['test', sharedDir], { cwd: REPO_ROOT, env: cleanEnv, stdio: 'inherit' });
+    const trackedSharedTests = trackedOnly ? getTrackedFiles('shared/*.test.ts') : null;
+    if (trackedSharedTests) {
+      const files = [...trackedSharedTests].sort().map((rel) => join(REPO_ROOT, rel));
+      if (files.length === 0) {
+        console.log('\n↷ 跳过 shared 测试（无已跟踪的测试文件）');
+        return;
+      }
+      console.log(`\n==> 测试 仓库已跟踪共享测试 (${files.length} 个文件)`);
+      execFileSync('bun', ['test', ...files], { cwd: REPO_ROOT, env: cleanEnv, stdio: 'inherit' });
+    } else {
+      console.log('\n==> 测试 仓库共享守护与全插件孤儿回归 (shared)');
+      execFileSync('bun', ['test', sharedDir], { cwd: REPO_ROOT, env: cleanEnv, stdio: 'inherit' });
+    }
   }
 }
 
@@ -211,9 +282,19 @@ function runPackMarketplace(plugins: DiscoveredPlugin[], tag: string): void {
 function main(): void {
   const args = process.argv.slice(2);
   const cmd = args[0] ?? '';
-  const plugins = discoverPlugins();
+  const restArgs = args.slice(1);
+  const filterOpts = parseFilterOptions(restArgs);
+  // pack-marketplace 在未传 --all 且未传 --only 时，默认仅打包已纳入 Git 跟踪的插件
+  const trackedOnly =
+    cmd === 'pack-marketplace'
+      ? !filterOpts.all && !filterOpts.only
+      : filterOpts.trackedOnly;
+  const plugins = discoverPlugins({
+    only: filterOpts.only,
+    trackedOnly,
+  });
   if (plugins.length === 0) {
-    console.error('未在 plugins/ 目录下发现任何有效插件');
+    console.error('未在 plugins/ 目录下发现任何符合条件的有效插件');
     process.exit(1);
   }
 
@@ -222,16 +303,16 @@ function main(): void {
       runBuildAll(plugins);
       break;
     case 'test':
-      runTestAll(plugins);
+      runTestAll(plugins, filterOpts.trackedOnly);
       break;
     case 'validate':
       runValidateAll(plugins);
       break;
     case 'pack-marketplace':
-      runPackMarketplace(plugins, parseTagArg(args.slice(1)));
+      runPackMarketplace(plugins, parseTagArg(restArgs));
       break;
     default:
-      console.error('用法: bun run scripts/monorepo-cli.ts <build|test|validate|pack-marketplace [--tag TAG]>');
+      console.error('用法: bun run scripts/monorepo-cli.ts <build|test|validate|pack-marketplace [--tag TAG]> [--only a,b] [--tracked-only] [--all]');
       process.exit(1);
   }
 }

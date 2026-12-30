@@ -1,3 +1,5 @@
+import { Background } from '../../../../shared/background.ts';
+import type { tasks } from './tasks.ts';
 /**
  * Local HTML Preview MCP Server
  * - 通过 stdio 提供 MCP 工具与 ui://local-html-preview/app.html MCP App 视图资源
@@ -12,7 +14,6 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -27,6 +28,7 @@ import {
 import { installProcessLifecycleGuard } from '../../../../shared/lifecycle-guard.ts';
 import {
   MAX_INLINE_HTML_BYTES,
+  MAX_OPEN_TABS,
   MAX_RECENT_FILES,
   MAX_RECENT_ROOTS,
   enrichFileWithMount,
@@ -44,8 +46,6 @@ import {
 import {
   HTML_FILE_VIEWER_EXTENSIONS,
   buildHtmlFileRecord,
-  computePreviewFingerprint,
-  findHtmlCandidatesInBrainDir,
   findHtmlCandidatesViaSpotlight,
   inferProjectMountRoot,
   isHtmlFilename,
@@ -56,13 +56,11 @@ import {
   readHtmlSourceSafely,
   resolveInputPath,
   resolveRealPathSafely,
-  scanHtmlFiles,
   toPosixRelativePath,
-  warmHtmlIndexAsync,
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.4.6';
+const SERVER_VERSION = '2.5.0';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -113,27 +111,6 @@ export interface PreviewSessionOptions {
   copyImageFn?: (buffer: Buffer, mimeType: string) => Promise<void>;
 }
 
-/** 校验指定本地文件是否存在、允许访问且大小与 SHA-256 指纹完全匹配 */
-function verifyFileContentMatches(filePath: string, targetSize: number, targetHash: string): Buffer | null {
-  if (!isPathAllowed(filePath) || !existsSync(filePath)) {
-    return null;
-  }
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size !== targetSize) {
-      return null;
-    }
-    const buf = readFileSync(filePath);
-    if (buf.byteLength !== targetSize) {
-      return null;
-    }
-    const digest = createHash('sha256').update(buf).digest('hex');
-    return digest === targetHash ? buf : null;
-  } catch {
-    return null;
-  }
-}
-
 export interface PreviewMcpRuntime {
   server: McpServer;
   previewHttp: PreviewHttpHandle;
@@ -144,6 +121,7 @@ export interface PreviewMcpRuntime {
 export async function createPreviewMcpRuntime(
   options: PreviewSessionOptions = {}
 ): Promise<PreviewMcpRuntime> {
+  const background = new Background<typeof tasks>(import.meta.url);
   const dataDir =
     options.dataDir ??
     join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'local-html-preview');
@@ -191,11 +169,11 @@ export async function createPreviewMcpRuntime(
       (r) => r && !isOverlyBroadMountRoot(r) && !(brainDir && isPathInsideRoot(r, brainDir))
     );
     if (targets.length === 0) return;
-    setImmediate(() => {
-      for (const root of targets) {
-        void warmHtmlIndexAsync(root);
+    void (async () => {
+      for (const root of targets.slice(0, 4)) {
+        await background.run('warmHtmlIndexAsync', root);
       }
-    });
+    })().catch(() => {});
   };
 
   const server = new McpServer(
@@ -272,13 +250,111 @@ export async function createPreviewMcpRuntime(
     }
   }
 
+  /** 解析并挂载持久化保存的已打开标签列表（跳过指纹计算以保证启动速度） */
+  function resolveOpenTabFiles(knownRoots: string[]): EnrichedHtmlFile[] {
+    const validPaths: string[] = [];
+    const seen = new Set<string>();
+    const mountedRoots = previewHttp.registry
+      .listRootPaths()
+      .filter((r) => !(brainDir && isPathInsideRoot(r, brainDir)));
+
+    for (const raw of state.openTabs) {
+      const resolved = resolveInputPath(raw);
+      if (!resolved || seen.has(resolved) || !isPathAllowed(resolved) || !isHtmlFilename(resolved)) {
+        continue;
+      }
+      if (!existsSync(resolved)) {
+        continue;
+      }
+      try {
+        if (!statSync(resolved).isFile()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      seen.add(resolved);
+      validPaths.push(resolved);
+      if (validPaths.length >= MAX_OPEN_TABS) {
+        break;
+      }
+    }
+
+    let nextActiveTab = state.activeTab;
+    if (nextActiveTab) {
+      const resolvedActive = resolveInputPath(nextActiveTab);
+      if (
+        !resolvedActive ||
+        !isPathAllowed(resolvedActive) ||
+        !isHtmlFilename(resolvedActive) ||
+        !existsSync(resolvedActive)
+      ) {
+        nextActiveTab = '';
+      } else {
+        try {
+          nextActiveTab = statSync(resolvedActive).isFile() ? resolvedActive : '';
+        } catch {
+          nextActiveTab = '';
+        }
+      }
+    }
+
+    const tabsChanged =
+      validPaths.length !== state.openTabs.length ||
+      validPaths.some((p, i) => p !== state.openTabs[i]) ||
+      nextActiveTab !== state.activeTab;
+    if (tabsChanged) {
+      state.openTabs = validPaths;
+      state.activeTab = nextActiveTab;
+      savePersistedState(statePath, state);
+    }
+
+    const tabFiles: EnrichedHtmlFile[] = [];
+    for (const absFile of validPaths) {
+      const inBrain = Boolean(brainDir && isPathInsideRoot(absFile, brainDir));
+      const inferredRoot = inferProjectMountRoot(absFile, undefined, brainDir);
+      const candidateRoots = inBrain
+        ? [inferredRoot]
+        : [...knownRoots, ...mountedRoots, inferredRoot];
+      const mounted = previewHttp.registry.mountForFile(absFile, candidateRoots);
+      if (!mounted) {
+        continue;
+      }
+      const record = buildHtmlFileRecord(absFile, mounted.rootDir);
+      if (record) {
+        tabFiles.push({
+          ...record,
+          mountId: mounted.entry.mountId,
+          previewUrl: previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, record.relPath),
+        });
+      }
+    }
+
+    return tabFiles;
+  }
+
   /** 扫描并（可选）打开指定目录/文件，构造完整前端负载 */
+  async function listFiles(scanInputs: string[]): Promise<EnrichedHtmlFile[]> {
+    const scanned = await background.run('scanHtmlFiles', scanInputs);
+    const enrichedFiles: EnrichedHtmlFile[] = [];
+    for (const item of scanned) {
+      const enriched = enrichFileWithMount(item, previewHttp.registry);
+      if (enriched) {
+        enrichedFiles.push(enriched);
+      }
+    }
+
+    return enrichedFiles;
+  }
+
   async function scanAndBuildPayload(params: {
+    deferList?: boolean;
     customPath?: string;
     workspaceDir?: string;
     rememberCustom?: boolean;
   }): Promise<{
     files: EnrichedHtmlFile[];
+    openTabFiles: EnrichedHtmlFile[];
     roots: string[];
     directFile: EnrichedHtmlFile | null;
     currentFile: EnrichedHtmlFile | null;
@@ -363,23 +439,32 @@ export async function createPreviewMcpRuntime(
       previewHttp.registry.mount(rootDir);
     }
 
-    const scanned = scanHtmlFiles(scanInputs);
-    const enrichedFiles: EnrichedHtmlFile[] = [];
-    for (const item of scanned) {
-      const enriched = enrichFileWithMount(item, previewHttp.registry);
-      if (enriched) {
-        enrichedFiles.push(enriched);
-      }
-    }
+    const enrichedFiles: EnrichedHtmlFile[] = directFile && params.deferList ? [] : await listFiles(scanInputs);
 
     if (directFile && !enrichedFiles.some((f) => f.path === directFile!.path)) {
       enrichedFiles.unshift(directFile);
     }
 
     pruneRecentFiles();
+    const openTabFiles = resolveOpenTabFiles(scanInputs);
 
-    // 按优先级挑选当前文件：directFile > 工作区最高优先级文件 > 仍存在的 lastFile
+    // 按优先级挑选当前文件：
+    // - 显式传入文件：directFile
+    // - 显式传入目录：enrichedFiles[0]（保持打开目录扫描结果语义）
+    // - 无 customPath：activeTab > openTabFiles[0] > enrichedFiles[0] > lastFile
     let targetPath = directFile?.path || '';
+    if (!targetPath && !customPathRaw) {
+      if (
+        state.activeTab &&
+        isPathAllowed(state.activeTab) &&
+        existsSync(state.activeTab) &&
+        isHtmlFilename(state.activeTab)
+      ) {
+        targetPath = state.activeTab;
+      } else if (openTabFiles.length > 0) {
+        targetPath = openTabFiles[0].path;
+      }
+    }
     if (!targetPath && enrichedFiles.length > 0) {
       targetPath = enrichedFiles[0].path;
     } else if (
@@ -408,6 +493,7 @@ export async function createPreviewMcpRuntime(
 
     return {
       files: enrichedFiles,
+      openTabFiles,
       roots: scanInputs,
       directFile,
       currentFile,
@@ -446,7 +532,7 @@ export async function createPreviewMcpRuntime(
     const relPath = toPosixRelativePath(mounted.rootDir, absFile);
     const previewUrl = previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, relPath);
     const record = buildHtmlFileRecord(absFile, mounted.rootDir);
-    const fp = computePreviewFingerprint(absFile);
+    const fp = await background.run('computePreviewFingerprint', absFile);
 
     state.lastFile = absFile;
     state.recentFiles = pushRecentUnique(state.recentFiles, absFile, MAX_RECENT_FILES);
@@ -529,20 +615,22 @@ export async function createPreviewMcpRuntime(
     async (args) => {
       const payload = await scanAndBuildPayload({
         customPath: args?.filePath,
+        deferList: true,
         workspaceDir: args?.workspaceDir,
         rememberCustom: true,
       });
-      scheduleWarmRoots(payload.roots);
 
       const summary = payload.currentFile
-        ? `已在 Local HTML Preview 打开：${payload.currentFile.path}（共扫描到 ${payload.files.length} 个 HTML 文件）`
+        ? `已在 Local HTML Preview 打开：${payload.currentFile.path}${payload.directFile ? "" : "（共扫描到 " + payload.files.length + " 个 HTML 文件）"}`
         : `已打开 Local HTML Preview（当前工作区暂未扫描到 HTML 文件，可在面板顶部输入路径打开）`;
 
       return {
         content: [{ type: 'text', text: summary }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
+          deferredList: Boolean(payload.directFile),
           files: payload.files,
+          openTabFiles: payload.openTabFiles,
           roots: payload.roots,
           currentFile: payload.currentFile,
           currentPreviewUrl: payload.currentPreviewUrl,
@@ -655,12 +743,12 @@ export async function createPreviewMcpRuntime(
         }
         checkedPaths.add(realKey);
 
-        const matchedBuf = verifyFileContentMatches(absCandidate, targetSize, targetHash);
+        const matchedBuf = await background.run('verifyFileContentMatches', absCandidate, targetSize, targetHash);
         if (!matchedBuf) {
           return null;
         }
 
-        const opened = await openHtmlRecord(absCandidate, candidateRoots, matchedBuf);
+        const opened = await openHtmlRecord(absCandidate, candidateRoots, Buffer.from(matchedBuf.buffer, matchedBuf.byteOffset, matchedBuf.byteLength));
         return {
           content: [{ type: 'text' as const, text: `matched:${absCandidate}` }],
           structuredContent: {
@@ -705,7 +793,7 @@ export async function createPreviewMcpRuntime(
 
       // 第 2 层：扫描已知工作区与历史根目录
       const knownRoots = await getKnownRoots();
-      const scanned = scanHtmlFiles(knownRoots);
+      const scanned = await background.run('scanHtmlFiles', knownRoots);
       const workspaceCandidates = scanned.filter(
         (item) => isSameFilename(item.name, targetName) && item.size === targetSize
       );
@@ -716,7 +804,7 @@ export async function createPreviewMcpRuntime(
 
       // 第 3 层：兜底扫描 Antigravity 对话产物目录（brain）
       if (brainDir) {
-        const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+        const brainCandidates = await background.run('findHtmlCandidatesInBrainDir', brainDir, targetName, targetSize);
         for (const candidate of brainCandidates) {
           const hit = await tryMatchAndOpen(candidate, []);
           if (hit) return hit;
@@ -842,7 +930,7 @@ export async function createPreviewMcpRuntime(
 
       // 第 2 层：扫描已知工作区与历史根目录
       const knownRoots = await getKnownRoots();
-      const scanned = scanHtmlFiles(knownRoots);
+      const scanned = await background.run('scanHtmlFiles', knownRoots);
       const workspaceCandidates = scanned.filter(
         (item) => isSameFilename(item.name, targetName) && (targetSize === undefined || item.size === targetSize)
       );
@@ -853,7 +941,7 @@ export async function createPreviewMcpRuntime(
 
       // 第 3 层：兜底扫描 Antigravity 对话产物目录（brain，支持无 targetSize）
       if (brainDir) {
-        const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+        const brainCandidates = await background.run('findHtmlCandidatesInBrainDir', brainDir, targetName, targetSize);
         for (const candidate of brainCandidates) {
           const hit = await tryOpenByStat(candidate, []);
           if (hit) return hit;
@@ -910,21 +998,27 @@ export async function createPreviewMcpRuntime(
       description: '扫描工作区或自定义目录下的本地 HTML 文件列表',
       inputSchema: z.object({
         customPath: z.string().optional(),
+        listOnly: z.boolean().optional(),
         rememberCustom: z.boolean().optional(),
       }),
       _meta: APP_ONLY_META,
     },
     async (args) => {
+      if (args?.listOnly) {
+        const roots = await collectKnownRoots();
+        const files = await listFiles(roots);
+        return { content: [{ type: 'text' as const, text: '文件列表已更新' }], structuredContent: { files, roots } };
+      }
       const payload = await scanAndBuildPayload({
         customPath: args?.customPath,
         rememberCustom: args?.rememberCustom,
       });
-      scheduleWarmRoots(payload.roots);
       return {
         content: [{ type: 'text', text: `scanned ${payload.files.length} files` }],
         structuredContent: {
           previewOrigin: previewHttp.origin,
           files: payload.files,
+          openTabFiles: payload.openTabFiles,
           roots: payload.roots,
           directFile: payload.directFile,
           currentFile: payload.currentFile,
@@ -1009,7 +1103,7 @@ export async function createPreviewMcpRuntime(
       if (!isPathAllowed(absFile)) {
         throw new Error('安全限制：禁止探测敏感路径');
       }
-      const fp = computePreviewFingerprint(absFile);
+      const fp = await background.run('computePreviewFingerprint', absFile);
       return {
         content: [{ type: 'text', text: fp.fingerprint }],
         structuredContent: { ...fp },
@@ -1029,6 +1123,8 @@ export async function createPreviewMcpRuntime(
         viewportMode: z.enum(['fill', 'desktop', 'mobile']).optional(),
         fitScale: z.boolean().optional(),
         clearRecentFiles: z.boolean().optional(),
+        openTabs: z.array(z.string()).max(32).optional(),
+        activeTab: z.string().optional(),
         findBarPos: z
           .object({
             right: z.number().min(0).max(10000),
@@ -1055,6 +1151,33 @@ export async function createPreviewMcpRuntime(
       }
       if (args?.clearRecentFiles === true) {
         state.recentFiles = [];
+      }
+      if (Array.isArray(args?.openTabs)) {
+        const nextTabs: string[] = [];
+        const seen = new Set<string>();
+        for (const raw of args.openTabs) {
+          const resolved = resolveInputPath(raw);
+          if (!resolved || seen.has(resolved) || !isPathAllowed(resolved) || !isHtmlFilename(resolved)) {
+            continue;
+          }
+          seen.add(resolved);
+          nextTabs.push(resolved);
+          if (nextTabs.length >= MAX_OPEN_TABS) {
+            break;
+          }
+        }
+        state.openTabs = nextTabs;
+      }
+      if (typeof args?.activeTab === 'string') {
+        const trimmed = args.activeTab.trim();
+        if (!trimmed) {
+          state.activeTab = '';
+        } else {
+          const resolved = resolveInputPath(trimmed);
+          if (resolved && isPathAllowed(resolved) && isHtmlFilename(resolved)) {
+            state.activeTab = resolved;
+          }
+        }
       }
       if (args?.findBarPos !== undefined) {
         state.findBarPos = args.findBarPos
@@ -1181,6 +1304,7 @@ export async function createPreviewMcpRuntime(
   );
 
   const close = async (): Promise<void> => {
+    background.close();
     cachedUiHtml = null;
     try {
       await server.close();

@@ -18,6 +18,7 @@ export function parsePngBase64(input: string): Buffer {
     ? trimmed.slice('data:image/png;base64,'.length)
     : trimmed;
 
+  if (base64.length > 4 * Math.ceil(MAX_PNG_BYTES / 3)) throw new Error('批注图片超过 12 MiB 限制');
   if (!base64) {
     throw new Error('批注截帧数据为空');
   }

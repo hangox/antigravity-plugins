@@ -1,5 +1,5 @@
 /**
- * Ego Browser Preview MCP Server (v1.0.0)
+ * Ego Browser Preview MCP Server (v1.3.0)
  * - 通过 stdio 提供 MCP 工具与 ui://ego-browser-preview/app.html MCP App 视图资源
  * - 内置 127.0.0.1 实时流 HTTP 服务（SSE 状态/帧推送 + JPEG 抓帧 + /pip 浮窗页）
  * - 支持一键弹出/关闭 macOS 原生右下角置顶悬浮小窗（ego-pip-helper）
@@ -31,22 +31,14 @@ import { EgoBridge, type EgoBridgeOptions, type EgoMonitorState } from './ego-br
 import { saveAnnotationPng } from './frame-annotation.ts';
 import { PipWindowManager } from './pip-window.ts';
 import { startPreviewHttpServer, type PreviewHttpHandle } from './preview-http.ts';
+import {
+  installProcessLifecycleGuard,
+  isProcessAlive,
+} from '../../../../shared/lifecycle-guard.ts';
 
 const SERVER_NAME = 'ego-browser-preview';
-const SERVER_VERSION = '1.2.1';
+const SERVER_VERSION = '1.3.0';
 const APP_URI = 'ui://ego-browser-preview/app.html';
-
-/** 检查指定 PID 进程是否仍存活 */
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === 'EPERM';
-  }
-}
 
 /** 解析命令行 --data-dir 参数 */
 function parseDataDirArg(argv: string[]): string {
@@ -139,20 +131,11 @@ export async function createEgoPreviewRuntime(
     },
   });
 
-  const handlePipAction = (
-    cmd: 'open' | 'close' | 'toggle',
-    pipUrl: string
-  ): { ok: boolean; error?: string; open: boolean } => {
-    if (cmd === 'open') return pip.open(pipUrl);
-    if (cmd === 'close') return pip.close();
-    return pip.toggle(pipUrl);
-  };
-
   const previewHttp = await startPreviewHttpServer({
     port: options.httpPort ?? 0,
     token: options.httpToken,
     bridge,
-    onPipAction: handlePipAction,
+    onPipAction: pip.action.bind(pip),
   });
 
   const runtimeFilePath = join(dataDir, 'runtime.json');
@@ -296,7 +279,7 @@ export async function createEgoPreviewRuntime(
 
       let pipError = '';
       if (args?.openFloating) {
-        const res = pip.open(previewHttp.pipUrl);
+        const res = await pip.open(previewHttp.pipUrl);
         if (!res.ok) {
           pipError = res.error ?? '弹出悬浮小窗失败';
         }
@@ -371,6 +354,8 @@ export async function createEgoPreviewRuntime(
           'pause',
           'resume',
           'setInterval',
+          'setQuality',
+          'reportClientView',
           'handOff',
           'takeOver',
           'focusEgo',
@@ -387,6 +372,12 @@ export async function createEgoPreviewRuntime(
         spaceName: z.string().optional(),
         tabLabel: z.string().optional(),
         intervalMs: z.number().optional(),
+        quality: z.enum(['auto', 'standard', 'hd', 'ultra']).optional(),
+        clientId: z.string().optional(),
+        surface: z.enum(['pane', 'pip']).optional(),
+        visible: z.boolean().optional(),
+        physicalWidth: z.number().optional(),
+        physicalHeight: z.number().optional(),
         kind: z.enum(['click', 'down', 'move', 'up', 'wheel']).optional(),
         xRatio: z.number().optional(),
         yRatio: z.number().optional(),
@@ -428,6 +419,20 @@ export async function createEgoPreviewRuntime(
           break;
         case 'setInterval':
           if (typeof args.intervalMs === 'number') bridge.setIntervalMs(args.intervalMs);
+          break;
+        case 'setQuality':
+          if (args.quality) bridge.setQualityPreset(args.quality);
+          break;
+        case 'reportClientView':
+          if (args.clientId?.trim()) {
+            bridge.reportClientView({
+              clientId: args.clientId.trim(),
+              surface: args.surface === 'pip' ? 'pip' : 'pane',
+              visible: Boolean(args.visible),
+              physicalWidth: args.physicalWidth,
+              physicalHeight: args.physicalHeight,
+            });
+          }
           break;
         case 'captureNow':
           ok = await bridge.captureNow();
@@ -493,7 +498,7 @@ export async function createEgoPreviewRuntime(
           break;
         }
         case 'openPip': {
-          const res = pip.open(previewHttp.pipUrl);
+          const res = await pip.open(previewHttp.pipUrl);
           ok = res.ok;
           error = res.error ?? '';
           break;
@@ -502,7 +507,7 @@ export async function createEgoPreviewRuntime(
           pip.close();
           break;
         case 'togglePip': {
-          const res = pip.toggle(previewHttp.pipUrl);
+          const res = await pip.toggle(previewHttp.pipUrl);
           ok = res.ok;
           error = res.error ?? '';
           break;
@@ -510,11 +515,13 @@ export async function createEgoPreviewRuntime(
       }
 
       const state = bridge.getState();
-      appendDebugLog(dataDir, {
-        tool: 'ego_control',
-        action: args.action,
-        status: ok ? 'ok' : `error:${error}`,
-      });
+      if (args.action !== 'reportClientView' || !ok) {
+        appendDebugLog(dataDir, {
+          tool: 'ego_control',
+          action: args.action,
+          status: ok ? 'ok' : `error:${error}`,
+        });
+      }
 
       return {
         content: [{ type: 'text', text: ok ? `已执行 ${args.action}` : `执行失败：${error}` }],
@@ -531,7 +538,7 @@ export async function createEgoPreviewRuntime(
       title: '保存画面批注截帧',
       description: '保存叠加标注红点后的画面 PNG 并返回本地路径（仅限 UI 面板调用）',
       inputSchema: z.object({
-        pngBase64: z.string().min(1),
+        pngBase64: z.string().min(1).max(16 * 1024 * 1024 + 64),
       }),
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -562,9 +569,8 @@ export async function createEgoPreviewRuntime(
   const close = async () => {
     clearInterval(runtimeGuardTimer);
     removeRuntimeFile();
-    pip.close();
-    await previewHttp.close();
-    await bridge.destroy();
+    await Promise.allSettled([pip.shutdown(), previewHttp.close(), bridge.destroy()]);
+    await server.close().catch(() => {});
   };
 
   return {
@@ -581,15 +587,15 @@ async function runStdioServer(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const runtime = await createEgoPreviewRuntime({ dataDir });
 
-  const shutdown = async () => {
-    await runtime.close().catch(() => {});
-    process.exit(0);
-  };
-  process.once('SIGINT', () => void shutdown());
-  process.once('SIGTERM', () => void shutdown());
-
   const transport = new StdioServerTransport();
   await runtime.server.connect(transport);
+  installProcessLifecycleGuard({
+    name: '[ego-browser-preview]',
+    transport,
+    watchStdio: true,
+    watchParent: true,
+    onShutdown: () => runtime.close(),
+  });
   console.error(`[ego-browser-preview] MCP server 已启动 (origin=${runtime.previewHttp.origin})`);
 }
 

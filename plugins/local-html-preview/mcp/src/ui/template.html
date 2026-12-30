@@ -437,12 +437,31 @@
       word-break: break-all;
     }
 
+    .file-item-row {
+      display: flex;
+      align-items: stretch;
+      gap: 2px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      padding-right: 2px;
+    }
+
+    .file-item-row:hover {
+      background: var(--lhp-hover);
+    }
+
+    .file-item-row.active {
+      background: var(--lhp-badge-bg);
+      border-color: color-mix(in srgb, var(--lhp-primary) 42%, transparent);
+    }
+
     .file-item {
-      width: 100%;
+      flex: 1;
+      min-width: 0;
       text-align: left;
       padding: 7px 8px;
       border-radius: 7px;
-      border: 1px solid transparent;
+      border: none;
       background: transparent;
       color: var(--lhp-fg);
       cursor: pointer;
@@ -452,13 +471,214 @@
       font-family: inherit;
     }
 
-    .file-item:hover {
-      background: var(--lhp-hover);
+    .file-item-title-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
     }
 
-    .file-item.active {
-      background: var(--lhp-badge-bg);
-      border-color: color-mix(in srgb, var(--lhp-primary) 42%, transparent);
+    .file-item-open-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--lhp-primary);
+      flex-shrink: 0;
+    }
+
+    .file-item-popout {
+      align-self: center;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--lhp-muted);
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+      opacity: 0.45;
+      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+
+    .file-item-row:hover .file-item-popout,
+    .file-item-popout:focus-visible {
+      opacity: 1;
+    }
+
+    .file-item-popout:hover {
+      background: var(--lhp-hover);
+      color: var(--lhp-primary);
+      border-color: color-mix(in srgb, var(--lhp-primary) 35%, transparent);
+    }
+
+    /* 应用内保活多标签栏 */
+    .tab-bar {
+      flex-shrink: 0;
+      height: 32px;
+      display: flex;
+      align-items: stretch;
+      background: var(--lhp-bg);
+      border-bottom: 1px solid var(--lhp-border);
+      z-index: 18;
+    }
+
+    .tab-list {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: stretch;
+      overflow-x: auto;
+      overflow-y: hidden;
+      scrollbar-width: none;
+    }
+
+    .tab-list::-webkit-scrollbar {
+      display: none;
+    }
+
+    .tab-item {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 88px;
+      max-width: 210px;
+      flex: 0 0 auto;
+      padding: 0 6px 0 10px;
+      border: none;
+      border-right: 1px solid var(--lhp-border);
+      background: transparent;
+      color: var(--lhp-muted);
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .tab-item:hover {
+      background: var(--lhp-hover);
+      color: var(--lhp-fg);
+    }
+
+    .tab-item.active {
+      background: var(--lhp-card);
+      color: var(--lhp-fg);
+      font-weight: 600;
+    }
+
+    .tab-item.active::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: var(--lhp-primary);
+    }
+
+    .tab-item.dormant .tab-title {
+      opacity: 0.72;
+    }
+
+    .tab-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .tab-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .tab-sub {
+      font-size: 10px;
+      color: var(--lhp-muted);
+      font-weight: 400;
+      white-space: nowrap;
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+
+    .tab-ann-dot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 15px;
+      height: 15px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: color-mix(in srgb, #f59e0b 24%, transparent);
+      color: #b45309;
+      font-size: 9.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    :root[data-theme="dark"] .tab-ann-dot {
+      color: #fbbf24;
+    }
+
+    .tab-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--lhp-muted);
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+      opacity: 0;
+      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+
+    .tab-item:hover .tab-close,
+    .tab-item.active .tab-close,
+    .tab-close:focus-visible {
+      opacity: 0.85;
+    }
+
+    .tab-close:hover {
+      opacity: 1;
+      background: color-mix(in srgb, var(--lhp-danger) 16%, transparent);
+      color: var(--lhp-danger);
+    }
+
+    .tab-bar-actions {
+      display: flex;
+      align-items: center;
+      padding: 0 4px;
+      border-left: 1px solid var(--lhp-border);
+      background: var(--lhp-bg);
+      flex-shrink: 0;
+    }
+
+    .tab-bar-actions .btn-icon {
+      width: 24px;
+      height: 24px;
+      border-color: transparent;
+      font-size: 15px;
+      font-weight: 400;
+    }
+
+    .context-menu-divider {
+      height: 1px;
+      margin: 2px 4px;
+      background: var(--lhp-border);
     }
 
     .file-item-title {
@@ -530,12 +750,34 @@
     }
 
     .preview-iframe {
+      position: absolute;
+      top: 0;
+      left: 0;
       display: block;
       border: none;
       width: 100%;
       height: 100%;
       background: #ffffff;
       transform-origin: top left;
+    }
+
+    /* 使用 visibility + opacity + pointer-events 保活隐藏 iframe，保留滚动与图表布局 */
+    .preview-iframe.tab-iframe {
+      visibility: hidden;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .preview-iframe.tab-iframe.active {
+      visibility: visible;
+      opacity: 1;
+      pointer-events: auto;
+      z-index: 1;
+    }
+
+    .frame-box.dragging-overlay iframe {
+      pointer-events: none !important;
     }
 
     .source-view {
@@ -1393,12 +1635,21 @@
 
         <button id="copy-path-btn" class="btn" type="button" title="复制当前 HTML 文件绝对路径">复制路径</button>
 
+        <button id="open-host-tab-btn" class="btn" type="button" title="在 Antigravity 右侧打开独立的 HTML 文件标签页（可同时开启多个面板）">独立标签</button>
+
         <button id="open-external-btn" class="btn" type="button" title="在系统默认外部浏览器中打开当前 HTML 文件">浏览器打开</button>
 
         <span class="toolbar-spacer"></span>
         <span id="status-chip" class="status-chip">等待宿主连接...</span>
       </div>
     </header>
+
+    <div id="tab-bar" class="tab-bar hidden" role="tablist" aria-label="已打开的 HTML 标签页">
+      <div id="tab-list" class="tab-list"></div>
+      <div class="tab-bar-actions">
+        <button id="tab-add-btn" class="btn btn-icon" type="button" title="打开更多 HTML 文件（展开列表）">+</button>
+      </div>
+    </div>
 
     <main class="workspace-body">
       <div id="drawer-backdrop" class="drawer-backdrop"></div>
@@ -1551,6 +1802,32 @@
     </button>
     <button id="ctx-pick-image-btn" class="context-menu-item" type="button" role="menuitem">
       <span>标注此图片</span>
+    </button>
+  </div>
+
+  <!-- 标签页右键快捷菜单 -->
+  <div id="tab-context-menu" class="image-context-menu hidden" role="menu" aria-label="标签页操作菜单">
+    <button id="ctx-tab-popout" class="context-menu-item" type="button" role="menuitem">
+      <span>在独立标签页打开</span>
+    </button>
+    <button id="ctx-tab-reload" class="context-menu-item" type="button" role="menuitem">
+      <span>刷新此标签</span>
+    </button>
+    <button id="ctx-tab-copy-path" class="context-menu-item" type="button" role="menuitem">
+      <span>复制文件路径</span>
+    </button>
+    <div class="context-menu-divider" role="separator"></div>
+    <button id="ctx-tab-close" class="context-menu-item" type="button" role="menuitem">
+      <span>关闭标签</span>
+    </button>
+    <button id="ctx-tab-close-others" class="context-menu-item" type="button" role="menuitem">
+      <span>关闭其他标签</span>
+    </button>
+    <button id="ctx-tab-close-right" class="context-menu-item" type="button" role="menuitem">
+      <span>关闭右侧标签</span>
+    </button>
+    <button id="ctx-tab-close-all" class="context-menu-item" type="button" role="menuitem">
+      <span>关闭全部标签</span>
     </button>
   </div>
 

@@ -1,3 +1,4 @@
+import type { PipWindowManager } from './pip-window.ts';
 import { createFrameBuffer } from './ui/frame-buffer.ts';
 /**
  * Ego Browser Preview 本地实时流 HTTP 服务
@@ -8,7 +9,17 @@ import { createFrameBuffer } from './ui/frame-buffer.ts';
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { EgoBridge, EgoFrameMeta, EgoMonitorState } from './ego-bridge.ts';
+import { closeHttpServerGracefully } from '../../../../shared/lifecycle-guard.ts';
+import type {
+  ClientSurface,
+  EgoBridge,
+  EgoFrameMeta,
+  EgoMonitorState,
+  QualityPreset,
+} from './ego-bridge.ts';
+
+const MAX_SSE_CLIENTS = 8;
+const MAX_SSE_BACKPRESSURE_BYTES = 512 * 1024;
 
 export interface PreviewActionPayload {
   action:
@@ -18,6 +29,8 @@ export interface PreviewActionPayload {
     | 'pause'
     | 'resume'
     | 'setInterval'
+    | 'setQuality'
+    | 'reportClientView'
     | 'handOff'
     | 'takeOver'
     | 'focusEgo'
@@ -33,6 +46,12 @@ export interface PreviewActionPayload {
   spaceName?: string;
   tabLabel?: string;
   intervalMs?: number;
+  quality?: QualityPreset;
+  clientId?: string;
+  surface?: ClientSurface;
+  visible?: boolean;
+  physicalWidth?: number;
+  physicalHeight?: number;
   kind?: 'click' | 'down' | 'move' | 'up' | 'wheel';
   xRatio?: number;
   yRatio?: number;
@@ -56,7 +75,7 @@ export interface PreviewHttpOptions {
   port?: number;
   token?: string;
   bridge: EgoBridge;
-  onPipAction: (cmd: 'open' | 'close' | 'toggle', pipUrl: string) => { ok: boolean; error?: string; open: boolean };
+  onPipAction: PipWindowManager['action'];
 }
 
 export interface PreviewHttpHandle {
@@ -81,7 +100,10 @@ function applyCorsHeaders(res: ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Ego-Token');
-  res.setHeader('Access-Control-Expose-Headers', 'X-Frame-Seq, X-Frame-Ts, X-Frame-Width, X-Frame-Height');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Frame-Seq, X-Frame-Ts, X-Frame-Width, X-Frame-Height, X-Frame-Format, X-Image-Width, X-Image-Height'
+  );
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -152,8 +174,8 @@ function renderPipHtml(token: string): string {
     background: #64748b;
   }
   .dot.working {
-    background: #10b981;
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
+    background: #3b82f6;
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.7);
   }
   .dot.waiting_user { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, 0.7); }
   .dot.paused { background: #94a3b8; }
@@ -301,6 +323,7 @@ function renderPipHtml(token: string): string {
   const imgA = document.getElementById('imgA');
   const imgB = document.getElementById('imgB');
 
+  const CLIENT_ID = 'pip-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   const frames = (${createFrameBuffer.toString()})(imgA, imgB,
     seq => '/api/frame?token=' + encodeURIComponent(TOKEN) + '&seq=' + seq,
     () => { emptyState.style.display = 'none'; });
@@ -314,6 +337,60 @@ function renderPipHtml(token: string): string {
   let wheelDx = 0;
   let wheelDy = 0;
   let lastWheelRatio = { x: 0.5, y: 0.5 };
+  let lastFrameLoadAt = 0;
+  let pendingFrameSeq = 0;
+  let frameGateTimer = null;
+  let resizeReportTimer = null;
+
+  function clearFrameGate() {
+    pendingFrameSeq = 0;
+    if (frameGateTimer) {
+      clearTimeout(frameGateTimer);
+      frameGateTimer = null;
+    }
+  }
+
+  // 客户端侧帧率门控：compact 封顶 12 FPS (>=85ms)，expanded 封顶 15 FPS (>=66ms)，并保留尾帧补偿
+  function schedulePipFrameLoad(seq) {
+    if (!hasSpace || !seq) return;
+    const minInterval = expanded ? 66 : 85;
+    const now = Date.now();
+    const elapsed = now - lastFrameLoadAt;
+    if (elapsed >= minInterval) {
+      clearFrameGate();
+      lastFrameLoadAt = now;
+      frames.load(seq);
+      return;
+    }
+    if (seq > pendingFrameSeq) pendingFrameSeq = seq;
+    if (!frameGateTimer) {
+      frameGateTimer = setTimeout(() => {
+        frameGateTimer = null;
+        const nextSeq = pendingFrameSeq;
+        pendingFrameSeq = 0;
+        if (hasSpace && nextSeq) {
+          lastFrameLoadAt = Date.now();
+          frames.load(nextSeq);
+        }
+      }, Math.max(1, minInterval - elapsed));
+    }
+  }
+
+  function reportPipView(visibleOverride, keepalive) {
+    const visible = typeof visibleOverride === 'boolean' ? visibleOverride : !document.hidden;
+    const dpr = window.devicePixelRatio || 1;
+    const box = stage.getBoundingClientRect();
+    const physicalWidth = Math.round((box.width || window.innerWidth || 0) * dpr);
+    const physicalHeight = Math.round((box.height || window.innerHeight || 0) * dpr);
+    sendAction({
+      action: 'reportClientView',
+      clientId: CLIENT_ID,
+      surface: 'pip',
+      visible,
+      physicalWidth,
+      physicalHeight,
+    }, Boolean(keepalive));
+  }
 
   function postNative(msg) {
     try {
@@ -333,6 +410,8 @@ function renderPipHtml(token: string): string {
     dot.className = 'dot ' + (st.status || 'idle');
     if (st.activeSpaceId !== lastSpaceId) {
       lastSpaceId = st.activeSpaceId;
+      clearFrameGate();
+      lastFrameLoadAt = 0;
       frames.reset();
     }
     trackableSpaces = (st.spaces || []).filter(
@@ -366,7 +445,11 @@ function renderPipHtml(token: string): string {
     }
     waitBadge.classList.toggle('show', st.status === 'waiting_user');
     hasSpace = st.activeSpaceId !== null;
-    if (!hasSpace) frames.reset();
+    if (!hasSpace) {
+      clearFrameGate();
+      lastFrameLoadAt = 0;
+      frames.reset();
+    }
     const hasFrame = hasSpace && frames.ready;
     emptyState.style.display = hasFrame ? 'none' : 'block';
     if (st.status === 'working' && st.fps > 0) {
@@ -375,14 +458,15 @@ function renderPipHtml(token: string): string {
     } else {
       fpsPill.classList.remove('show');
     }
-    if (hasSpace) frames.load(st.frameSeq);
+    if (hasSpace && st.frameSeq > 0) schedulePipFrameLoad(st.frameSeq);
   }
 
-  async function sendAction(payload) {
+  async function sendAction(payload, keepalive) {
     await fetch('/api/action?token=' + encodeURIComponent(TOKEN), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Ego-Token': TOKEN },
       body: JSON.stringify(payload),
+      keepalive: Boolean(keepalive),
     }).catch(() => {});
   }
 
@@ -465,6 +549,7 @@ function renderPipHtml(token: string): string {
     expanded = !expanded;
     btnSize.textContent = expanded ? '⤡' : '⤢';
     postNative({ action: 'setSize', mode: expanded ? 'expanded' : 'compact' });
+    setTimeout(() => reportPipView(), 320);
   });
   btnOpacity.addEventListener('click', () => {
     translucent = !translucent;
@@ -477,17 +562,39 @@ function renderPipHtml(token: string): string {
     postNative({ action: 'close' });
   });
 
-  // 启动 SSE 实时订阅
-  const es = new EventSource('/api/events?token=' + encodeURIComponent(TOKEN));
+  // 上报 PiP 可见性与物理渲染尺寸
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      if (resizeReportTimer) clearTimeout(resizeReportTimer);
+      resizeReportTimer = setTimeout(() => {
+        resizeReportTimer = null;
+        reportPipView();
+      }, 300);
+    });
+    ro.observe(stage);
+  }
+  document.addEventListener('visibilitychange', () => reportPipView());
+  window.addEventListener('beforeunload', () => reportPipView(false, true));
+
+  // 启动 SSE 实时订阅（附 clientId 便于断开时服务端立即清理记录）
+  const es = new EventSource(
+    '/api/events?token=' + encodeURIComponent(TOKEN) + '&clientId=' + encodeURIComponent(CLIENT_ID)
+  );
+  es.addEventListener('open', () => reportPipView());
   es.addEventListener('state', (ev) => {
     try { applyState(JSON.parse(ev.data)); } catch {}
   });
   es.addEventListener('frame', (ev) => {
     try {
       const f = JSON.parse(ev.data);
-      if (hasSpace && f && f.seq) frames.load(f.seq);
+      if (f && typeof f.fps === 'number' && f.fps > 0) {
+        fpsPill.textContent = f.fps.toFixed(1) + ' FPS';
+        fpsPill.classList.add('show');
+      }
+      if (hasSpace && f && f.seq) schedulePipFrameLoad(f.seq);
     } catch {}
   });
+  reportPipView();
 })();
 </script>
 </body>
@@ -501,21 +608,42 @@ export async function startPreviewHttpServer(
   const token = options.token?.trim() || randomBytes(18).toString('hex');
   const { bridge, onPipAction } = options;
 
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Map<ServerResponse, () => void>();
   let origin = '';
   let pipUrl = '';
 
+  const dropSseClient = (res: ServerResponse, destroySocket = false) => {
+    const cleanup = sseClients.get(res);
+    cleanup?.();
+    try {
+      if (destroySocket) {
+        res.destroy();
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
+    } catch {
+      // 忽略关闭异常
+    }
+  };
+
   const broadcastEvent = (event: string, data: unknown) => {
+    if (sseClients.size === 0) return;
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
-      if (res.destroyed || res.writableEnded) {
-        sseClients.delete(res);
+    for (const res of Array.from(sseClients.keys())) {
+      if (
+        res.destroyed ||
+        res.writableEnded ||
+        res.writableNeedDrain ||
+        res.writableLength > MAX_SSE_BACKPRESSURE_BYTES
+      ) {
+        // 僵尸/阻塞 SSE 连接立即回收，避免 Socket 写缓冲无限堆积与 subscribers 永不归零
+        dropSseClient(res, true);
         continue;
       }
       try {
         res.write(line);
       } catch {
-        sseClients.delete(res);
+        dropSseClient(res, true);
       }
     }
   };
@@ -556,6 +684,29 @@ export async function startPreviewHttpServer(
         return { ok: true, state: bridge.getState() };
       case 'setInterval':
         if (typeof payload.intervalMs === 'number') bridge.setIntervalMs(payload.intervalMs);
+        return { ok: true, state: bridge.getState() };
+      case 'setQuality':
+        if (
+          payload.quality === 'auto' ||
+          payload.quality === 'standard' ||
+          payload.quality === 'hd' ||
+          payload.quality === 'ultra'
+        ) {
+          bridge.setQualityPreset(payload.quality);
+        }
+        return { ok: true, state: bridge.getState() };
+      case 'reportClientView':
+        if (typeof payload.clientId === 'string' && payload.clientId.trim()) {
+          bridge.reportClientView({
+            clientId: payload.clientId.trim(),
+            surface: payload.surface === 'pip' ? 'pip' : 'pane',
+            visible: Boolean(payload.visible),
+            physicalWidth:
+              typeof payload.physicalWidth === 'number' ? payload.physicalWidth : undefined,
+            physicalHeight:
+              typeof payload.physicalHeight === 'number' ? payload.physicalHeight : undefined,
+          });
+        }
         return { ok: true, state: bridge.getState() };
       case 'captureNow': {
         const ok = await bridge.captureNow();
@@ -610,15 +761,15 @@ export async function startPreviewHttpServer(
         return { ok: res.ok, error: res.error, state: bridge.getState() };
       }
       case 'openPip': {
-        const res = onPipAction('open', pipUrl);
+        const res = await onPipAction('open', pipUrl);
         return { ok: res.ok, error: res.error, state: bridge.getState() };
       }
       case 'closePip': {
-        const res = onPipAction('close', pipUrl);
+        const res = await onPipAction('close', pipUrl);
         return { ok: res.ok, error: res.error, state: bridge.getState() };
       }
       case 'togglePip': {
-        const res = onPipAction('toggle', pipUrl);
+        const res = await onPipAction('toggle', pipUrl);
         return { ok: res.ok, error: res.error, state: bridge.getState() };
       }
       default:
@@ -652,6 +803,11 @@ export async function startPreviewHttpServer(
         return;
       }
 
+      if (req.method === 'GET' && reqUrl.pathname === '/api/ping') {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
       if (req.method === 'GET' && reqUrl.pathname === '/api/state') {
         bridge.touchDemand();
         sendJson(res, 200, bridge.getState());
@@ -669,19 +825,30 @@ export async function startPreviewHttpServer(
         }
         applyCorsHeaders(res);
         res.writeHead(200, {
-          'Content-Type': 'image/jpeg',
+          'Content-Type': latest.meta.format === 'png' ? 'image/png' : 'image/jpeg',
           'Content-Length': String(latest.buffer.byteLength),
           'Cache-Control': 'no-store',
           'X-Frame-Seq': String(latest.meta.seq),
           'X-Frame-Ts': String(latest.meta.ts),
           'X-Frame-Width': String(latest.meta.width),
           'X-Frame-Height': String(latest.meta.height),
+          'X-Frame-Format': latest.meta.format,
+          'X-Image-Width': String(latest.meta.imageWidth),
+          'X-Image-Height': String(latest.meta.imageHeight),
         });
         res.end(latest.buffer);
         return;
       }
 
       if (req.method === 'GET' && reqUrl.pathname === '/api/events') {
+        const clientId = reqUrl.searchParams.get('clientId')?.trim() || undefined;
+        // 限制最大并发 SSE 连接数，自动淘汰最旧僵尸连接防止内存与连接池泄漏
+        while (sseClients.size >= MAX_SSE_CLIENTS) {
+          const oldest = sseClients.keys().next().value;
+          if (!oldest) break;
+          dropSseClient(oldest, true);
+        }
+
         applyCorsHeaders(res);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -689,32 +856,54 @@ export async function startPreviewHttpServer(
           Connection: 'keep-alive',
         });
         res.flushHeaders?.();
-        sseClients.add(res);
-        bridge.addSubscriber();
+
+        let cleaned = false;
+        let heartbeat: ReturnType<typeof setInterval> | null = null;
+        const cleanupClient = () => {
+          if (cleaned) return;
+          cleaned = true;
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+          if (sseClients.delete(res)) {
+            bridge.removeSubscriber(clientId);
+          }
+        };
+
+        sseClients.set(res, cleanupClient);
+        bridge.addSubscriber(clientId);
 
         // 立即下发当前状态
-        res.write(`event: state\ndata: ${JSON.stringify(bridge.getState())}\n\n`);
+        try {
+          res.write(`event: state\ndata: ${JSON.stringify(bridge.getState())}\n\n`);
+        } catch {
+          dropSseClient(res, true);
+          return;
+        }
 
-        const heartbeat = setInterval(() => {
-          if (res.destroyed || res.writableEnded) {
-            clearInterval(heartbeat);
+        heartbeat = setInterval(() => {
+          if (
+            res.destroyed ||
+            res.writableEnded ||
+            res.writableNeedDrain ||
+            res.writableLength > MAX_SSE_BACKPRESSURE_BYTES
+          ) {
+            dropSseClient(res, true);
             return;
           }
           try {
             res.write(': ping\n\n');
           } catch {
-            clearInterval(heartbeat);
+            dropSseClient(res, true);
           }
         }, 15_000);
+        heartbeat.unref?.();
 
-        const cleanupClient = () => {
-          clearInterval(heartbeat);
-          if (sseClients.delete(res)) {
-            bridge.removeSubscriber();
-          }
-        };
         req.once('close', cleanupClient);
         res.once('close', cleanupClient);
+        res.once('finish', cleanupClient);
+        res.once('error', cleanupClient);
         return;
       }
 
@@ -755,15 +944,11 @@ export async function startPreviewHttpServer(
     async close() {
       bridge.off('state', onState);
       bridge.off('frame', onFrame);
-      for (const res of sseClients) {
-        try {
-          res.end();
-        } catch {}
+      for (const res of Array.from(sseClients.keys())) {
+        dropSseClient(res, true);
       }
       sseClients.clear();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
+      await closeHttpServerGracefully(server, { timeoutMs: 1500 });
     },
   };
 }

@@ -35,6 +35,7 @@ interface EgoMonitorState {
   pipOpen: boolean;
   pipSupported: boolean;
   intervalMs: number;
+  qualityPreset?: 'auto' | 'standard' | 'hd' | 'ultra';
   followMode?: 'auto' | 'pinned';
   activeSpaceId: number | null;
   activeSpaceName: string;
@@ -48,6 +49,9 @@ interface EgoMonitorState {
   frameTs: number;
   frameWidth: number;
   frameHeight: number;
+  imageWidth?: number;
+  imageHeight?: number;
+  frameFormat?: 'jpeg' | 'png';
   fps: number;
   lastError: string;
   subscriberCount: number;
@@ -86,6 +90,7 @@ const els = {
   focusBtn: document.getElementById('focusBtn') as HTMLButtonElement,
   annotateBtn: document.getElementById('annotateBtn') as HTMLButtonElement,
   pauseBtn: document.getElementById('pauseBtn') as HTMLButtonElement,
+  qualitySelect: document.getElementById('qualitySelect') as HTMLSelectElement,
   fpsSelect: document.getElementById('fpsSelect') as HTMLSelectElement,
   subbar: document.getElementById('subbar') as HTMLElement,
   tabStrip: document.getElementById('tabStrip') as HTMLElement,
@@ -111,8 +116,6 @@ const els = {
   emptyState: document.getElementById('emptyState') as HTMLElement,
   emptyTitle: document.getElementById('emptyTitle') as HTMLElement,
   emptyDesc: document.getElementById('emptyDesc') as HTMLElement,
-  userSpacesBox: document.getElementById('userSpacesBox') as HTMLElement,
-  userSpacesList: document.getElementById('userSpacesList') as HTMLUListElement,
   emptyPipBtn: document.getElementById('emptyPipBtn') as HTMLButtonElement,
   emptyRefreshBtn: document.getElementById('emptyRefreshBtn') as HTMLButtonElement,
   annoDock: document.getElementById('annoDock') as HTMLElement,
@@ -129,7 +132,8 @@ const els = {
   toast: document.getElementById('toast') as HTMLElement,
 };
 
-const app = new App({ name: 'Ego Browser Preview', version: '1.0.0' }, {});
+const app = new App({ name: 'Ego Browser Preview', version: '1.3.0' }, {});
+const CLIENT_ID = `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 const state = {
   mode: 'mcp' as 'mcp' | 'sidecar',
@@ -186,6 +190,25 @@ const frames = createFrameBuffer(els.imgA, els.imgB, buildFrameUrl, () => {
   els.annotateBtn.disabled = false;
 });
 
+function normalizeFpsOptionValue(intervalMs: number): string {
+  if (intervalMs <= 50) return '42';
+  if (intervalMs <= 95) return '66';
+  if (intervalMs <= 200) return '125';
+  return '333';
+}
+
+function updateFpsStat(m: EgoMonitorState): void {
+  if (m.status !== 'working') {
+    els.fpsStat.textContent = '';
+    return;
+  }
+  const w = m.imageWidth || m.frameWidth;
+  const h = m.imageHeight || m.frameHeight;
+  const dim = w > 0 && h > 0 ? ` · ${w}×${h}` : '';
+  const fmt = m.frameFormat === 'png' ? ' · PNG' : '';
+  els.fpsStat.textContent = `${m.fps.toFixed(1)} FPS${dim}${fmt}`;
+}
+
 /** 渲染顶栏、空间列表、Tab 栏、空状态与提示条 */
 function renderMonitor(m: EgoMonitorState): void {
   const prev = state.monitor;
@@ -204,8 +227,12 @@ function renderMonitor(m: EgoMonitorState): void {
   els.emptyPipBtn.disabled = !m.pipSupported;
   els.emptyPipBtn.textContent = m.pipOpen ? '收回浮窗' : '打开浮窗';
 
-  // 帧率选择同步
-  const targetInterval = String(m.intervalMs);
+  // 画质与帧率选择同步
+  const targetQuality = m.qualityPreset ?? 'auto';
+  if (els.qualitySelect.value !== targetQuality) {
+    els.qualitySelect.value = targetQuality;
+  }
+  const targetInterval = normalizeFpsOptionValue(m.intervalMs);
   if (els.fpsSelect.value !== targetInterval) {
     els.fpsSelect.value = targetInterval;
   }
@@ -214,7 +241,6 @@ function renderMonitor(m: EgoMonitorState): void {
   const trackable = m.spaces.filter(
     (s) => s.ownership === 'agent' || s.ownership === 'agentDelegatedToUser'
   );
-  const userSpaces = m.spaces.filter((s) => s.ownership === 'user');
   els.root.classList.toggle('single', trackable.length === 1 && trackable[0].id === m.activeSpaceId);
   els.autoFollowBtn.classList.toggle('hidden', trackable.length <= 1 || m.followMode !== 'pinned');
   if (prev?.activeSpaceName !== m.activeSpaceName) els.topbar.dataset.space = m.activeSpaceName;
@@ -299,8 +325,7 @@ function renderMonitor(m: EgoMonitorState): void {
       els.urlInput.value = m.url || '';
       els.urlInput.title = `${m.title}\n${m.url}`;
     }
-    const dim = m.frameWidth > 0 && m.frameHeight > 0 ? ` · ${m.frameWidth}×${m.frameHeight}` : '';
-    els.fpsStat.textContent = m.status === 'working' ? `${m.fps.toFixed(1)} FPS${dim}` : '';
+    updateFpsStat(m);
   }
 
   els.waitBanner.classList.toggle('hidden', m.status !== 'waiting_user');
@@ -325,16 +350,6 @@ function renderMonitor(m: EgoMonitorState): void {
       els.emptyDesc.textContent = '任务开始后，画面会自动显示在这里。';
     }
   }
-  if (!showFrame && spacesChanged) {
-    els.userSpacesBox.classList.toggle('hidden', userSpaces.length === 0);
-    els.userSpacesList.innerHTML = '';
-    for (const usp of userSpaces) {
-      const li = document.createElement('li');
-      const titles = (usp.recentTabTitles ?? []).slice(0, 2).join('、');
-      li.textContent = `${usp.name || usp.profileName || `空间 #${usp.id}`}${titles ? ` — ${titles}` : ''}`;
-      els.userSpacesList.appendChild(li);
-    }
-  }
 
   if (hasSpace && m.frameSeq > 0) {
     void loadFrame(m.frameSeq);
@@ -347,8 +362,40 @@ function buildFrameUrl(seq: number): string {
 }
 
 function buildEventsUrl(): string {
-  const qp = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
-  return `${state.streamOrigin}/api/events${qp}`;
+  const params = new URLSearchParams();
+  if (state.token) params.set('token', state.token);
+  params.set('clientId', CLIENT_ID);
+  return `${state.streamOrigin}/api/events?${params.toString()}`;
+}
+
+/** 上报主面板当前可见性与物理像素尺寸（用于 Retina 分桶与多端可见性仲裁） */
+async function reportClientView(visibleOverride?: boolean, keepalive = false): Promise<void> {
+  if (!state.streamOrigin) return;
+  if (state.mode === 'mcp' && !state.token) return;
+  const visible = typeof visibleOverride === 'boolean' ? visibleOverride : !document.hidden;
+  const dpr = window.devicePixelRatio || 1;
+  const box = els.stageWrap.getBoundingClientRect();
+  const physicalWidth = Math.round((box.width || window.innerWidth || 0) * dpr);
+  const physicalHeight = Math.round((box.height || window.innerHeight || 0) * dpr);
+  try {
+    const qp = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+    await fetch(`${state.streamOrigin}/api/action${qp}`, {
+      method: 'POST',
+      headers: buildApiHeaders(),
+      credentials: state.mode === 'sidecar' ? 'same-origin' : 'omit',
+      keepalive,
+      body: JSON.stringify({
+        action: 'reportClientView',
+        clientId: CLIENT_ID,
+        surface: 'pane',
+        visible,
+        physicalWidth,
+        physicalHeight,
+      }),
+    });
+  } catch {
+    // 静默忽略网络波动
+  }
 }
 
 function buildApiHeaders(): Record<string, string> {
@@ -405,6 +452,10 @@ function connectStream(): void {
   const es = new EventSource(url);
   state.eventSource = es;
 
+  es.addEventListener('open', () => {
+    void reportClientView();
+  });
+
   es.addEventListener('state', (ev) => {
     try {
       const m = JSON.parse((ev as MessageEvent).data) as EgoMonitorState;
@@ -416,7 +467,24 @@ function connectStream(): void {
 
   es.addEventListener('frame', (ev) => {
     try {
-      const f = JSON.parse((ev as MessageEvent).data) as { seq?: number };
+      const f = JSON.parse((ev as MessageEvent).data) as {
+        seq?: number;
+        width?: number;
+        height?: number;
+        imageWidth?: number;
+        imageHeight?: number;
+        format?: 'jpeg' | 'png';
+        fps?: number;
+      };
+      if (state.monitor) {
+        if (typeof f.width === 'number' && f.width > 0) state.monitor.frameWidth = f.width;
+        if (typeof f.height === 'number' && f.height > 0) state.monitor.frameHeight = f.height;
+        if (typeof f.imageWidth === 'number' && f.imageWidth > 0) state.monitor.imageWidth = f.imageWidth;
+        if (typeof f.imageHeight === 'number' && f.imageHeight > 0) state.monitor.imageHeight = f.imageHeight;
+        if (f.format === 'png' || f.format === 'jpeg') state.monitor.frameFormat = f.format;
+        if (typeof f.fps === 'number') state.monitor.fps = f.fps;
+        updateFpsStat(state.monitor);
+      }
       if (typeof f?.seq === 'number') {
         void loadFrame(f.seq);
       }
@@ -460,6 +528,8 @@ async function sendControl(payload: {
     | 'pause'
     | 'resume'
     | 'setInterval'
+    | 'setQuality'
+    | 'reportClientView'
     | 'handOff'
     | 'takeOver'
     | 'focusEgo'
@@ -472,6 +542,12 @@ async function sendControl(payload: {
   spaceName?: string;
   tabLabel?: string;
   intervalMs?: number;
+  quality?: 'auto' | 'standard' | 'hd' | 'ultra';
+  clientId?: string;
+  surface?: 'pane' | 'pip';
+  visible?: boolean;
+  physicalWidth?: number;
+  physicalHeight?: number;
 }): Promise<void> {
   if (state.mode === 'sidecar') {
     try {
@@ -832,9 +908,34 @@ els.pauseBtn.addEventListener('click', () => {
   const paused = state.monitor?.paused ?? false;
   void sendControl({ action: paused ? 'resume' : 'pause' });
 });
+els.qualitySelect.addEventListener('change', () => {
+  const val = els.qualitySelect.value;
+  if (val === 'auto' || val === 'standard' || val === 'hd' || val === 'ultra') {
+    void sendControl({ action: 'setQuality', quality: val });
+  }
+});
 els.fpsSelect.addEventListener('change', () => {
   const ms = Number(els.fpsSelect.value);
   if (Number.isFinite(ms)) void sendControl({ action: 'setInterval', intervalMs: ms });
+});
+
+// 监听舞台尺寸变化（300ms 防抖）与页面可见性变化，上报服务端仲裁清晰度与待机策略
+let resizeReportTimer: ReturnType<typeof setTimeout> | null = null;
+if (typeof ResizeObserver === 'function') {
+  const ro = new ResizeObserver(() => {
+    if (resizeReportTimer) clearTimeout(resizeReportTimer);
+    resizeReportTimer = setTimeout(() => {
+      resizeReportTimer = null;
+      void reportClientView();
+    }, 300);
+  });
+  ro.observe(els.stageWrap);
+}
+document.addEventListener('visibilitychange', () => {
+  void reportClientView();
+});
+window.addEventListener('pagehide', () => {
+  void reportClientView(false, true);
 });
 els.annotateBtn.addEventListener('click', () => setAnnotating(!state.annotating));
 els.cancelAnnotateBtn.addEventListener('click', () => setAnnotating(false));

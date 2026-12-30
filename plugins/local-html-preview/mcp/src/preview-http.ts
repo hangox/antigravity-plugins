@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { sendFileStream } from '../../../../shared/send-file-stream.ts';
+import { putRecent } from '../../../../shared/collections.ts';
 /**
  * 本地静态预览 HTTP 服务与状态持久化模块（供 MCP App 内嵌 iframe 加载本地 HTML 及相对资源）
  * - 严格监听 127.0.0.1，依赖允许目录、挂载根目录与内部目录隔离策略保证访问边界
@@ -6,7 +9,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -32,6 +35,7 @@ const execFileAsync = promisify(execFile);
 const BIND_HOST = '127.0.0.1';
 export const MAX_RECENT_ROOTS = 12;
 export const MAX_RECENT_FILES = 20;
+export const MAX_OPEN_TABS = 16;
 
 export type ViewportMode = 'fill' | 'desktop' | 'mobile';
 
@@ -43,6 +47,8 @@ export interface FindBarPosition {
 export interface PersistedState {
   recentRoots: string[];
   recentFiles: string[];
+  openTabs: string[];
+  activeTab: string;
   lastFile: string;
   autoReload: boolean;
   viewportMode: ViewportMode;
@@ -106,6 +112,8 @@ export function createDefaultState(): PersistedState {
   return {
     recentRoots: [],
     recentFiles: [],
+    openTabs: [],
+    activeTab: '',
     lastFile: '',
     autoReload: true,
     viewportMode: 'fill',
@@ -124,6 +132,11 @@ export function loadPersistedState(statePath: string): PersistedState {
       return fallback;
     }
     const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as Partial<PersistedState>;
+    const rawOpenTabs = Array.isArray(parsed.openTabs)
+      ? parsed.openTabs.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
+    const openTabs = [...new Set(rawOpenTabs)].slice(0, MAX_OPEN_TABS);
+    const activeTab = typeof parsed.activeTab === 'string' ? parsed.activeTab : '';
     const loaded: PersistedState = {
       recentRoots: Array.isArray(parsed.recentRoots)
         ? parsed.recentRoots.filter((r): r is string => typeof r === 'string')
@@ -131,6 +144,8 @@ export function loadPersistedState(statePath: string): PersistedState {
       recentFiles: Array.isArray(parsed.recentFiles)
         ? parsed.recentFiles.filter((f): f is string => typeof f === 'string')
         : [],
+      openTabs,
+      activeTab,
       lastFile: typeof parsed.lastFile === 'string' ? parsed.lastFile : '',
       autoReload: typeof parsed.autoReload === 'boolean' ? parsed.autoReload : true,
       viewportMode:
@@ -209,7 +224,7 @@ export class MountRegistry {
       return existing;
     }
     const entry: MountEntry = { mountId, rootPath: absRoot, realRoot };
-    this.#mounts.set(mountId, entry);
+    putRecent(this.#mounts, mountId, entry, 256);
     return entry;
   }
 
@@ -528,7 +543,7 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
   const inlineStore = new InlineHtmlStore();
   let listeningPort = port;
 
-  const handleSiteRequest = (reqUrl: URL, res: ServerResponse): void => {
+  const handleSiteRequest = async (reqUrl: URL, res: ServerResponse): Promise<void> => {
     const resolved = resolveSiteAssetPath(registry, reqUrl.pathname, { allowDirectoryIndex: true });
     if (!resolved.ok) {
       res.writeHead(resolved.status, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -540,7 +555,8 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
       const { realTarget, stat: st, contentType } = resolved;
 
       if (isHtmlFilename(realTarget)) {
-        const rawHtml = readFileSync(realTarget, 'utf-8');
+        const rawHtml = await readFile(realTarget, 'utf-8');
+        if (res.destroyed) return;
         const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -555,15 +571,7 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
         'Content-Length': st.size,
         'Cache-Control': 'no-store',
       });
-      const stream = createReadStream(realTarget);
-      stream.on('error', (err) => {
-        console.error('[local-html-preview] 静态资源流读取异常:', err);
-        if (!res.headersSent) {
-          res.writeHead(500);
-        }
-        res.end();
-      });
-      stream.pipe(res);
+      void sendFileStream(realTarget, res);
     } catch (err) {
       console.error('[local-html-preview] 处理静态资源失败:', err);
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -588,7 +596,7 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     }
 
     if (method === 'GET' && pathname.startsWith('/site/')) {
-      handleSiteRequest(reqUrl, res);
+      void handleSiteRequest(reqUrl, res);
       return;
     }
 
