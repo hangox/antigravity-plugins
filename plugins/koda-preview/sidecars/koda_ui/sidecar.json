@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["dist/server.mjs"],
+  "restart_policy": "always",
+  "display_name": "反重力 Koda 预览",
+  "description": "在 Antigravity 右侧辅助面板实时预览本地 Koda (Flova) 视频工程画面、运镜、字幕/粒子组件、多轨音频与时间线，支持官方协议校验及一键跳转 Flova Koda 桌面端。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "反重力 Koda 预览",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "反重力 Koda 预览"
+      }
+    ]
+  }
+}

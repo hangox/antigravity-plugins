@@ -1,0 +1,6 @@
+# 依赖目录与系统临时文件（注意：保留 mcp/dist/ 与 sidecars/*/dist/ 入库，便于免构建运行）
+mcp/node_modules/
+.DS_Store
+*.log
+.worktrees/
+.tmp/

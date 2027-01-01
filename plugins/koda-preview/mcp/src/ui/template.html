@@ -1,0 +1,1599 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>反重力 Koda 预览</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-subtle: #f8fafc;
+      --bg-hover: #f1f5f9;
+      --bg-stage-wrap: #0b1120;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --accent-text: #1d4ed8;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --warn-border: #fde68a;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --danger-border: #fecaca;
+      --playhead: #ef4444;
+      --radius: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0f172a;
+      --bg-subtle: #111c33;
+      --bg-hover: #1e293b;
+      --bg-stage-wrap: #020617;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --border: #1e293b;
+      --border-strong: #334155;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --accent-soft: #172554;
+      --accent-text: #93c5fd;
+      --warn: #fcd34d;
+      --warn-bg: #451a03;
+      --warn-border: #92400e;
+      --danger: #fca5a5;
+      --danger-bg: #450a0a;
+      --danger-border: #991b1b;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      line-height: 1.4;
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100%;
+      background: var(--bg);
+    }
+
+    /* 顶栏 */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    select, button {
+      font-family: inherit;
+      font-size: 12px;
+    }
+
+    .select-control {
+      height: 28px;
+      max-width: 100%;
+      min-width: 0;
+      flex: 1 1 auto;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text);
+      outline: none;
+      cursor: pointer;
+      text-overflow: ellipsis;
+    }
+    .select-control:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .select-compact {
+      flex: 0 1 130px;
+    }
+
+    .btn {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      white-space: nowrap;
+      transition: background 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .btn-icon {
+      width: 28px;
+      padding: 0;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      font-weight: 500;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #ffffff;
+    }
+    .kp-icon {
+      display: block;
+      flex-shrink: 0;
+    }
+    .btn-icon-slot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .btn-play-icon {
+      width: 34px;
+      height: 28px;
+      padding: 0;
+      border-radius: 7px;
+    }
+    .btn-badge {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent-text);
+      font-weight: 500;
+    }
+    .btn-badge.is-warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+    .btn-badge.is-error {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    /* 工程信息条 */
+    .meta-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 4px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+    .meta-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .meta-chip strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .meta-spacer {
+      flex: 1 1 auto;
+    }
+
+    /* 主预览区（主文档直出舞台，零嵌套 iframe） */
+    .stage-container {
+      position: relative;
+      flex: 1 1 260px;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg-stage-wrap);
+      overflow: hidden;
+      padding: 8px;
+    }
+    .stage-viewport {
+      position: relative;
+      overflow: hidden;
+      background: #000000;
+      border-radius: 4px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      transition: box-shadow 0.14s ease;
+    }
+    .stage-viewport.is-annotating {
+      cursor: crosshair;
+      box-shadow: 0 0 0 2px var(--accent), 0 8px 28px rgba(0, 0, 0, 0.45);
+    }
+    .stage-pin-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 15;
+    }
+    .stage-pin {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      margin: -12px 0 0 -12px;
+      border-radius: 999px;
+      background: var(--playhead);
+      color: #ffffff;
+      border: 2px solid #ffffff;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 20px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-pin.is-highlighted {
+      transform: scale(1.22);
+      box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.65), 0 4px 14px rgba(0, 0, 0, 0.5);
+    }
+    .stage-osd {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 58px;
+      height: 58px;
+      margin: -29px 0 0 -29px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.72);
+      color: #f8fafc;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      z-index: 20;
+      opacity: 0;
+      transform: scale(0.84);
+      backdrop-filter: blur(6px);
+    }
+    .stage-osd.show {
+      animation: koda-osd-pop 0.46s ease-out forwards;
+    }
+    @keyframes koda-osd-pop {
+      0% { opacity: 0; transform: scale(0.82); }
+      20% { opacity: 1; transform: scale(1); }
+      72% { opacity: 0.92; transform: scale(1.02); }
+      100% { opacity: 0; transform: scale(1.12); }
+    }
+
+    /* 舞台悬浮极简图标条 */
+    .stage-hover-bar {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      z-index: 25;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.76);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      transform: translateY(-4px);
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.16s ease;
+    }
+    .stage-hover-bar.visible {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .stage-hover-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: #f1f5f9;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s, color 0.12s;
+    }
+    .stage-hover-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+    }
+    .stage-hover-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .stage-hover-btn.is-active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    /* 批注模式提示条 */
+    .stage-annotate-banner {
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 24;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px 5px 12px;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.94);
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 500;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.35);
+      white-space: nowrap;
+      max-width: calc(100% - 140px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .stage-annotate-banner.show {
+      display: inline-flex;
+    }
+    .stage-annotate-close {
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      border: 0;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.22);
+      color: #ffffff;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .stage-annotate-close:hover {
+      background: rgba(255, 255, 255, 0.35);
+    }
+    #koda-stage-canvas {
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+      background: #000000;
+      transform-origin: 0 0;
+      pointer-events: none;
+    }
+    #koda-stage-canvas .koda-track-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+    }
+    #koda-stage-canvas .clip {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #koda-stage-canvas video.clip,
+    #koda-stage-canvas img.clip {
+      object-fit: cover;
+      display: block;
+    }
+    #koda-stage-canvas .koda-slot-hidden {
+      visibility: hidden !important;
+      opacity: 0 !important;
+      pointer-events: none !important;
+    }
+    #koda-stage-canvas .koda-comp-frame {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: transparent;
+      pointer-events: none;
+    }
+    #koda-stage-canvas .koda-particle-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      pointer-events: none;
+    }
+
+    /* 原生高精度字幕层（1:1 复刻 flova-caption） */
+    #koda-stage-canvas .koda-caption-layer {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      justify-content: center;
+      align-items: flex-end;
+      font-family: "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+      pointer-events: none;
+    }
+    #koda-stage-canvas .koda-caption-layer[data-position="top"] {
+      align-items: flex-start;
+    }
+    #koda-stage-canvas .koda-caption-layer[data-position="center"] {
+      align-items: center;
+    }
+    #koda-stage-canvas .koda-caption-box {
+      padding: 0.25em 0.6em;
+      max-width: 84%;
+      text-align: center;
+      color: #ffffff;
+      line-height: 1.35;
+      font-weight: 600;
+      text-shadow: 0 0 0.12em rgba(0, 0, 0, 0.9), 0 0.06em 0.18em rgba(0, 0, 0, 0.8);
+      border-radius: 0.2em;
+      white-space: pre-wrap;
+    }
+    #koda-stage-canvas .koda-caption-layer[data-position="free"] .koda-caption-box {
+      position: absolute;
+      margin: 0 !important;
+      width: max-content;
+      max-width: 92%;
+      translate: -50% -50%;
+    }
+    #koda-stage-canvas .koda-caption-layer[data-position="free"][data-origin="top-left"] .koda-caption-box {
+      translate: none;
+    }
+    @keyframes koda-cap-fade { from { opacity: 0; } }
+    @keyframes koda-cap-pop { 0% { opacity: 0; transform: scale(0.85); } 70% { opacity: 1; transform: scale(1.04); } }
+    @keyframes koda-cap-slide { from { opacity: 0; transform: translateY(0.6em); } }
+
+    .stage-overlay-pill {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 20;
+      max-width: calc(100% - 136px);
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    }
+    .stage-overlay-pill.show {
+      display: inline-flex;
+    }
+
+    .stage-error-banner {
+      position: absolute;
+      inset: auto 16px 16px 16px;
+      z-index: 22;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--danger-border);
+      background: var(--danger-bg);
+      color: var(--danger);
+      font-size: 11px;
+      font-family: var(--font-mono);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      word-break: break-all;
+    }
+    .stage-error-banner.show {
+      display: flex;
+    }
+
+    .stage-empty {
+      color: #cbd5e1;
+      text-align: center;
+      padding: 20px;
+      max-width: 360px;
+    }
+    .stage-empty h3 {
+      margin: 0 0 6px;
+      font-size: 14px;
+      color: #f8fafc;
+    }
+    .stage-empty p {
+      margin: 0;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    /* 播放控制条 */
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .timecode {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      padding: 0 4px;
+      white-space: nowrap;
+    }
+    .timecode .muted {
+      color: var(--text-muted);
+    }
+    .volume-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .volume-slider {
+      width: 64px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .speed-select {
+      height: 26px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    /* 时间线可拖拽高度分割条 */
+    .timeline-resizer {
+      height: 6px;
+      flex-shrink: 0;
+      background: var(--bg);
+      border-top: 1px solid var(--border);
+      cursor: row-resize;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+    }
+    .timeline-resizer::before {
+      content: "";
+      width: 36px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--border-strong);
+      transition: background 0.12s;
+    }
+    .timeline-resizer:hover::before,
+    .timeline-resizer.is-dragging::before {
+      background: var(--accent);
+    }
+    .timeline-resizer.collapsed {
+      display: none;
+    }
+
+    /* 时间线区域 */
+    .timeline-shell {
+      display: flex;
+      flex-direction: column;
+      height: 250px;
+      min-height: 120px;
+      max-height: 62vh;
+      background: var(--bg-subtle);
+      flex-shrink: 0;
+    }
+    .timeline-shell.collapsed {
+      display: none;
+    }
+    .timeline-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 11px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      flex-wrap: nowrap;
+      overflow: hidden;
+    }
+    .clip-inspector {
+      min-width: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .clip-inspector strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .inspector-sep {
+      color: var(--text-muted);
+      margin: 0 2px;
+    }
+    .inspector-clear {
+      border: 0;
+      background: var(--bg-hover);
+      color: var(--text-secondary);
+      border-radius: 4px;
+      width: 16px;
+      height: 16px;
+      line-height: 15px;
+      text-align: center;
+      cursor: pointer;
+      padding: 0;
+      margin-left: 4px;
+      flex-shrink: 0;
+    }
+    .inspector-clear:hover {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .tl-toolbar-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .tl-tool-btn {
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+    }
+    .tl-tool-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .tl-tool-btn.is-icon {
+      width: 22px;
+      padding: 0;
+    }
+    .tl-tool-btn.is-active-toggle {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-text);
+      font-weight: 500;
+    }
+    .tl-zoom-label {
+      min-width: 34px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text);
+    }
+
+    .timeline-scroll {
+      position: relative;
+      flex: 1 1 auto;
+      overflow-x: auto;
+      overflow-y: auto;
+      background: var(--bg-subtle);
+    }
+    .timeline-inner {
+      position: relative;
+      min-width: 100%;
+      overflow-x: clip;
+    }
+    .timeline-row {
+      display: flex;
+      align-items: stretch;
+      border-bottom: 1px solid var(--border);
+      height: 26px;
+    }
+    .timeline-row.is-track-hidden .track-lane {
+      opacity: 0.35;
+    }
+    .timeline-row.is-track-muted .track-lane .tl-clip.kind-audio,
+    .timeline-row.is-track-muted .track-lane .tl-clip.kind-voice,
+    .timeline-row.is-track-muted .track-lane .tl-clip.kind-bgm {
+      opacity: 0.38;
+    }
+    .timeline-row.ruler-row {
+      height: 24px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border-strong);
+    }
+    .track-header {
+      position: sticky;
+      left: 0;
+      z-index: 25;
+      width: 112px;
+      min-width: 112px;
+      max-width: 112px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 3px;
+      padding: 0 6px;
+      background: var(--bg);
+      border-right: 1px solid var(--border-strong);
+      font-size: 11px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .track-header.corner-header {
+      z-index: 45;
+      background: var(--bg);
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+    .track-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1 1 auto;
+    }
+    .track-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .track-lock {
+      font-size: 9px;
+      opacity: 0.7;
+      margin-right: 1px;
+    }
+    .track-btn {
+      width: 18px;
+      height: 18px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0;
+      font-size: 10px;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .track-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text);
+    }
+    .track-btn.is-off {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-muted);
+      opacity: 0.75;
+    }
+    .track-btn.is-muted {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+    .track-lane {
+      position: relative;
+      flex: 0 0 auto;
+      min-width: 0;
+      background: var(--bg-subtle);
+      cursor: pointer;
+    }
+    .ruler-lane {
+      cursor: ew-resize;
+      background: var(--bg);
+      overflow: hidden;
+      touch-action: none;
+    }
+    .ruler-tick {
+      position: absolute;
+      bottom: 0;
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    .ruler-tick.major {
+      top: 0;
+      border-left: 1px solid var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--text-muted);
+      padding-left: 3px;
+      line-height: 15px;
+    }
+    .ruler-tick.major.align-right {
+      border-left: 0;
+      border-right: 1px solid var(--border-strong);
+      padding-left: 0;
+      padding-right: 3px;
+      transform: translateX(-100%);
+    }
+    .ruler-tick.minor {
+      height: 6px;
+      border-left: 1px solid var(--border);
+    }
+    .tl-clip {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      border-radius: 4px;
+      padding: 0 5px;
+      font-size: 10px;
+      line-height: 18px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      border: 1px solid rgba(15, 23, 42, 0.14);
+      color: #0f172a;
+      background: #dbeafe;
+      transition: filter 0.08s;
+    }
+    .tl-clip:hover {
+      filter: brightness(0.95);
+    }
+    .tl-clip.is-narrow {
+      padding: 0;
+      border-radius: 3px;
+    }
+    .tl-clip.kind-video { background: #2563eb; color: #ffffff; border-color: #1d4ed8; }
+    .tl-clip.kind-image { background: #bfdbfe; color: #1e3a8a; border-color: #93c5fd; }
+    .tl-clip.kind-component { background: #eff6ff; color: #1d4ed8; border-color: #93c5fd; }
+    .tl-clip.kind-audio { background: #e2e8f0; color: #1e293b; border-color: #cbd5e1; }
+    .tl-clip.kind-voice { background: #fed7aa; color: #7c2d12; border-color: #fdba74; }
+    .tl-clip.kind-bgm { background: #e0e7ff; color: #312e81; border-color: #a5b4fc; }
+    .tl-clip.has-native {
+      box-shadow: inset 0 -2px 0 #d97706;
+    }
+    .tl-clip.is-active {
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.65), 0 0 0 1px var(--accent);
+      z-index: 2;
+    }
+    .tl-clip.is-selected {
+      outline: 2px solid var(--accent);
+      outline-offset: -1px;
+      z-index: 5;
+    }
+    .tl-clip.is-disabled {
+      opacity: 0.38;
+      border-style: dashed;
+    }
+    .tl-clip.is-flash {
+      animation: koda-clip-flash 0.9s ease-out;
+      z-index: 8;
+    }
+    @keyframes koda-clip-flash {
+      0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.85); }
+      45% { box-shadow: 0 0 0 5px rgba(37, 99, 235, 0.45); }
+      100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+    }
+
+    /* 标尺批注标记层 */
+    .ruler-marker-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 26;
+    }
+    .tl-marker-pin {
+      position: absolute;
+      bottom: 1px;
+      width: 10px;
+      height: 10px;
+      margin-left: -5px;
+      padding: 0;
+      border: 1.5px solid #ffffff;
+      border-radius: 2px;
+      background: var(--accent);
+      transform: rotate(45deg);
+      cursor: pointer;
+      pointer-events: auto;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
+      transition: transform 0.12s, background 0.12s;
+    }
+    .tl-marker-pin:hover {
+      transform: rotate(45deg) scale(1.25);
+      background: var(--accent-hover);
+    }
+
+    /* 底部批注 Dock */
+    .anno-dock {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--accent-soft);
+      flex-shrink: 0;
+      min-height: 34px;
+    }
+    .anno-dock.show {
+      display: flex;
+    }
+    .anno-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .anno-chips::-webkit-scrollbar {
+      display: none;
+    }
+    .anno-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 11px;
+      white-space: nowrap;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .anno-chip:hover {
+      border-color: var(--accent);
+      background: var(--bg-hover);
+    }
+    .anno-chip-idx {
+      color: var(--accent-text);
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .anno-chip-tc {
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 10px;
+    }
+    .anno-chip-rm {
+      width: 15px;
+      height: 15px;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .anno-chip-rm:hover {
+      background: var(--danger-bg);
+      color: var(--danger);
+    }
+    .anno-dock-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .anno-dock-btn {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11px;
+    }
+
+    /* 画面右键上下文菜单 */
+    .stage-context-menu {
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 70;
+      min-width: 224px;
+      max-width: 290px;
+      padding: 5px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+      display: none;
+      flex-direction: column;
+      gap: 1px;
+    }
+    html[data-theme="dark"] .stage-context-menu {
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    }
+    .stage-context-menu.open {
+      display: flex;
+    }
+    .ctx-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 6px 8px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.08s, color 0.08s;
+    }
+    .ctx-item:hover:not(:disabled) {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .ctx-item:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    .ctx-item-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ctx-item-hint {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      max-width: 96px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ctx-sep {
+      height: 1px;
+      margin: 4px 6px;
+      background: var(--border);
+    }
+
+    /* 批注弹窗 */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: rgba(15, 23, 42, 0.48);
+      backdrop-filter: blur(2px);
+    }
+    .modal-backdrop.open {
+      display: flex;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 460px;
+      max-height: calc(100vh - 32px);
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      box-shadow: 0 18px 48px rgba(15, 23, 42, 0.35);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .modal-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+    }
+    .anno-preview-wrap {
+      width: 100%;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #000000;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .anno-preview-img {
+      display: block;
+      width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+    }
+    .anno-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-size: 11px;
+    }
+    .anno-meta strong {
+      color: var(--text);
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .anno-meta-wide {
+      flex: 1 1 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .anno-textarea {
+      width: 100%;
+      min-height: 76px;
+      resize: vertical;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      line-height: 1.5;
+      outline: none;
+    }
+    .anno-textarea:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+      background: var(--bg);
+    }
+    .modal-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-subtle);
+    }
+    .modal-shortcut-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    html[data-theme="dark"] .tl-clip.kind-image { background: #1e3a8a; color: #dbeafe; border-color: #3b82f6; }
+    html[data-theme="dark"] .tl-clip.kind-component { background: #172554; color: #bfdbfe; border-color: #2563eb; }
+    html[data-theme="dark"] .tl-clip.kind-audio { background: #334155; color: #e2e8f0; border-color: #475569; }
+    html[data-theme="dark"] .tl-clip.kind-voice { background: #7c2d12; color: #ffedd5; border-color: #c2410c; }
+    html[data-theme="dark"] .tl-clip.kind-bgm { background: #312e81; color: #e0e7ff; border-color: #6366f1; }
+
+    /* 分层播放头与悬停预览线（红线永远位于 track-header 下层，三角手柄随标尺吸顶） */
+    .timeline-lanes-overlay {
+      position: absolute;
+      top: 24px;
+      bottom: 0;
+      pointer-events: none;
+      z-index: 15;
+    }
+    .playhead-head {
+      position: absolute;
+      top: 0;
+      left: -5px;
+      width: 0;
+      height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-top: 8px solid var(--playhead);
+      pointer-events: none;
+      z-index: 28;
+      will-change: transform;
+    }
+    .playhead-head::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: -1px;
+      width: 2px;
+      height: 16px;
+      background: var(--playhead);
+    }
+    .playhead-stem {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: -1px;
+      width: 2px;
+      background: var(--playhead);
+      pointer-events: none;
+      will-change: transform;
+    }
+    .hover-line {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 1px;
+      background: var(--accent);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .hover-line.show {
+      opacity: 0.45;
+    }
+    .hover-badge {
+      position: absolute;
+      top: 2px;
+      left: 4px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: var(--accent);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      line-height: 12px;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 27;
+      white-space: nowrap;
+    }
+    .hover-badge.show {
+      opacity: 0.92;
+    }
+
+    /* 校验抽屉 */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      z-index: 40;
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .drawer-backdrop.open {
+      display: flex;
+    }
+    .drawer {
+      width: 100%;
+      max-height: 75vh;
+      background: var(--bg);
+      border-top: 1px solid var(--border-strong);
+      border-radius: 10px 10px 0 0;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.2);
+    }
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .drawer-body {
+      padding: 10px 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .diag-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--bg-subtle);
+    }
+    .diag-card h4 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .diag-list {
+      margin: 0;
+      padding-left: 16px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .diag-ok { color: var(--accent-text); font-weight: 500; }
+    .diag-warn { color: var(--warn); font-weight: 500; }
+    .diag-err { color: var(--danger); font-weight: 500; }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%) translateY(12px);
+      background: #0f172a;
+      color: #f8fafc;
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s, transform 0.18s;
+      z-index: 60;
+      max-width: 90vw;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <select id="project-select" class="select-control" title="切换 Koda 工程">
+          <option value="">正在扫描工程…</option>
+        </select>
+        <select id="timeline-select" class="select-control select-compact" title="切换时间线" style="display:none;"></select>
+        <button id="btn-refresh" class="btn btn-icon" data-icon="refresh" data-icon-size="14" title="重新扫描与刷新" aria-label="重新扫描与刷新"></button>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-validate" class="btn btn-badge" title="查看素材核验与官方 flova-cli 校验" aria-label="校验工程">
+          <span id="validate-icon" class="btn-icon-slot" data-icon="shieldCheck" data-icon-size="13"></span>
+          <span id="validate-label">校验</span>
+        </button>
+        <button id="btn-finder" class="btn btn-icon" data-icon="folder" data-icon-size="14" title="在 Finder 中打开工程目录" aria-label="在 Finder 中打开工程目录"></button>
+        <button id="btn-open-koda" class="btn btn-primary" title="唤起 Flova Koda 桌面端打开正式工程" aria-label="在 Koda 中打开">
+          <span class="btn-icon-slot" data-icon="externalLink" data-icon-size="13"></span>
+          <span>打开 Koda</span>
+        </button>
+        <button id="btn-theme" class="btn btn-icon" data-icon="moon" data-icon-size="14" title="切换亮色 / 暗色主题" aria-label="切换主题"></button>
+      </div>
+    </header>
+
+    <div id="meta-strip" class="meta-strip">
+      <span class="meta-chip">等待加载工程…</span>
+    </div>
+
+    <main id="stage-container" class="stage-container">
+      <div id="stage-viewport" class="stage-viewport" style="display:none;">
+        <div id="koda-stage-canvas"></div>
+        <div id="stage-pin-overlay" class="stage-pin-overlay"></div>
+        <div id="stage-osd" class="stage-osd" aria-hidden="true"></div>
+      </div>
+      <div id="stage-hover-bar" class="stage-hover-bar" aria-label="画面快捷操作">
+        <button id="btn-stage-annotate" type="button" class="stage-hover-btn" data-icon="pin" data-icon-size="14" title="打点批注 (C / Alt+点击)" aria-label="打点批注"></button>
+        <button id="btn-stage-snapshot" type="button" class="stage-hover-btn" data-icon="camera" data-icon-size="14" title="合成截帧 PNG（复制并保存）" aria-label="合成截帧"></button>
+        <button id="btn-stage-immersive" type="button" class="stage-hover-btn" data-icon="maximize" data-icon-size="14" title="大画布沉浸模式（双击画面）" aria-label="大画布沉浸模式"></button>
+      </div>
+      <div id="annotate-banner" class="stage-annotate-banner" role="status">
+        <span class="btn-icon-slot" data-icon="pin" data-icon-size="12"></span>
+        <span>点击画面任意位置打点批注 · Esc 退出</span>
+        <button id="btn-exit-annotate" type="button" class="stage-annotate-close" data-icon="close" data-icon-size="11" title="退出批注模式" aria-label="退出批注模式"></button>
+      </div>
+      <button id="native-fx-pill" class="stage-overlay-pill" type="button" title="点击在 Flova Koda 桌面端查看完整渲染">
+        <span class="btn-icon-slot" data-icon="alertTriangle" data-icon-size="13"></span>
+        <span>当前片段含 Koda 原生特效/组件 · 去 Koda 查看完整渲染</span>
+      </button>
+      <div id="stage-error-banner" class="stage-error-banner" role="alert">
+        <span id="stage-error-text"></span>
+        <button id="btn-dismiss-stage-err" class="btn btn-icon" style="height:22px;width:22px;" data-icon="close" data-icon-size="12" title="关闭" aria-label="关闭"></button>
+      </div>
+      <div id="stage-empty" class="stage-empty">
+        <h3>反重力 Koda 预览</h3>
+        <p>正在探测本地 Flova Koda 工程目录…</p>
+      </div>
+    </main>
+
+    <div class="controls-bar">
+      <button id="btn-prev-cut" class="btn btn-icon" data-icon="prevCut" data-icon-size="13" title="上一镜 ([)" aria-label="上一镜"></button>
+      <button id="btn-prev-frame" class="btn btn-icon" data-icon="prevFrame" data-icon-size="14" title="上一帧 (←)" aria-label="上一帧"></button>
+      <button id="btn-play" class="btn btn-primary btn-play-icon" data-icon="play" data-icon-size="14" title="播放 (Space)" aria-label="播放"></button>
+      <button id="btn-next-frame" class="btn btn-icon" data-icon="nextFrame" data-icon-size="14" title="下一帧 (→)" aria-label="下一帧"></button>
+      <button id="btn-next-cut" class="btn btn-icon" data-icon="nextCut" data-icon-size="13" title="下一镜 (])" aria-label="下一镜"></button>
+      <span id="timecode" class="timecode">00:00:00 <span class="muted">/ 00:00:00</span></span>
+      <div class="meta-spacer"></div>
+      <select id="speed-select" class="speed-select" title="播放倍速">
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="1.5">1.5×</option>
+        <option value="2">2×</option>
+      </select>
+      <div class="volume-group">
+        <button id="btn-mute" class="btn btn-icon" data-icon="volumeOn" data-icon-size="14" title="静音" aria-label="静音"></button>
+        <input id="volume-slider" class="volume-slider" type="range" min="0" max="1" step="0.05" value="1" title="主音量" aria-label="主音量">
+      </div>
+      <button id="btn-toggle-tl" class="btn btn-icon" data-icon="panelBottomClose" data-icon-size="14" title="收起时间线" aria-label="收起时间线"></button>
+    </div>
+
+    <div id="anno-dock" class="anno-dock" aria-label="画面批注列表">
+      <div id="anno-chips" class="anno-chips"></div>
+      <div class="anno-dock-actions">
+        <button id="btn-anno-copy" type="button" class="btn anno-dock-btn" title="复制全部批注 Markdown">
+          <span class="btn-icon-slot" data-icon="copy" data-icon-size="12"></span>
+          <span>复制反馈</span>
+        </button>
+        <button id="btn-anno-send" type="button" class="btn btn-primary anno-dock-btn" style="display:none;" title="发送批注到当前对话">
+          <span class="btn-icon-slot" data-icon="send" data-icon-size="12"></span>
+          <span>发送</span>
+        </button>
+        <button id="btn-anno-clear" type="button" class="btn btn-icon anno-dock-btn" style="width:24px;padding:0;" data-icon="trash" data-icon-size="12" title="清空当前时间线批注" aria-label="清空批注"></button>
+      </div>
+    </div>
+
+    <div id="timeline-resizer" class="timeline-resizer" title="拖拽调整时间线高度"></div>
+    <section id="timeline-shell" class="timeline-shell">
+      <div class="timeline-toolbar">
+        <span id="clip-inspector" class="clip-inspector">点击时间线任意片段可快速跳转并查看详情</span>
+        <div class="tl-toolbar-actions">
+          <button id="btn-tl-follow" type="button" class="tl-tool-btn is-icon is-active-toggle" data-icon="magnet" data-icon-size="12" title="播放时自动跟随播放头" aria-label="播放时自动跟随播放头"></button>
+          <button id="btn-tl-locate" type="button" class="tl-tool-btn is-icon" data-icon="crosshair" data-icon-size="12" title="定位到播放头" aria-label="定位到播放头"></button>
+          <button id="btn-tl-zoom-out" type="button" class="tl-tool-btn is-icon" data-icon="zoomOut" data-icon-size="12" title="缩小时间线 (-)" aria-label="缩小时间线"></button>
+          <span id="tl-zoom-label" class="tl-zoom-label">适配</span>
+          <button id="btn-tl-zoom-in" type="button" class="tl-tool-btn is-icon" data-icon="zoomIn" data-icon-size="12" title="放大时间线 (=)" aria-label="放大时间线"></button>
+          <button id="btn-tl-fit" type="button" class="tl-tool-btn is-icon is-active-toggle" data-icon="maximizeH" data-icon-size="12" title="适配全片 (0)" aria-label="适配全片"></button>
+        </div>
+      </div>
+      <div id="timeline-scroll" class="timeline-scroll">
+        <div id="timeline-inner" class="timeline-inner"></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="diag-backdrop" class="drawer-backdrop" role="dialog" aria-modal="true">
+    <div class="drawer">
+      <div class="drawer-header">
+        <span>工程体检与官方协议校验</span>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-run-validate" class="btn btn-primary">运行 flova-cli 校验</button>
+          <button id="btn-close-diag" class="btn btn-icon" data-icon="close" data-icon-size="14" title="关闭" aria-label="关闭"></button>
+        </div>
+      </div>
+      <div id="diag-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <div id="stage-context-menu" class="stage-context-menu" role="menu">
+    <button type="button" class="ctx-item" data-ctx-action="toggle-play">
+      <span class="btn-icon-slot" id="ctx-play-icon" data-icon="play" data-icon-size="13"></span>
+      <span class="ctx-item-label" id="ctx-play-label">播放</span>
+      <span class="ctx-item-hint">Space</span>
+    </button>
+    <button type="button" class="ctx-item" data-ctx-action="annotate-here">
+      <span class="btn-icon-slot" data-icon="pin" data-icon-size="13"></span>
+      <span class="ctx-item-label">在此处添加批注</span>
+      <span class="ctx-item-hint">Alt+点击</span>
+    </button>
+    <div class="ctx-sep"></div>
+    <button type="button" class="ctx-item" data-ctx-action="focus-visual" id="ctx-focus-visual">
+      <span class="btn-icon-slot" data-icon="film" data-icon-size="13"></span>
+      <span class="ctx-item-label">定位当前画面片段</span>
+      <span class="ctx-item-hint" id="ctx-visual-hint">无</span>
+    </button>
+    <button type="button" class="ctx-item" data-ctx-action="focus-caption" id="ctx-focus-caption">
+      <span class="btn-icon-slot" data-icon="captions" data-icon-size="13"></span>
+      <span class="ctx-item-label">定位当前字幕片段</span>
+      <span class="ctx-item-hint" id="ctx-caption-hint">无</span>
+    </button>
+    <button type="button" class="ctx-item" data-ctx-action="jump-clip-start" id="ctx-jump-start">
+      <span class="btn-icon-slot" data-icon="skipBack" data-icon-size="13"></span>
+      <span class="ctx-item-label">跳到当前片段起点</span>
+      <span class="ctx-item-hint" id="ctx-start-hint"></span>
+    </button>
+    <button type="button" class="ctx-item" data-ctx-action="jump-clip-end" id="ctx-jump-end">
+      <span class="btn-icon-slot" data-icon="skipForward" data-icon-size="13"></span>
+      <span class="ctx-item-label">跳到当前片段终点</span>
+      <span class="ctx-item-hint" id="ctx-end-hint"></span>
+    </button>
+    <div class="ctx-sep"></div>
+    <button type="button" class="ctx-item" data-ctx-action="copy-context">
+      <span class="btn-icon-slot" data-icon="copy" data-icon-size="13"></span>
+      <span class="ctx-item-label">复制当前帧上下文</span>
+    </button>
+    <button type="button" class="ctx-item" data-ctx-action="snapshot">
+      <span class="btn-icon-slot" data-icon="camera" data-icon-size="13"></span>
+      <span class="ctx-item-label">复制并保存当前合成帧</span>
+    </button>
+    <div class="ctx-sep"></div>
+    <button type="button" class="ctx-item" data-ctx-action="open-koda">
+      <span class="btn-icon-slot" data-icon="externalLink" data-icon-size="13"></span>
+      <span class="ctx-item-label">在 Flova Koda 中打开</span>
+    </button>
+  </div>
+
+  <div id="anno-modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="anno-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span id="anno-modal-title">添加画面批注</span>
+        <button id="btn-anno-close" type="button" class="btn btn-icon" data-icon="close" data-icon-size="14" title="关闭" aria-label="关闭"></button>
+      </div>
+      <div class="modal-body">
+        <div class="anno-preview-wrap">
+          <img id="anno-preview-img" class="anno-preview-img" alt="当前帧截帧预览">
+        </div>
+        <div id="anno-meta" class="anno-meta"></div>
+        <textarea id="anno-input" class="anno-textarea" placeholder="描述这处画面需要修改什么，例如：字幕太靠下、人物边缘有噪点、运镜速度偏快…"></textarea>
+      </div>
+      <div class="modal-footer">
+        <span class="modal-shortcut-hint">⌘/Ctrl + Enter 保存</span>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-anno-cancel" type="button" class="btn">取消</button>
+          <button id="btn-anno-save" type="button" class="btn btn-primary">保存批注</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <!-- __KP_APP_SCRIPT__ -->
+</body>
+</html>

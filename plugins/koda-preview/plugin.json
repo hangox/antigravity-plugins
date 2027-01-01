@@ -1,0 +1,18 @@
+{
+  "name": "koda-preview",
+  "displayName": "反重力 Koda 预览",
+  "version": "1.0.0",
+  "description": "在 Antigravity 右侧辅助面板实时预览本地 Koda (Flova) 视频工程（主画面、CSS 运镜、字幕与粒子组件、多轨音频混音与时间线），支持官方协议校验及一键跳转 Flova Koda 桌面端打开工程。",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "homepage": "https://github.com/hangox/antigravity-plugins",
+  "repository": "https://github.com/hangox/antigravity-plugins",
+  "suggestedPrompts": [
+    "在反重力 Koda 预览面板打开最新的 Flova 视频工程",
+    "预览 022-磁暴冻雨冷库无烟炉 时间线并检查字幕与运镜",
+    "运行官方 flova-cli 校验并在 Koda 桌面端打开当前工程"
+  ]
+}
