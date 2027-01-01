@@ -1,0 +1,18 @@
+{
+  "name": "lcu-preview",
+  "displayName": "反重力 LCU 预览",
+  "version": "1.0.0",
+  "description": "在 Antigravity 右侧辅助面板实时预览 LCU 正在操控的桌面应用与浏览器窗口画面（后台被遮挡也能透视），展示操作时间线并支持一键停止控制。",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Hango Liang",
+    "url": "https://github.com/hangox"
+  },
+  "homepage": "https://github.com/hangox/antigravity-plugins",
+  "repository": "https://github.com/hangox/antigravity-plugins",
+  "suggestedPrompts": [
+    "打开反重力 LCU 预览面板，实时观看桌面操作画面",
+    "在右侧面板预览当前 Google Chrome 窗口",
+    "查看 LCU 最近操作时间线并停止当前控制"
+  ]
+}

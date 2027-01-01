@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>反重力 LCU 预览</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --surface-hover: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --warn: #d97706;
+      --warn-soft: #fffbeb;
+      --stage-bg: #0f172a;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111a2e;
+      --surface-hover: #17233c;
+      --border: #1e2d4a;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --accent-soft: rgba(59, 130, 246, 0.16);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.16);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.16);
+      --stage-bg: #060b16;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      font-size: 12.5px;
+      overflow: hidden;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      width: 100%;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #94a3b8;
+      flex-shrink: 0;
+    }
+    .status-dot.running {
+      background: var(--accent);
+      animation: pulse 1.1s ease-in-out infinite;
+    }
+    .status-dot.approval {
+      background: var(--warn);
+      animation: pulse 0.9s ease-in-out infinite;
+    }
+    .status-dot.done { background: var(--accent); }
+    .status-dot.stopped, .status-dot.error { background: var(--danger); }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+
+    .window-select {
+      flex: 1;
+      min-width: 100px;
+      height: 28px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+    }
+    .window-select:focus {
+      border-color: var(--accent);
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      flex-shrink: 0;
+      padding: 0;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .icon-btn:hover { background: var(--surface-hover); border-color: var(--accent); }
+    .icon-btn svg { width: 14px; height: 14px; }
+
+    .stop-btn {
+      height: 28px;
+      padding: 0 10px;
+      border: 1px solid rgba(220, 38, 38, 0.45);
+      border-radius: 7px;
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .stop-btn:hover { border-color: var(--danger); }
+    .stop-btn.hidden { display: none; }
+
+    .stage-wrap {
+      position: relative;
+      flex: 1 1 60%;
+      min-height: 180px;
+      background: var(--stage-bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .live-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      opacity: 0;
+      pointer-events: none;
+      user-select: none;
+    }
+    .live-img.visible {
+      opacity: 1;
+    }
+
+    .stage-pill {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 500;
+      backdrop-filter: blur(8px);
+      max-width: calc(100% - 20px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .stage-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px;
+      text-align: center;
+      color: #cbd5e1;
+      max-width: 92%;
+    }
+    .stage-empty.hidden { display: none; }
+    .stage-empty-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .stage-empty-desc {
+      font-size: 11.5px;
+      color: #94a3b8;
+      line-height: 1.5;
+    }
+    .quick-list {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 4px;
+      max-width: 420px;
+    }
+    .quick-chip {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.85);
+      color: #e2e8f0;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .quick-chip:hover {
+      border-color: #60a5fa;
+      background: rgba(37, 99, 235, 0.35);
+      color: #ffffff;
+    }
+
+    .action-bar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 8px 12px;
+      background: linear-gradient(transparent, rgba(15, 23, 42, 0.88) 38%);
+      color: #f8fafc;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .action-bar.hidden { display: none; }
+    .action-main {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .action-title {
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .action-detail {
+      font-size: 11px;
+      color: #cbd5e1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .action-elapsed {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #93c5fd;
+      flex-shrink: 0;
+    }
+
+    .timeline-panel {
+      display: flex;
+      flex-direction: column;
+      flex: 0 0 36%;
+      min-height: 110px;
+      max-height: 46%;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .timeline-panel.collapsed {
+      flex: 0 0 auto;
+      min-height: 0;
+    }
+    .timeline-panel.collapsed .timeline-list { display: none; }
+
+    .timeline-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+    .timeline-title-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0;
+    }
+    .timeline-count {
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+    .timeline-clear {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11px;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .timeline-clear:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+
+    .timeline-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .timeline-empty {
+      padding: 18px 8px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 11.5px;
+    }
+
+    .tl-item {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .tl-left {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .tl-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .tl-target {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .tl-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tl-detail {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tl-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .tl-badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .tl-badge.done { background: var(--accent-soft); color: var(--accent); }
+    .tl-badge.stopped, .tl-badge.error { background: var(--danger-soft); color: var(--danger); }
+    .tl-dur {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+
+    .toast {
+      position: fixed;
+      right: 12px;
+      bottom: 12px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 11.5px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s;
+    }
+    .toast.show { opacity: 0.95; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <span id="statusDot" class="status-dot"></span>
+      <select id="windowSelect" class="window-select" title="选择要实时预览的窗口">
+        <option value="auto">自动跟随 LCU</option>
+      </select>
+      <button id="refreshBtn" class="icon-btn" title="刷新运行中窗口列表" aria-label="刷新窗口">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+      </button>
+      <button id="stopBtn" class="stop-btn hidden" title="立即中断当前 LCU 操作">停止控制</button>
+      <button id="themeBtn" class="icon-btn" title="切换浅色/暗色主题" aria-label="切换主题">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+        </svg>
+      </button>
+    </header>
+
+    <main class="stage-wrap">
+      <img id="liveImgA" class="live-img" alt="LCU 实时预览画面" />
+      <img id="liveImgB" class="live-img" alt="LCU 实时预览画面" />
+      <div id="stagePill" class="stage-pill">等待 LCU 操作</div>
+      <div id="stageEmpty" class="stage-empty">
+        <div id="emptyTitle" class="stage-empty-title">暂无活跃预览</div>
+        <div id="emptyDesc" class="stage-empty-desc">
+          发起 LCU 操作时会自动直播对应窗口画面；也可以先点选下方任意运行中窗口立即体验实时预览。
+        </div>
+        <div id="quickList" class="quick-list"></div>
+      </div>
+      <div id="actionBar" class="action-bar hidden">
+        <div class="action-main">
+          <div id="actionTitle" class="action-title"></div>
+          <div id="actionDetail" class="action-detail"></div>
+        </div>
+        <div id="actionElapsed" class="action-elapsed"></div>
+      </div>
+    </main>
+
+    <section id="timelinePanel" class="timeline-panel">
+      <div class="timeline-head">
+        <button id="toggleTimelineBtn" class="timeline-title-btn">
+          <span id="timelineChevron">▾</span>
+          <span>操作时间线</span>
+          <span id="timelineCount" class="timeline-count">0</span>
+        </button>
+        <button id="clearHistoryBtn" class="timeline-clear">清空</button>
+      </div>
+      <div id="timelineList" class="timeline-list">
+        <div class="timeline-empty">尚无操作记录</div>
+      </div>
+    </section>
+  </div>
+  <div id="toast" class="toast"></div>
+  <!-- __LCU_APP_SCRIPT__ -->
+</body>
+</html>
